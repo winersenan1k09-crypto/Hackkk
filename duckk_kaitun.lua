@@ -77,7 +77,7 @@ local EPOCH_KEY = "_DuckkKaitun_Epoch"
 local MyEpoch = (tonumber(getgenv()[EPOCH_KEY]) or 0) + 1
 getgenv()[EPOCH_KEY] = MyEpoch
 
-for _, k in ipairs({ "_DuckkKaitun", "_MysteryStoreKaitun", "_PumpkinTycoonKaitun" }) do
+for _, k in ipairs({ "_DuckkKaitun", "_MysteryStoreKaitun", "_PumpkinTycoonKaitun", "_PS99KaitunCore" }) do
     local prevEnv = getgenv()[k]
     if type(prevEnv) == "table" then
         prevEnv.Running = false
@@ -1065,6 +1065,17 @@ local function SafeRequire(parent: Instance?, ...: string): any
     return ok and mod or nil
 end
 
+local function SafeRequireFast(parent: Instance?, ...: string): any
+    local cur: Instance? = parent
+    for _, childName in ipairs({ ... }) do
+        if not cur then return nil end
+        cur = cur:FindFirstChild(childName)
+    end
+    if not cur then return nil end
+    local ok, mod = pcall(requireModule, cur)
+    return ok and mod or nil
+end
+
 local Modules = {
     -- Core Client & Util
     Network = SafeRequire(Library, "Client", "Network"),
@@ -1129,9 +1140,13 @@ local Modules = {
     MysteryScheduleUtil = SafeRequire(Library, "Util", "MysteryStoreSchedule"),
     MysteryDamageMod = SafeRequire(Library, "Modules", "InstanceDamageModules", "MysteryStore"),
 
-    -- Event Pass (Fall 2026 Season Pass)
+    -- Event Pass (Fall 2026 Season Pass) & Cross-World Recovery
     EventPassTypes = SafeRequire(Library, "Types", "EventPass"),
     EventPassUtil = SafeRequire(Library, "Util", "EventPassUtil"),
+    EventPassCmds = SafeRequireFast(Library, "Client", "EventPassCmds"),
+    TradingPlazaCmds = SafeRequireFast(Library, "Client", "TradingPlazaCmds"),
+    WorldsUtil = SafeRequireFast(Library, "Util", "WorldsUtil"),
+    PlaceFile = SafeRequireFast(Library, "Modules", "PlaceFile"),
 }
 
 local MS_Cmds = SafeRequire(Library, "Client", "MysteryStoreCmds")
@@ -1770,6 +1785,7 @@ local WORLD_CLUTTER_NAMES = {
     ["GREYBOX_WIP"] = true,
     ["Tiles"] = true,
     ["__INSTANCE_SCENERY"] = true,
+    ["MysteryStorePadBox"] = true,
 }
 local DEBRIS_PRESERVE_NAMES = {
     PERSISTENT = true,
@@ -3431,34 +3447,205 @@ local BOX5_VALUABLE_STAT_PETS: { [string]: boolean } = {
     ["Gel Chameleon"] = true,
 }
 
-function DuckkEvent.Onboarding.EnsureMerchantHook()
-    if Runtime.Cache.MerchantUpdateConnBound or not Modules.Network or type(Modules.Network.Fired) ~= "function" then
+function DuckkEvent.Onboarding.EnsureHoverboardHook()
+    if Runtime.Cache.HoverboardPatched or not Modules.Signal or type(Modules.Signal.Invoked) ~= "function" then
         return
     end
-    local okSig, sig = pcall(Modules.Network.Fired, "Merchant_Updated")
-    if okSig and sig and type(sig.Connect) == "function" then
-        Runtime.Cache.MerchantUpdateConnBound = true
-        BindConn(sig, function(payload)
-            if not IsRunning() or type(payload) ~= "table" then return end
-            local mName = (Modules.MysteryMerchantUtil and Modules.MysteryMerchantUtil.MERCHANT) or "MysteryStoreDecorMerchant"
-            local mData = payload[mName]
-            if type(mData) == "table" and type(mData.Seed) == "number" and type(mData.Offers) == "table" then
-                Runtime.Cache.DecorMerchantOfferCache = mData
-            end
+    local okSig, sig = pcall(Modules.Signal.Invoked, "Hoverboard_IsEquipped")
+    if not okSig or not sig then return end
+    if type(sig) == "table" then
+        if sig.OnInvoke == nil then
+            sig.OnInvoke = function() return false end
+        end
+        Runtime.Cache.HoverboardPatched = true
+        return
+    end
+    local ps = LocalPlayer:FindFirstChild("PlayerScripts")
+    local scriptsFolder = ps and ps:FindFirstChild("Scripts")
+    local gameFolder = scriptsFolder and scriptsFolder:FindFirstChild("Game")
+    local hbScript = gameFolder and gameFolder:FindFirstChild("Hoverboard Manager")
+    local hbAlive = (hbScript ~= nil) and hbScript:IsA("LocalScript") and hbScript.Enabled == true
+    if not hbAlive then
+        pcall(function()
+            (sig :: any).OnInvoke = function() return false end
         end)
+        Runtime.Cache.HoverboardPatched = true
+    end
+end
+
+function DuckkEvent.Onboarding.EnsureMerchantHook()
+    if not Modules.Network or type(Modules.Network.Fired) ~= "function" then
+        return
+    end
+
+    if not Runtime.Cache.MerchantUpdateConnBound then
+        local okSig, sig = pcall(Modules.Network.Fired, "Merchant_Updated")
+        if okSig and sig and type(sig.Connect) == "function" then
+            Runtime.Cache.MerchantUpdateConnBound = true
+            BindConn(sig, function(payload, maybeData)
+                if not IsRunning() then return end
+                local mName = (Modules.MysteryMerchantUtil and Modules.MysteryMerchantUtil.MERCHANT) or "MysteryStoreDecorMerchant"
+                local mData = nil
+                if type(payload) == "table" then
+                    mData = payload[mName] or ((payload.Offers or payload.Seed) and payload or nil)
+                elseif payload == mName and type(maybeData) == "table" then
+                    mData = maybeData
+                end
+                if type(mData) == "table" and type(mData.Seed) == "number" and type(mData.Offers) == "table" then
+                    Runtime.Cache.DecorMerchantOfferCache = mData
+                    local curLvl = tonumber(Runtime.Stats.StoreLevel) or 1
+                    Runtime.Cache.DecorMerchantCachedFloor = (Modules.MysteryMerchantUtil and Modules.MysteryMerchantUtil.FloorTier)
+                        and Modules.MysteryMerchantUtil.FloorTier(curLvl) or curLvl
+                    Runtime.Cache.LastDecorBuyAt = 0
+                end
+            end)
+        end
+    end
+
+    if not Runtime.Cache.ServerPushConnBound then
+        local okPush, pushSig = pcall(Modules.Network.Fired, "Instancing_FireCustomFromServer")
+        if okPush and pushSig and type(pushSig.Connect) == "function" then
+            Runtime.Cache.ServerPushConnBound = true
+            Runtime.Cache.LiveCustomers = Runtime.Cache.LiveCustomers or {}
+
+            local function upsertCust(entry: any, ts: number)
+                if type(entry) ~= "table" or type(entry.Id) ~= "string" then return end
+                local liveMap = Runtime.Cache.LiveCustomers
+                local prev = liveMap[entry.Id]
+                liveMap[entry.Id] = {
+                    Id = entry.Id,
+                    Base = tonumber(entry.Base) or (prev and prev.Base),
+                    Tier = tonumber(entry.Tier) or (prev and prev.Tier) or 1,
+                    Want = tonumber(entry.Want) or (prev and prev.Want),
+                    Slot = tonumber(entry.Slot) or (prev and prev.Slot),
+                    QueueIndex = tonumber(entry.QueueIndex) or (prev and prev.QueueIndex),
+                    WaitUntil = tonumber(entry.WaitUntil) or (prev and prev.WaitUntil),
+                    At = ts,
+                }
+            end
+
+            BindConn(pushSig, function(instId, pushName, payload)
+                if not IsRunning() or instId ~= INSTANCE_ID or type(payload) ~= "table" then return end
+                local liveMap = Runtime.Cache.LiveCustomers
+                local nowTs = os.clock()
+
+                if pushName == "MST_Customer" then
+                    local kind = payload.Kind
+                    if kind == "Snapshot" then
+                        local list = type(payload.List) == "table" and payload.List or {}
+                        local present: { [string]: boolean } = {}
+                        for _, entry in ipairs(list) do
+                            if type(entry) == "table" and type(entry.Id) == "string" then
+                                present[entry.Id] = true
+                                upsertCust(entry, nowTs)
+                            end
+                        end
+                        for idKey in pairs(liveMap) do
+                            if not present[idKey] then
+                                liveMap[idKey] = nil
+                            end
+                        end
+                    elseif kind == "Spawn" then
+                        upsertCust(payload, nowTs)
+                        if (tonumber(payload.Tier) or 1) >= 4 then
+                            Runtime.Cache.LastCombineStepAt = 0
+                            Runtime.Cache.LastLockSyncAt = 0
+                        end
+                    elseif kind == "Browse" then
+                        local c = type(payload.Id) == "string" and liveMap[payload.Id] or nil
+                        if c then
+                            c.Slot = tonumber(payload.Slot)
+                            c.WaitUntil = nil
+                            c.At = nowTs
+                        end
+                    elseif kind == "Queue" then
+                        local c = type(payload.Id) == "string" and liveMap[payload.Id] or nil
+                        if c then
+                            c.QueueIndex = tonumber(payload.Index)
+                            c.At = nowTs
+                        end
+                    elseif kind == "Wait" then
+                        local c = type(payload.Id) == "string" and liveMap[payload.Id] or nil
+                        if c then
+                            c.WaitUntil = tonumber(payload.Until)
+                            c.At = nowTs
+                            if (c.Tier or 1) >= 3 then
+                                Runtime.Cache.LastRecallAt = 0
+                                Runtime.Cache.LastLockSyncAt = 0
+                            end
+                        end
+                    elseif kind == "Leave" then
+                        if type(payload.Id) == "string" then
+                            liveMap[payload.Id] = nil
+                        end
+                    elseif kind == "Clear" then
+                        local targetBase = tonumber(payload.Base)
+                        for k, v in pairs(liveMap) do
+                            if targetBase == nil or v.Base == targetBase then
+                                liveMap[k] = nil
+                            end
+                        end
+                    end
+                elseif pushName == "MST_Sale" then
+                    local sIdx = tonumber(payload.Slot)
+                    if sIdx then
+                        for _, cust in pairs(liveMap) do
+                            if cust.Slot == sIdx then
+                                cust.Slot = nil
+                            end
+                        end
+                    end
+                    Runtime.Cache.LastEquipBestAt = 0
+                    local curPlot = GetMyPlot()
+                    if curPlot then
+                        Runtime.Helpers.InvalidatePlotSave(curPlot, VAR.Booth)
+                        Runtime.Helpers.InvalidatePlotSave(curPlot, VAR.Stats)
+                    end
+                elseif pushName == "MST_Order" then
+                    Runtime.Cache.LastCombineStepAt = 0
+                    Runtime.Cache.LastLockSyncAt = 0
+                    Runtime.Cache.LastRecallAt = 0
+                end
+            end)
+        end
     end
 end
 
 function DuckkEvent.Onboarding.EnsurePlot()
     ResolveEventCmdsSubmodules()
+    local ic = Modules.InstancingCmds
+    local isBusy = false
+    if ic and type(ic.IsBusy) == "function" then
+        local okB, b = pcall(ic.IsBusy)
+        isBusy = (okB and b == true)
+    end
+
     if IsInEventInstance() then
+        if isBusy then
+            Runtime.Stats.Phase = "Loading MysteryStore"
+            return nil
+        end
         local plot = GetMyPlot()
-        if plot then return plot end
+        if plot then
+            Runtime.Cache.MissingPlotSince = 0
+            return plot
+        end
+        local nowMissing = os.clock()
+        if (Runtime.Cache.MissingPlotSince or 0) == 0 then
+            Runtime.Cache.MissingPlotSince = nowMissing
+        elseif (nowMissing - Runtime.Cache.MissingPlotSince) >= 15.0 and ic and type(ic.Leave) == "function" then
+            Runtime.Cache.MissingPlotSince = 0
+            Runtime.Cache.LastJoinAttemptAt = nowMissing + 3.0
+            Log("WARN", "[DuckkEvent] Inside MysteryStore without bound plot for 15s; leaving to recover.")
+            task.spawn(pcall, ic.Leave, true, true)
+            return nil
+        end
         Runtime.Stats.Phase = "Binding Store Plot"
-        local waitUntil = os.clock() + 5.0
+        local waitUntil = os.clock() + 3.5
         while IsRunning() and IsInEventInstance() and os.clock() < waitUntil do
             plot = GetMyPlot()
             if plot then
+                Runtime.Cache.MissingPlotSince = 0
                 Log("INFO", "[DuckkEvent] Bound MysteryStore plot #%s", tostring(plot:GetId()))
                 return plot
             end
@@ -3467,26 +3654,101 @@ function DuckkEvent.Onboarding.EnsurePlot()
         return nil
     end
 
+    Runtime.Cache.MissingPlotSince = 0
     if not Config.AutoJoin then return nil end
     local now = os.clock()
-    if (now - (Runtime.Cache.LastJoinAttemptAt or 0)) < 3.0 then return nil end
+    if isBusy or (now - (Runtime.Cache.LastJoinAttemptAt or 0)) < 3.0 then return nil end
     Runtime.Cache.LastJoinAttemptAt = now
 
-    Runtime.Stats.Phase = "Entering MysteryStore"
-    Log("INFO", "[DuckkEvent] Entering %s instance...", tostring(INSTANCE_ID))
-    if Modules.InstancingCmds and type(Modules.InstancingCmds.Enter) == "function" then
-        pcall(Modules.InstancingCmds.Enter, INSTANCE_ID)
-    end
-    if not IsInEventInstance() and Modules.Network and type(Modules.Network.Invoke) == "function" then
-        pcall(Modules.Network.Invoke, "Instancing_PlayerEnterInstance", INSTANCE_ID)
+    -- 1. Leave any other active PS99 instance before entering MysteryStore
+    if ic and type(ic.IsInInstance) == "function" then
+        local okAny, inOther = pcall(ic.IsInInstance)
+        if okAny and inOther == true then
+            local okCur, curId = pcall(ic.GetInstanceID)
+            if not (okCur and curId == INSTANCE_ID) and type(ic.Leave) == "function" then
+                Runtime.Stats.Phase = "Leaving Other Instance"
+                Log("INFO", "[DuckkEvent] Leaving instance [%s] before MysteryStore entry", tostring(okCur and curId or "Unknown"))
+                task.spawn(pcall, ic.Leave, true, true)
+                return nil
+            end
+        end
     end
 
-    local deadline = os.clock() + 8.0
+    -- 2. Auto-return to World 1 (8737899170) if spawned in Trading Plaza or an unstreamed World
+    local w1PlaceId = (Modules.PlaceFile and Modules.PlaceFile.LocalPlaces and tonumber(Modules.PlaceFile.LocalPlaces.World1)) or 8737899170
+    local tpCmds = Modules.TradingPlazaCmds
+    if tpCmds and type(tpCmds.IsOnTradingPlaza) == "function" then
+        local okTp, onTp = pcall(tpCmds.IsOnTradingPlaza)
+        if okTp and onTp == true then
+            Runtime.Stats.Phase = "Leaving Trading Plaza"
+            if now >= (Runtime.Cache.NextWorldTeleportAt or 0) then
+                Runtime.Cache.NextWorldTeleportAt = now + 20.0
+                Log("INFO", "[DuckkEvent] Leaving Trading Plaza -> Main World (%d)", w1PlaceId)
+                task.spawn(function()
+                    local okReq = (type(tpCmds.RequestMainGame) == "function") and pcall(tpCmds.RequestMainGame) or false
+                    if not okReq then
+                        local ts = game:GetService("TeleportService")
+                        pcall(ts.Teleport, ts, w1PlaceId, LocalPlayer)
+                    end
+                end)
+            end
+            return nil
+        end
+    end
+
+    local things = Workspace:FindFirstChild("__THINGS")
+    local instFolder = things and things:FindFirstChild("Instances")
+    local msFolder = instFolder and instFolder:FindFirstChild(INSTANCE_ID)
+    local instReady = (instFolder ~= nil) and (instFolder:GetAttribute("Ready") == true)
+    local onMainWorld = true
+    if Modules.WorldsUtil and type(Modules.WorldsUtil.GetWorld) == "function" then
+        local okW, worldObj = pcall(Modules.WorldsUtil.GetWorld)
+        if okW and worldObj == nil then onMainWorld = false end
+    end
+    if game.PlaceId ~= w1PlaceId and ((not onMainWorld and not msFolder) or (instReady and not msFolder)) then
+        Runtime.Stats.Phase = "Teleporting to World 1"
+        if now >= (Runtime.Cache.NextWorldTeleportAt or 0) then
+            Runtime.Cache.NextWorldTeleportAt = now + 25.0
+            Log("INFO", "[DuckkEvent] Teleporting from PlaceId=%s -> World 1 (%d)", tostring(game.PlaceId), w1PlaceId)
+            local ts = game:GetService("TeleportService")
+            pcall(ts.Teleport, ts, w1PlaceId, LocalPlayer)
+        end
+        return nil
+    end
+
+    DuckkEvent.Onboarding.EnsureHoverboardHook()
+    Runtime.Stats.Phase = "Entering MysteryStore"
+    Log("INFO", "[DuckkEvent] Entering %s instance...", tostring(INSTANCE_ID))
+
+    if ic and type(ic.HeldModel) == "function" and Modules.Network and type(Modules.Network.Fire) == "function" then
+        local okH, hm = pcall(ic.HeldModel, INSTANCE_ID)
+        if not (okH and hm ~= nil) then
+            pcall(Modules.Network.Fire, "Instancing_PrepareEnter", INSTANCE_ID)
+        end
+    end
+
+    if ic and type(ic.Enter) == "function" then
+        task.spawn(pcall, ic.Enter, INSTANCE_ID, true, true)
+    elseif Modules.Network and type(Modules.Network.Invoke) == "function" then
+        task.spawn(pcall, Modules.Network.Invoke, "Instancing_PlayerEnterInstance", INSTANCE_ID)
+    end
+
+    local deadline = os.clock() + 10.0
     while IsRunning() and os.clock() < deadline do
-        local plot = GetMyPlot()
-        if IsInEventInstance() and plot then
-            Log("INFO", "[DuckkEvent] Entered MysteryStore plot #%s", tostring(plot:GetId()))
-            return plot
+        local busyNow = false
+        if ic and type(ic.IsBusy) == "function" then
+            local okB2, b2 = pcall(ic.IsBusy)
+            busyNow = (okB2 and b2 == true)
+        end
+        if IsInEventInstance() and not busyNow then
+            local plot = GetMyPlot()
+            if plot then
+                if Runtime.Cache.LiveCustomers then
+                    table.clear(Runtime.Cache.LiveCustomers)
+                end
+                Log("INFO", "[DuckkEvent] Entered MysteryStore plot #%s", tostring(plot:GetId()))
+                return plot
+            end
         end
         task.wait(0.2)
     end
@@ -3600,8 +3862,16 @@ function DuckkEvent.Levels.Step(plot): (number, number?)
         if not bought then break end
         Runtime.Helpers.RecordCoinsSpent(nextPrice)
         Runtime.Helpers.InvalidatePlotSave(plot, VAR.Level)
+        Runtime.Helpers.InvalidatePlotSave(plot, VAR.Plinths)
         curLevel = nextLvl
         Runtime.Stats.StoreLevel = curLevel
+        -- Immediately refresh Merchant FloorTier & Plinth/Upgrade timers on Store Level-Up!
+        Runtime.Cache.DecorMerchantOfferCache = nil
+        Runtime.Cache.DecorMerchantFetchedSeed = nil
+        Runtime.Cache.LastDecorBuyAt = 0
+        Runtime.Cache.LastDecorPlaceAt = 0
+        Runtime.Cache.LastUpgradesStepAt = 0
+        Runtime.Cache.AllUpgradesMaxed = false
         Log("INFO", "[DuckkEvent] Store Upgraded -> Level %d/%d (%s Store Coins)",
             curLevel, maxLvl, Runtime.Helpers.FormatCommas(nextPrice))
         nextLvl, nextPrice = DuckkEvent.Levels.GetNextOffer(curLevel)
@@ -3928,21 +4198,28 @@ function DuckkEvent.Decor.GetLiveMerchantOffers(curLevel: number)
     if not mUtil or not mUtil.Cycle then return {}, nil end
     local nowSrv = Workspace:GetServerTimeNow()
     local expectedSeed = mUtil.Cycle(nowSrv)
+    local curFloor = (mUtil.FloorTier and mUtil.FloorTier(curLevel)) or curLevel
 
     local rawState = Runtime.Cache.DecorMerchantOfferCache
-    if not rawState or rawState.Seed ~= expectedSeed then
-        local senvState = DuckkEvent.Decor.TryReadLiveSenvOffers()
+    local floorChanged = (Runtime.Cache.DecorMerchantCachedFloor ~= nil) and (Runtime.Cache.DecorMerchantCachedFloor ~= curFloor)
+    if not rawState or rawState.Seed ~= expectedSeed or floorChanged then
+        local senvState = (not floorChanged) and DuckkEvent.Decor.TryReadLiveSenvOffers() or nil
         if type(senvState) == "table" and senvState.Seed == expectedSeed then
             rawState = senvState
             Runtime.Cache.DecorMerchantOfferCache = senvState
-        elseif Modules.Network and type(Modules.Network.Invoke) == "function" and Runtime.Cache.DecorMerchantFetchedSeed ~= expectedSeed then
+            Runtime.Cache.DecorMerchantCachedFloor = curFloor
+        elseif Modules.Network and type(Modules.Network.Invoke) == "function"
+            and (Runtime.Cache.DecorMerchantFetchedSeed ~= expectedSeed or Runtime.Cache.DecorMerchantFetchedFloor ~= curFloor)
+        then
             Runtime.Cache.DecorMerchantFetchedSeed = expectedSeed
+            Runtime.Cache.DecorMerchantFetchedFloor = curFloor
             local mName = mUtil.MERCHANT or "MysteryStoreDecorMerchant"
             local okM, allOffers = pcall(Modules.Network.Invoke, "Merchant_GetOffers")
             local mData = (okM and type(allOffers) == "table") and allOffers[mName] or nil
             if type(mData) == "table" and type(mData.Offers) == "table" then
                 rawState = mData
                 Runtime.Cache.DecorMerchantOfferCache = mData
+                Runtime.Cache.DecorMerchantCachedFloor = curFloor
             end
         end
     end
@@ -4333,8 +4610,10 @@ function DuckkEvent.Booth.GetActiveDemand(plot)
     ResolveEventCmdsSubmodules()
     local wantedCounts = { 0, 0, 0, 0, 0 }
     local basketCounts = { 0, 0, 0, 0, 0 }
+    local waitingByRung = { 0, 0, 0, 0, 0 }
+    local browsingSlots: { [number]: boolean } = {}
 
-    -- 1. Active Celebrity Order basket (60s window)
+    -- 1. Active Celebrity Order basket (60s window — 1st Place guarantees a Celebrity spawn!)
     if Config.AutoCelebrityOrder ~= false and Modules.MysteryOrderUtil and type(Modules.MysteryOrderUtil.State) == "function" then
         local okO, ordState = pcall(Modules.MysteryOrderUtil.State)
         if okO and type(ordState) == "table" and ordState.active == true then
@@ -4352,43 +4631,98 @@ function DuckkEvent.Booth.GetActiveDemand(plot)
         end
     end
 
-    -- 2. Incoming / waiting customers on our plot lane
+    -- 2. Authoritative Server-Push MST_Customer Tracker (works 100% even when 3D Rigs are hidden/unstreamed)
     local sched = Modules.MysteryScheduleUtil
+    local liveMap = Runtime.Cache.LiveCustomers
+    local myPlotId = plot and tonumber(plot:GetId()) or nil
+    if type(liveMap) == "table" and myPlotId ~= nil then
+        local nowClk = os.clock()
+        local nowSrv = Workspace:GetServerTimeNow()
+        local pushWants = { 0, 0, 0, 0, 0 }
+        for idKey, cust in pairs(liveMap) do
+            local freshByAt = (nowClk - (cust.At or 0)) <= 120
+            local freshByWait = (cust.WaitUntil ~= nil) and (cust.WaitUntil > (nowSrv - 2))
+            if not freshByAt and not freshByWait then
+                liveMap[idKey] = nil
+            elseif cust.Base == myPlotId then
+                local slotIdx = tonumber(cust.Slot)
+                if slotIdx and slotIdx >= 1 then
+                    browsingSlots[slotIdx] = true
+                end
+                local tier = tonumber(cust.Tier) or 1
+                local r = (sched and sched.WantRung and sched.WantRung(tier, cust.Want))
+                    or (tonumber(cust.Want))
+                    or (tier >= 3 and tier or nil)
+                if type(r) == "number" and r >= 2 and r <= 5 then
+                    pushWants[r] = pushWants[r] + 1
+                    if cust.WaitUntil ~= nil and cust.WaitUntil > nowSrv then
+                        waitingByRung[r] = waitingByRung[r] + 1
+                    end
+                end
+            end
+        end
+        for r = 2, 5 do
+            if (basketCounts[r] + pushWants[r]) > wantedCounts[r] then
+                wantedCounts[r] = basketCounts[r] + pushWants[r]
+            end
+        end
+    end
+
+    -- 3. Incoming / waiting customers from Panel.Incoming()
     if MS_Panel and type(MS_Panel.Incoming) == "function" then
         local okI, incoming = pcall(MS_Panel.Incoming)
         if okI and type(incoming) == "table" then
             local laneWants = { 0, 0, 0, 0, 0 }
+            local hereWants = { 0, 0, 0, 0, 0 }
             for _, cust in ipairs(incoming) do
                 if type(cust) == "table" and type(cust.Tier) == "number" then
                     local r = (sched and sched.WantRung and sched.WantRung(cust.Tier, cust.Want))
                         or (cust.Tier >= 3 and cust.Tier or nil)
                     if type(r) == "number" and r >= 2 and r <= 5 then
                         laneWants[r] = laneWants[r] + 1
+                        if cust.Here == true then
+                            hereWants[r] = hereWants[r] + 1
+                        end
                     end
                 end
             end
             for r = 2, 5 do
-                if laneWants[r] > wantedCounts[r] then
-                    wantedCounts[r] = laneWants[r]
+                if (basketCounts[r] + laneWants[r]) > wantedCounts[r] then
+                    wantedCounts[r] = basketCounts[r] + laneWants[r]
+                end
+                if hereWants[r] > waitingByRung[r] then
+                    waitingByRung[r] = hereWants[r]
                 end
             end
         end
     end
 
-    -- 3. Fallback Booth.WantedRungs(plot)
-    if plot and MS_Booth and type(MS_Booth.WantedRungs) == "function" then
-        local okW, map = pcall(MS_Booth.WantedRungs, plot)
-        if okW and type(map) == "table" then
-            for r, flagOn in pairs(map) do
-                local rn = tonumber(r)
-                if flagOn == true and rn and rn >= 2 and rn <= 5 and wantedCounts[rn] < 1 then
-                    wantedCounts[rn] = 1
+    -- 4. Fallback Booth.WantedRungs(plot) & Booth.BrowsingTier(plot, slot)
+    if plot and MS_Booth then
+        if type(MS_Booth.WantedRungs) == "function" then
+            local okW, map = pcall(MS_Booth.WantedRungs, plot)
+            if okW and type(map) == "table" then
+                for r, flagOn in pairs(map) do
+                    local rn = tonumber(r)
+                    if flagOn == true and rn and rn >= 2 and rn <= 5 and wantedCounts[rn] < 1 then
+                        wantedCounts[rn] = 1
+                    end
+                end
+            end
+        end
+        if type(MS_Booth.BrowsingTier) == "function" then
+            for s = 1, 12 do
+                if not browsingSlots[s] then
+                    local okB, bt = pcall(MS_Booth.BrowsingTier, plot, s)
+                    if okB and bt ~= nil then
+                        browsingSlots[s] = true
+                    end
                 end
             end
         end
     end
 
-    return wantedCounts, basketCounts
+    return wantedCounts, basketCounts, waitingByRung, browsingSlots
 end
 
 function DuckkEvent.Boxes.GetRatio(rung: number): number
@@ -4429,7 +4763,7 @@ function DuckkEvent.Boxes.StepCombine(plot)
     local _, bestStatDmg, _, usableTeamPets, maxEquipped = DuckkEvent.Boxes.GetBestStatPetAnchor()
     local invCounts, invStacks, boothCounts, _, totalBooth = DuckkEvent.Boxes.ScanState(plot)
     local mode = DuckkEvent.Boxes.ResolveEffectiveStrategy()
-    local _, basketCounts = DuckkEvent.Booth.GetActiveDemand(plot)
+    local wantedCounts, basketCounts = DuckkEvent.Booth.GetActiveDemand(plot)
     local total5 = (invCounts[5] or 0) + (boothCounts[5] or 0)
     local minSellRung = DuckkEvent.Boxes.GetMinSellRung(bestStatDmg, usableTeamPets, maxEquipped, mode, total5, basketCounts[4] or 0)
     local basketActive = ((basketCounts[1] + basketCounts[2] + basketCounts[3] + basketCounts[4] + basketCounts[5]) > 0)
@@ -4474,30 +4808,32 @@ function DuckkEvent.Boxes.StepCombine(plot)
         elseif r == 4 then
             total5 = (invCounts[5] or 0) + (boothCounts[5] or 0)
             local wantPowerSpike5 = (Config.FirstBox5PowerSpike ~= false) and (bestStatDmg < 1500) and (minSellRung >= 4) and (total5 < 1)
+            local needCelebrityBox5 = (minSellRung >= 4) and ((total5 < 1) or ((wantedCounts[5] or 0) > total5))
 
             if minSellRung <= 3 and (boothCounts[4] or 0) == 0 and total5 == 0 then
                 keepInRung = math.max(keepInRung, 1)
             elseif mode == "TITANIC_HUGE_FAST" then
-                if wantPowerSpike5 then
-                    -- Keep 1x Box 4 for 4m pity BigSpender while rushing 1st Box 5 for 1500-6000 dmg anchor!
+                if wantPowerSpike5 or needCelebrityBox5 then
+                    -- Celebrity (PickyFrom=3) CANNOT buy Box 4 unless rolling a 35% {5,4,4} basket!
+                    -- Always keep >= 1x Box 5 ready so ZERO Celebrities ever walk away after 10s patience, while keeping 1x Box 4 for Pity BigSpender!
                     keepInRung = math.max(keepInRung, math.max(0, 1 - (boothCounts[4] or 0)))
                 else
-                    -- Primary Box 4 Titanic+Huge Engine: 5x Box 4 gives 2.07x-2.50x more Titanics & 3.3x more Huges than 1x Box 5!
-                    -- Hold up to Box4PrimaryCap (default 8) Box 4s; only merge overflow above 8 into up to 2x Box 5.
-                    if total5 >= 2 and (basketCounts[5] or 0) <= 0 then
+                    -- Once >= 1x Box 5 is secured, hold up to Box4PrimaryCap (default 8) Box 4s (2.0x more Titanics & 3.2x more Huges per Box1 than Box 5!)
+                    local max5Wanted = math.max(2, wantedCounts[5] or 0)
+                    if total5 >= max5Wanted then
                         break
                     end
                     local cap4 = math.max(2, math.floor(tonumber(Config.Box4PrimaryCap) or 8))
                     keepInRung = math.max(keepInRung, math.max(0, cap4 - (boothCounts[4] or 0)))
                 end
             elseif mode == "TITANIC_FIRST" then
-                local buf5 = math.max(1, math.floor(tonumber(Config.TitanicFirstBox5Buffer) or 2))
+                local buf5 = math.max(1, math.floor(tonumber(Config.TitanicFirstBox5Buffer) or 2), wantedCounts[5] or 0)
                 if total5 >= buf5 then
                     break
                 end
             else
                 -- CELEBRITY_BOX5_FIRST
-                local target5 = math.max(1, math.floor(tonumber(Config.TargetBox5Buffer) or 4))
+                local target5 = math.max(1, math.floor(tonumber(Config.TargetBox5Buffer) or 4), wantedCounts[5] or 0)
                 if total5 >= target5 then
                     local overflowKeep4 = math.max(0, math.floor(tonumber(Config.Box4OverflowKeep) or 2))
                     keepInRung = math.max(keepInRung, math.max(0, overflowKeep4 - (boothCounts[4] or 0)))
@@ -4511,7 +4847,10 @@ function DuckkEvent.Boxes.StepCombine(plot)
             total5 = (invCounts[5] or 0) + (boothCounts[5] or 0)
             if mode == "TITANIC_HUGE_FAST" then
                 local wantPowerSpike5 = (Config.FirstBox5PowerSpike ~= false) and (bestStatDmg < 1500) and (minSellRung >= 4) and (total5 < 1)
-                local max5Cap = wantPowerSpike5 and 1 or math.max(2, basketCounts[5] or 0)
+                local needImmediate5 = (total5 < 1) or ((wantedCounts[5] or 0) > total5)
+                local max5Cap = (wantPowerSpike5 and (wantedCounts[5] or 0) <= 1)
+                    and 1
+                    or (needImmediate5 and math.max(1, wantedCounts[5] or 0) or math.max(2, wantedCounts[5] or 0))
                 maxSetsWanted = math.min(maxSetsWanted, math.max(0, max5Cap - total5))
             else
                 local target5 = (mode == "TITANIC_FIRST")
@@ -4603,19 +4942,25 @@ function DuckkEvent.Booth.Step(plot)
     end
 
     local mode = DuckkEvent.Boxes.ResolveEffectiveStrategy()
-    local wantedCounts, basketCounts = DuckkEvent.Booth.GetActiveDemand(plot)
+    local wantedCounts, basketCounts, waitingByRung, browsingSlots = DuckkEvent.Booth.GetActiveDemand(plot)
     local inRushWindow = DuckkEvent.Booth.IsRushWindow()
 
+    local total4 = (invCounts[4] or 0) + (boothCounts[4] or 0)
     local total5 = (invCounts[5] or 0) + (boothCounts[5] or 0)
+    local cap4 = math.max(2, math.floor(tonumber(Config.Box4PrimaryCap) or 8))
     local minSellRung = DuckkEvent.Boxes.GetMinSellRung(bestStatDmg, usableTeamPets, maxEquipped, mode, total5, basketCounts[4] or 0)
     Runtime.Stats.MinSellRung = minSellRung
 
-    -- Unlock any rung >= minSellRung (plus Celebrity Order basket rungs & 15-min Store Rush Box 3 if needed)
+    -- Unlock any rung >= minSellRung + Celebrity Order basket + Store Rush + Queue Anti-Clog (3+ Collectors clogging QueueMax=4) + Surplus Huge Overflow
     local forceUnlock4 = (minSellRung == 5) and ((boothCounts[5] or 0) == 0) and ((invCounts[5] or 0) == 0) and ((invCounts[4] or 0) > 0)
     local rushUnlock3 = inRushWindow and ((boothCounts[4] or 0) + (boothCounts[5] or 0) == 0) and ((invCounts[3] or 0) > 0)
+    local queueUnclog3 = (mode == "TITANIC_HUGE_FAST") and ((waitingByRung[3] or 0) >= 3) and (total4 >= 3) and ((invCounts[3] or 0) >= 2)
+    local surplusHugeUnlock3 = (mode == "TITANIC_HUGE_FAST") and (total5 >= 2) and (total4 >= cap4) and ((invCounts[3] or 0) >= 6)
+    local unlockBox3Special = rushUnlock3 or queueUnclog3 or surplusHugeUnlock3
+
     local desiredLocks: { [number]: boolean } = {
         [2] = (minSellRung > 2) and ((basketCounts[2] or 0) <= 0),
-        [3] = (minSellRung > 3) and (not rushUnlock3) and ((basketCounts[3] or 0) <= 0),
+        [3] = (minSellRung > 3) and (not unlockBox3Special) and ((basketCounts[3] or 0) <= 0),
         [4] = (minSellRung > 4) and (not forceUnlock4) and ((basketCounts[4] or 0) <= 0),
         [5] = false,
     }
@@ -4623,7 +4968,7 @@ function DuckkEvent.Booth.Step(plot)
     -- 1. Sync BoxLocks (BX_Hold)
     local now = os.clock()
     local curLocks = DuckkEvent.Booth.ReadBoxLocks()
-    if (now - (Runtime.Cache.LastLockSyncAt or 0)) >= 0.8 then
+    if (now - (Runtime.Cache.LastLockSyncAt or 0)) >= 0.5 then
         for r = 2, 5 do
             local wantLocked = desiredLocks[r]
             local isLocked = DuckkEvent.Booth.IsBoxLocked(curLocks, r)
@@ -4633,7 +4978,7 @@ function DuckkEvent.Booth.Step(plot)
                 if okL and resL == true then
                     curLocks[tostring(r)] = wantLocked
                     Log("INFO", "[DuckkEvent] Box %d %s (minSell=B%d, %s)", r, wantLocked and "LOCKED" or "UNLOCKED", minSellRung, mode)
-                    task.wait(0.08)
+                    task.wait(0.06)
                 end
             end
         end
@@ -4642,38 +4987,80 @@ function DuckkEvent.Booth.Step(plot)
     -- Count desired boxes currently sitting on Booth
     local goodOnBooth = 0
     for r = 1, 5 do
-        if r >= minSellRung or (basketCounts[r] or 0) > 0 or (r == 4 and forceUnlock4) or (r == 3 and rushUnlock3) then
+        if r >= minSellRung or (basketCounts[r] or 0) > 0 or (r == 4 and forceUnlock4) or (r == 3 and unlockBox3Special) then
             goodOnBooth = goodOnBooth + (boothCounts[r] or 0)
         end
     end
 
-    -- 2. Recall unwanted lower-rung boxes ONLY when not anchored on StockPad 24/7 (if anchored on StockPad, server MysteryStoreFill auto-swaps Box 1 out for VIP Box 4/5!)
+    local padPart = DuckkEvent.Booth.FindStockPad(plot)
+    local canStockAttr = padPart and padPart:GetAttribute("CanStock")
+    local serverAllowsStock = (padPart ~= nil) and (canStockAttr ~= false)
     local permanentStockPad = (Config.StandStillFastFarm ~= false) and (Config.AutoStockBooth ~= false)
-    if Config.AutoUnstockLeak ~= false and not inRushWindow and minSellRung >= 2 and goodOnBooth >= 1 and #boothEntries > 1 and (now - (Runtime.Cache.LastRecallAt or 0)) >= 0.35 then
-        for _, bEntry in ipairs(boothEntries) do
-            local r = bEntry.rung
-            local isWantedRung = (r >= minSellRung) or ((basketCounts[r] or 0) > 0) or (r == 4 and forceUnlock4)
-            -- When standing permanently on StockPad, never recall Box 1 (let Booth stay 9/9 full so excess Box 1 stacks x5 to combine & VIPs auto-swap!)
-            if permanentStockPad and r == 1 then
-                isWantedRung = true
+
+    -- 2A. Emergency Non-Browsed Slot Free: when Booth is 100% full and a Picky VIP / Celebrity Order needs an unlocked Box 2..5 in our inventory,
+    -- recall 1 non-browsed Box 1 (preferring Slot 1 when CanStock==false since server MysteryStoreFill NEVER evicts Slot 1!)
+    local recalledThisTick = false
+    if totalBooth >= maxSlots and #boothEntries > 1 and (now - (Runtime.Cache.LastRecallAt or 0)) >= 0.25 then
+        local urgentRung: number? = nil
+        for r = 5, 2, -1 do
+            if not desiredLocks[r] and (invCounts[r] or 0) > 0 and (wantedCounts[r] or 0) > (boothCounts[r] or 0) then
+                if canStockAttr == false or (waitingByRung[r] or 0) > 0 or (basketCounts[r] or 0) > (boothCounts[r] or 0) then
+                    urgentRung = r
+                    break
+                end
             end
-            if not isWantedRung then
+        end
+        if urgentRung ~= nil then
+            local bestSlot: number? = nil
+            local bestScore = 9999
+            for _, bEntry in ipairs(boothEntries) do
+                if bEntry.rung < urgentRung and bEntry.rung <= 2 and not browsingSlots[bEntry.slot] and (basketCounts[bEntry.rung] or 0) <= 0 then
+                    -- Prefer Slot 1 when CanStock==false (server never auto-evicts Slot 1!), otherwise prefer lowest-rung non-browsed slot
+                    local slotBias = (canStockAttr == false and bEntry.slot == 1) and -50 or bEntry.slot
+                    local score = (bEntry.rung * 100) + slotBias
+                    if score < bestScore then
+                        bestScore = score
+                        bestSlot = bEntry.slot
+                    end
+                end
+            end
+            if bestSlot ~= nil then
                 Runtime.Cache.LastRecallAt = os.clock()
-                local okU, resU = pcall(plot.Invoke, plot, NET.UnstockBox, bEntry.slot)
-                if okU and resU == true then
+                local okUrg, resUrg = pcall(plot.Invoke, plot, NET.UnstockBox, bestSlot)
+                if okUrg and resUrg == true then
+                    recalledThisTick = true
                     Runtime.Stats.BoxesRecalled = (Runtime.Stats.BoxesRecalled or 0) + 1
                     Runtime.Helpers.InvalidatePlotSave(plot, VAR.Booth)
-                    Log("INFO", "[DuckkEvent] Recalled leaked Box %d from Booth slot #%d (goodOnBooth=%d)", r, bEntry.slot, goodOnBooth)
-                    break
+                    Log("INFO", "[DuckkEvent] Freed Booth slot #%d for VIP/Order Box %d", bestSlot, urgentRung)
+                end
+            end
+        end
+    end
+
+    -- 2B. Recall leaked unwanted boxes (never recalling a slot currently being browsed, and keeping Box 1 when anchored on StockPad)
+    if not recalledThisTick and Config.AutoUnstockLeak ~= false and not inRushWindow and minSellRung >= 2 and goodOnBooth >= 1 and #boothEntries > 1 and (now - (Runtime.Cache.LastRecallAt or 0)) >= 0.35 then
+        for _, bEntry in ipairs(boothEntries) do
+            if not browsingSlots[bEntry.slot] then
+                local r = bEntry.rung
+                local isWantedRung = (r >= minSellRung) or ((basketCounts[r] or 0) > 0) or (r == 4 and forceUnlock4) or (r == 3 and unlockBox3Special)
+                if permanentStockPad and r == 1 then
+                    isWantedRung = true
+                end
+                if not isWantedRung then
+                    Runtime.Cache.LastRecallAt = os.clock()
+                    local okU, resU = pcall(plot.Invoke, plot, NET.UnstockBox, bEntry.slot)
+                    if okU and resU == true then
+                        Runtime.Stats.BoxesRecalled = (Runtime.Stats.BoxesRecalled or 0) + 1
+                        Runtime.Helpers.InvalidatePlotSave(plot, VAR.Booth)
+                        Log("INFO", "[DuckkEvent] Recalled leaked Box %d from Booth slot #%d (goodOnBooth=%d)", r, bEntry.slot, goodOnBooth)
+                        break
+                    end
                 end
             end
         end
     end
 
     -- 3. Decide StockPad anchor: in StandStillFastFarm mode, stand 100% motionless on StockPad permanently (0 teleports ever!)
-    local padPart = DuckkEvent.Booth.FindStockPad(plot)
-    local canStockAttr = padPart and padPart:GetAttribute("CanStock")
-    local serverAllowsStock = (padPart ~= nil) and (canStockAttr ~= false)
 
     local wantPad = false
     if permanentStockPad and padPart ~= nil then
@@ -4756,34 +5143,61 @@ function DuckkEvent.Boosts.StepConsumables(plot)
     local inv = Runtime.Helpers.GetSaveInventory("Consumable")
     if not inv or next(inv) == nil then return end
 
+    local pauseLower = false
+    local ff = Modules.FFlags
+    if ff and type(ff.Get) == "function" and type(ff.Keys) == "table" and ff.Keys.Boosts_PauseLowerTiers ~= nil then
+        local okF, valF = pcall(ff.Get, ff.Keys.Boosts_PauseLowerTiers)
+        pauseLower = (okF and valF == true)
+    end
+
     for axis, itemName in pairs(itemsMap) do
-        local activeRem = 0
-        for t = 2, 1, -1 do
-            local bId = Modules.MysteryBoostsUtil.Id and Modules.MysteryBoostsUtil.Id(axis, t)
-            if bId then
-                local sec = GetBoostTimerSeconds(bId)
-                if sec > activeRem then activeRem = sec end
-            end
+        local bId2 = Modules.MysteryBoostsUtil.Id and Modules.MysteryBoostsUtil.Id(axis, 2) or (itemName .. "2")
+        local bId1 = Modules.MysteryBoostsUtil.Id and Modules.MysteryBoostsUtil.Id(axis, 1) or (itemName .. "1")
+        local rem2 = GetBoostTimerSeconds(bId2)
+        local rem1 = GetBoostTimerSeconds(bId1)
+        local allow2 = DuckkEvent.Boosts.IsBoostAllowed(itemName, 2)
+        local allow1 = DuckkEvent.Boosts.IsBoostAllowed(itemName, 1)
+
+        local wantTier: number? = nil
+        local wantBoostId: string? = nil
+        if allow2 and rem2 <= 25 and (pauseLower or rem1 <= 25) then
+            wantTier = 2
+            wantBoostId = bId2
         end
-        if activeRem <= 15 then
-            local chosenUid, chosenTier, chosenBoostId = nil, 0, nil
+
+        local chosenUid: string? = nil
+        if wantTier == 2 then
             for uid, d in pairs(inv) do
-                if type(d) == "table" and tostring(d.id or d._id or "") == itemName then
+                if type(d) == "table" and d._lk ~= true and tostring(d.id or d._id or "") == itemName then
                     local t = math.clamp(math.floor(tonumber(d.tn or d.tier or 1) or 1), 1, 2)
-                    if DuckkEvent.Boosts.IsBoostAllowed(itemName, t) and t > chosenTier then
-                        chosenTier = t
+                    if t == 2 and (tonumber(d._am) or 1) >= 1 then
                         chosenUid = tostring(uid)
-                        chosenBoostId = Modules.MysteryBoostsUtil.Id and Modules.MysteryBoostsUtil.Id(axis, t) or (itemName .. tostring(t))
+                        break
                     end
                 end
             end
-            if chosenUid and chosenBoostId and (now - (Runtime.Cache.BoostConsumeCooldown[chosenBoostId] or 0)) >= 5.0 then
-                local okC, resC = pcall(Modules.Network.Invoke, "Consumables_Consume", chosenUid, 1)
-                if okC and resC ~= false then
-                    Runtime.Cache.BoostConsumeCooldown[chosenBoostId] = now
-                    Log("INFO", "[DuckkEvent] Activated Economic Boost [%s Tier %d]", itemName, chosenTier)
-                    task.wait(0.08)
+        end
+
+        if not chosenUid and allow1 and rem2 <= 0 and rem1 <= 25 then
+            wantTier = 1
+            wantBoostId = bId1
+            for uid, d in pairs(inv) do
+                if type(d) == "table" and d._lk ~= true and tostring(d.id or d._id or "") == itemName then
+                    local t = math.clamp(math.floor(tonumber(d.tn or d.tier or 1) or 1), 1, 2)
+                    if t == 1 and (tonumber(d._am) or 1) >= 1 then
+                        chosenUid = tostring(uid)
+                        break
+                    end
                 end
+            end
+        end
+
+        if chosenUid and wantBoostId and wantTier and (now - (Runtime.Cache.BoostConsumeCooldown[wantBoostId] or 0)) >= 5.0 then
+            local okC, resC = pcall(Modules.Network.Invoke, "Consumables_Consume", chosenUid, 1)
+            if okC and resC ~= false then
+                Runtime.Cache.BoostConsumeCooldown[wantBoostId] = now
+                Log("INFO", "[DuckkEvent] Activated Economic Boost [%s Tier %d]", itemName, wantTier)
+                task.wait(0.08)
             end
         end
     end
@@ -4847,6 +5261,9 @@ function DuckkEvent.Boosts.StepEventPass()
     if passId == "" then return end
     local ok, state = pcall(Modules.Network.Invoke, Modules.EventPassTypes.NET.Get, passId)
     if not ok or type(state) ~= "table" or state.Buying == false then return end
+    if Modules.EventPassCmds and type(Modules.EventPassCmds.Apply) == "function" then
+        callWithSavedIdentity(Modules.EventPassCmds.Apply, state)
+    end
     local passCfg = Modules.EventPassUtil.Get and Modules.EventPassUtil.Get(passId)
     local weekSet = passCfg and Modules.EventPassUtil.WeekSet and Modules.EventPassUtil.WeekSet(passCfg, state.Week or 1)
     if not weekSet or type(weekSet.Tiers) ~= "table" then return end
@@ -4868,7 +5285,9 @@ function DuckkEvent.Boosts.StepEventPass()
                 for _, card in ipairs(cards) do
                     local soon = Modules.EventPassUtil.ComingSoon and Modules.EventPassUtil.ComingSoon(card)
                     local soldOut = Modules.EventPassUtil.SoldOut and Modules.EventPassUtil.SoldOut(card)
-                    if not soon and not soldOut and card.Key and not owned[card.Key] and type(card.Cost) == "number" and stars >= card.Cost then
+                    local gateOk = (not card.Gate) or (Modules.InstancingCmds and Modules.InstancingCmds.IsInInstance and Modules.InstancingCmds.IsInInstance(card.Gate) == true)
+                    local premOk = (not card.Premium) or (state.Premium == true)
+                    if not soon and not soldOut and gateOk and premOk and card.Key and not owned[card.Key] and type(card.Cost) == "number" and stars >= card.Cost then
                         local isChaseCard = false
                         if type(card.Item) == "function" then
                             local okIt, itemObj = pcall(card.Item)
