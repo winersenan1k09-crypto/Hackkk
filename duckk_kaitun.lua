@@ -4106,40 +4106,62 @@ function DuckkEvent.Boxes.GetBestStatPetAnchor()
     local bestUid: string? = nil
     local bestDmg = 1
     local bestId = "None"
+    local usableTeamPets = 0
 
     if type(invPets) == "table" then
         local petsDir = Modules.Directory and Modules.Directory.Pets
         for uid, d in pairs(invPets) do
             if type(d) == "table" and type(d.id) == "string" then
+                local amt = math.max(1, math.floor(tonumber(d._am) or 1))
+                local pd = SafeDirLookup(petsDir, d.id)
+                local chaseCat = Runtime.Helpers.GetChaseCategory(d.id, pd)
                 local baseDmg = ROSTER_SLOT_DAMAGE[d.id]
-                if baseDmg then
-                    local pd = SafeDirLookup(petsDir, d.id)
-                    if not Runtime.Helpers.GetChaseCategory(d.id, pd) then
-                        local mult = 1.0
-                        local ptVal = tonumber(d.pt) or 0
-                        if ptVal == 1 then
-                            mult = 1.5
-                        elseif ptVal == 2 then
-                            mult = 2.0
-                        end
-                        if d.sh == true then
-                            mult = mult * 1.75
-                        end
-                        local dmg = math.ceil(baseDmg * mult - 1e-6)
-                        if dmg > bestDmg then
-                            bestDmg = dmg
-                            bestUid = tostring(uid)
-                            bestId = d.id
-                        end
+                if chaseCat ~= nil then
+                    usableTeamPets = usableTeamPets + amt
+                elseif baseDmg then
+                    usableTeamPets = usableTeamPets + amt
+                    local mult = 1.0
+                    local ptVal = tonumber(d.pt) or 0
+                    if ptVal == 1 then
+                        mult = 1.5
+                    elseif ptVal == 2 then
+                        mult = 2.0
+                    end
+                    if d.sh == true then
+                        mult = mult * 1.75
+                    end
+                    local dmg = math.ceil(baseDmg * mult - 1e-6)
+                    if dmg > bestDmg then
+                        bestDmg = dmg
+                        bestUid = tostring(uid)
+                        bestId = d.id
                     end
                 end
             end
         end
     end
 
+    local maxEquipped = Runtime.Helpers.GetMaxEquippedPets()
     Runtime.Stats.BestStatPetDmg = bestDmg
     Runtime.Stats.BestStatPetId = bestId
-    return bestUid, bestDmg, bestId
+    Runtime.Stats.UsableTeamPets = usableTeamPets
+    Runtime.Stats.MaxEquippedPets = maxEquipped
+    return bestUid, bestDmg, bestId, usableTeamPets, maxEquipped
+end
+
+function DuckkEvent.Boxes.GetMinSellRung(bestDmg: number, usableTeamPets: number, maxEquipped: number, mode: string, total5: number, basket4: number): number
+    -- Progressive Power Bootstrap: fill equipped team slots & climb stat-pet ladder (3 -> 12 -> 96 -> 380+) before hoarding for Box 5
+    local targetTeam = math.min(maxEquipped, 15)
+    if usableTeamPets < targetTeam or bestDmg < 12 then
+        return 1
+    elseif bestDmg < 96 then
+        return 2
+    elseif bestDmg < 380 or mode == "MAX_HUGE" then
+        return 3
+    end
+    local minBox5Before4 = math.max(0, math.floor(tonumber(Config.MinBox5BeforeBox4) or 1))
+    local allowBox4 = (mode ~= "CELEBRITY_BOX5_FIRST") or (total5 >= minBox5Before4) or (basket4 > 0)
+    return allowBox4 and 4 or 5
 end
 
 function DuckkEvent.Boxes.GetBoxRung(boxId: string): number?
@@ -4332,12 +4354,18 @@ function DuckkEvent.Boxes.StepCombine(plot)
     if (now - (Runtime.Cache.LastCombineStepAt or 0)) < 0.45 then return end
     Runtime.Cache.LastCombineStepAt = now
 
-    local _, bestStatDmg = DuckkEvent.Boxes.GetBestStatPetAnchor()
-    local invCounts, invStacks, boothCounts, _, totalBooth, _, sales = DuckkEvent.Boxes.ScanState(plot)
+    local _, bestStatDmg, _, usableTeamPets, maxEquipped = DuckkEvent.Boxes.GetBestStatPetAnchor()
+    local invCounts, invStacks, boothCounts, _, totalBooth = DuckkEvent.Boxes.ScanState(plot)
     local mode = DuckkEvent.Boxes.ResolveEffectiveStrategy()
     local _, basketCounts = DuckkEvent.Booth.GetActiveDemand(plot)
+    local total5 = (invCounts[5] or 0) + (boothCounts[5] or 0)
+    local minSellRung = DuckkEvent.Boxes.GetMinSellRung(bestStatDmg, usableTeamPets, maxEquipped, mode, total5, basketCounts[4] or 0)
 
-    local bootstrapHoldOne = (sales < 1 and totalBooth == 0 and bestStatDmg <= 1)
+    -- Stage 1 Team Fill: do not merge Box 1 until full pet team is equipped & base stat pet >= 12
+    local targetTeam = math.min(maxEquipped, 15)
+    if minSellRung == 1 and usableTeamPets < targetTeam then
+        return
+    end
 
     for r = 1, 4 do
         if not IsRunning() then break end
@@ -4347,17 +4375,29 @@ function DuckkEvent.Boxes.StepCombine(plot)
 
         local ratio = DuckkEvent.Boxes.GetRatio(r)
         local keepInRung = basketCounts[r] or 0
-        if r == 1 and bootstrapHoldOne then
-            keepInRung = math.max(keepInRung, 1)
+
+        -- CRITICAL SERVER RULE: If Booth is empty (totalBooth == 0), server spawns 0 customers & blocks Box 2..5 on StockPad.
+        -- Always keep 1x Box 1 ready as the Store-Open anchor whenever totalBooth == 0!
+        if r == 1 then
+            if minSellRung == 1 then
+                keepInRung = math.max(keepInRung, math.max(0, 3 - (boothCounts[1] or 0)))
+            elseif totalBooth == 0 then
+                keepInRung = math.max(keepInRung, 1)
+            end
+        elseif r == 2 and minSellRung == 2 then
+            keepInRung = math.max(keepInRung, math.max(0, 2 - (boothCounts[2] or 0)))
+        elseif r == 3 and minSellRung == 3 then
+            keepInRung = math.max(keepInRung, math.max(0, 2 - (boothCounts[3] or 0)))
         elseif r == 4 then
-            local total5 = (invCounts[5] or 0) + (boothCounts[5] or 0)
-            if mode == "TITANIC_FIRST" then
+            total5 = (invCounts[5] or 0) + (boothCounts[5] or 0)
+            if minSellRung <= 3 and (boothCounts[4] or 0) == 0 and total5 == 0 then
+                keepInRung = math.max(keepInRung, 1)
+            elseif mode == "TITANIC_FIRST" then
                 local buf5 = math.max(1, math.floor(tonumber(Config.TitanicFirstBox5Buffer) or 2))
                 if total5 >= buf5 then
                     break
                 end
             else
-                -- CELEBRITY_BOX5_FIRST: fill Box 5 up to TargetBox5Buffer first, then keep Box4OverflowKeep for Big Spenders
                 local target5 = math.max(1, math.floor(tonumber(Config.TargetBox5Buffer) or 4))
                 if total5 >= target5 then
                     local overflowKeep4 = math.max(0, math.floor(tonumber(Config.Box4OverflowKeep) or 2))
@@ -4369,12 +4409,11 @@ function DuckkEvent.Boxes.StepCombine(plot)
         local mergeableTotal = math.max(0, (invCounts[r] or 0) - keepInRung)
         local maxSetsWanted = math.floor(mergeableTotal / ratio)
         if r == 4 then
-            local total5 = (invCounts[5] or 0) + (boothCounts[5] or 0)
+            total5 = (invCounts[5] or 0) + (boothCounts[5] or 0)
             local target5 = (mode == "TITANIC_FIRST")
                 and math.max(1, math.floor(tonumber(Config.TitanicFirstBox5Buffer) or 2))
                 or math.max(1, math.floor(tonumber(Config.TargetBox5Buffer) or 4))
             if total5 < target5 then
-                -- Even if we have more Box 4, cap initial rush or let surplus respect overflowKeep4
                 local deficit5 = target5 - total5
                 local overflowKeep4 = (mode == "TITANIC_FIRST") and 999999 or math.max(0, math.floor(tonumber(Config.Box4OverflowKeep) or 2))
                 local afterDeficitAvail4 = mergeableTotal - (deficit5 * ratio)
@@ -4402,7 +4441,7 @@ function DuckkEvent.Boxes.StepCombine(plot)
                 end
             end
             if mergedAny then
-                invCounts, invStacks, boothCounts, _, totalBooth, _, sales = DuckkEvent.Boxes.ScanState(plot)
+                invCounts, invStacks, boothCounts, _, totalBooth = DuckkEvent.Boxes.ScanState(plot)
             end
         end
     end
@@ -4450,19 +4489,27 @@ function DuckkEvent.Booth.Step(plot)
         return
     end
 
-    local _, bestStatDmg = DuckkEvent.Boxes.GetBestStatPetAnchor()
+    local _, bestStatDmg, _, usableTeamPets, maxEquipped = DuckkEvent.Boxes.GetBestStatPetAnchor()
+    local prevSales = tonumber(Runtime.Cache.LastObservedSales) or 0
     local invCounts, _, boothCounts, boothEntries, totalBooth, maxSlots, sales = DuckkEvent.Boxes.ScanState(plot)
+    if sales > prevSales then
+        Runtime.Cache.LastObservedSales = sales
+        Runtime.Cache.LastEquipBestAt = 0
+    end
+
     local mode = DuckkEvent.Boxes.ResolveEffectiveStrategy()
     local wantedCounts, basketCounts = DuckkEvent.Booth.GetActiveDemand(plot)
 
     local total5 = (invCounts[5] or 0) + (boothCounts[5] or 0)
-    local minBox5Before4 = math.max(0, math.floor(tonumber(Config.MinBox5BeforeBox4) or 1))
-    local allowBox4 = (mode ~= "CELEBRITY_BOX5_FIRST") or (total5 >= minBox5Before4) or ((basketCounts[4] or 0) > 0)
+    local minSellRung = DuckkEvent.Boxes.GetMinSellRung(bestStatDmg, usableTeamPets, maxEquipped, mode, total5, basketCounts[4] or 0)
+    Runtime.Stats.MinSellRung = minSellRung
 
+    -- Unlock any rung >= minSellRung (and if Booth has 0 high-tier boxes while holding Box 4, allow Box 4 to keep store stocked)
+    local forceUnlock4 = (minSellRung == 5) and ((boothCounts[5] or 0) == 0) and ((invCounts[5] or 0) == 0) and ((invCounts[4] or 0) > 0)
     local desiredLocks: { [number]: boolean } = {
-        [2] = (basketCounts[2] or 0) <= 0,
-        [3] = (mode ~= "MAX_HUGE") and ((basketCounts[3] or 0) <= 0),
-        [4] = not allowBox4,
+        [2] = (minSellRung > 2) and ((basketCounts[2] or 0) <= 0),
+        [3] = (minSellRung > 3) and ((basketCounts[3] or 0) <= 0),
+        [4] = (minSellRung > 4) and (not forceUnlock4) and ((basketCounts[4] or 0) <= 0),
         [5] = false,
     }
 
@@ -4478,57 +4525,74 @@ function DuckkEvent.Booth.Step(plot)
                 local okL, resL = pcall(plot.Invoke, plot, NET.LockBox, r, wantLocked)
                 if okL and resL == true then
                     curLocks[tostring(r)] = wantLocked
-                    Log("INFO", "[DuckkEvent] Box %d %s (%s)", r, wantLocked and "LOCKED" or "UNLOCKED", mode)
+                    Log("INFO", "[DuckkEvent] Box %d %s (minSell=B%d, %s)", r, wantLocked and "LOCKED" or "UNLOCKED", minSellRung, mode)
                     task.wait(0.08)
                 end
             end
         end
     end
 
-    -- 2. Recall leaked Box 1 / unwanted Box 2-3 off Booth via BX_Recall so Bargain Hunters never burn boxes
-    local isBootstrap = (sales < 1 and bestStatDmg <= 1)
-    if Config.AutoUnstockLeak ~= false and not isBootstrap and #boothEntries > 0 and (now - (Runtime.Cache.LastRecallAt or 0)) >= 0.35 then
+    -- Count desired boxes currently sitting on Booth
+    local goodOnBooth = 0
+    for r = 1, 5 do
+        if r >= minSellRung or (basketCounts[r] or 0) > 0 or (r == 4 and forceUnlock4) then
+            goodOnBooth = goodOnBooth + (boothCounts[r] or 0)
+        end
+    end
+
+    -- 2. Recall unwanted lower-rung boxes ONLY when goodOnBooth >= 1 so Booth NEVER drops to 0 in stock (which freezes customer spawns!)
+    if Config.AutoUnstockLeak ~= false and minSellRung >= 2 and goodOnBooth >= 1 and #boothEntries > 1 and (now - (Runtime.Cache.LastRecallAt or 0)) >= 0.35 then
         for _, bEntry in ipairs(boothEntries) do
             local r = bEntry.rung
-            local unwanted = false
-            if r == 1 then
-                unwanted = (basketCounts[1] or 0) <= 0
-            elseif r == 2 then
-                unwanted = (basketCounts[2] or 0) <= 0
-            elseif r == 3 then
-                unwanted = (mode ~= "MAX_HUGE") and ((basketCounts[3] or 0) <= 0)
-            end
-            if unwanted then
+            local isWantedRung = (r >= minSellRung) or ((basketCounts[r] or 0) > 0) or (r == 4 and forceUnlock4)
+            if not isWantedRung then
                 Runtime.Cache.LastRecallAt = os.clock()
                 local okU, resU = pcall(plot.Invoke, plot, NET.UnstockBox, bEntry.slot)
                 if okU and resU == true then
                     Runtime.Stats.BoxesRecalled = (Runtime.Stats.BoxesRecalled or 0) + 1
                     Runtime.Helpers.InvalidatePlotSave(plot, VAR.Booth)
-                    Log("INFO", "[DuckkEvent] Recalled leaked Box %d from Booth slot #%d", r, bEntry.slot)
+                    Log("INFO", "[DuckkEvent] Recalled anchor/leaked Box %d from Booth slot #%d (goodOnBooth=%d)", r, bEntry.slot, goodOnBooth)
                     break
                 end
             end
         end
     end
 
-    -- 3. Decide whether character should step onto StockPad right now (Just-In-Time VIP Stocking)
+    -- 3. Decide whether character should step onto StockPad right now (respecting server StockPad CanStock attribute!)
+    local padPart = DuckkEvent.Booth.FindStockPad(plot)
+    local canStockAttr = padPart and padPart:GetAttribute("CanStock")
+    local serverAllowsStock = (padPart ~= nil) and (canStockAttr ~= false)
+
     local wantPad = false
-    if Config.AutoStockBooth ~= false then
-        if isBootstrap and totalBooth == 0 and (invCounts[1] or 0) > 0 then
+    if Config.AutoStockBooth ~= false and serverAllowsStock then
+        if minSellRung == 1 then
+            -- Stage 1 Power Bootstrap: keep up to 4 boxes on Booth so customers buy nonstop every 2.5s
+            if totalBooth < math.min(maxSlots, 4) then
+                wantPad = true
+            end
+        elseif totalBooth == 0 then
+            -- Store is closed (0 in stock): place 1x Box 1 (or unlocked box) immediately so customers start spawning!
             wantPad = true
         else
+            -- Store is open: step on StockPad when an unlocked desired rung has customer demand (or CanStock is true with 0 Box 1 in bag)
+            local hasUnlockedUpperInv = false
             for r = 5, 2, -1 do
-                if not desiredLocks[r] and (invCounts[r] or 0) > 0 and (wantedCounts[r] or 0) > (boothCounts[r] or 0) then
-                    if totalBooth < maxSlots or (boothCounts[1] or 0) > 0 or (boothCounts[2] or 0) > 0 then
-                        wantPad = true
-                        break
+                if not desiredLocks[r] and (invCounts[r] or 0) > 0 then
+                    hasUnlockedUpperInv = true
+                    if (wantedCounts[r] or 0) > (boothCounts[r] or 0) then
+                        if totalBooth < maxSlots or (boothCounts[1] or 0) > 0 or (boothCounts[2] or 0) > 0 then
+                            wantPad = true
+                            break
+                        end
                     end
                 end
+            end
+            if not wantPad and hasUnlockedUpperInv and (invCounts[1] or 0) == 0 and canStockAttr == true then
+                wantPad = true
             end
         end
     end
 
-    local padPart = wantPad and DuckkEvent.Booth.FindStockPad(plot) or nil
     Runtime.Cache.WantStandOnStockPad = (wantPad and padPart ~= nil)
     Runtime.Cache.StockPadTargetPos = padPart and (padPart.Position + Vector3.new(0, (padPart.Size.Y * 0.5) + 2.8, 0)) or nil
     Runtime.Stats.StandingOnStockPad = Runtime.Cache.WantStandOnStockPad
@@ -5601,6 +5665,7 @@ function Runtime.Helpers.EnsureItemsUpdateHook()
                 Runtime.Cache.WebhookInvDirty = true
                 Runtime.Cache.GiftBagDirty = true
                 Runtime.Cache.MailInvDirty = true
+                Runtime.Cache.LastEquipBestAt = 0
             end
         end)
     end
@@ -6609,8 +6674,15 @@ function Runtime.Helpers.RunManagerTick(): boolean
     local mode = DuckkEvent.Boxes.ResolveEffectiveStrategy()
     local inv5 = (Runtime.Stats.BoxCounts and Runtime.Stats.BoxCounts[5]) or 0
     local bth5 = (Runtime.Stats.BoothBoxCounts and Runtime.Stats.BoothBoxCounts[5]) or 0
+    local minSell = tonumber(Runtime.Stats.MinSellRung) or 4
     if Runtime.Cache.WantStandOnStockPad then
-        Runtime.Stats.Phase = string.format("JIT VIP Stocking (L%d/%d)", curLevel, maxLvl)
+        Runtime.Stats.Phase = string.format("Stocking Booth B%d+ (L%d/%d)", minSell, curLevel, maxLvl)
+    elseif minSell <= 3 and mode ~= "MAX_HUGE" then
+        Runtime.Stats.Phase = string.format("Pet Ladder -> B%d+ (%d/%d Pets | Dmg %s)",
+            minSell,
+            tonumber(Runtime.Stats.UsableTeamPets) or 0,
+            math.min(tonumber(Runtime.Stats.MaxEquippedPets) or 4, 15),
+            UI.FormatCompactNumber(tonumber(Runtime.Stats.BestStatPetDmg) or 1))
     elseif curLevel < maxLvl then
         Runtime.Stats.Phase = string.format("Store Rush L%d/%d (%s)", curLevel, maxLvl, mode)
     else
