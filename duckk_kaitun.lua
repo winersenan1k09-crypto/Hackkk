@@ -165,7 +165,11 @@ local DEFAULT_CONFIG = {
     AutoBuffPetSpeed = true,
     PetSpeedMultiplier = 9999,
     AutoCollectOrbs = true,
-    TapInterval = 0.033,
+    AutoConsumeToys = true,
+    AutoZoneFlags = true,
+    AutoZoneSprinklers = true,
+    AutoUltimates = true,
+    TapInterval = 0.06,
     FarmLoopInterval = 0.05,
     OrbSweepInterval = 0.12,
 
@@ -1092,6 +1096,9 @@ local Modules = {
     SettingsCmds = SafeRequire(Library, "Client", "SettingsCmds"),
     CurrencyCmds = SafeRequire(Library, "Client", "CurrencyCmds"),
     BoostCmds = SafeRequire(Library, "Client", "BoostCmds"),
+    BuffCmds = SafeRequireFast(Library, "Client", "BuffCmds"),
+    FlexibleFlagCmds = SafeRequireFast(Library, "Client", "FlexibleFlagCmds"),
+    UltimateCmds = SafeRequireFast(Library, "Client", "UltimateCmds"),
     FruitCmds = SafeRequire(Library, "Client", "FruitCmds"),
     PotionCmds = SafeRequire(Library, "Client", "PotionCmds"),
     EnchantCmds = SafeRequire(Library, "Client", "EnchantCmds"),
@@ -3336,9 +3343,11 @@ local AUTO_ENCHANT_WEIGHTS: { [string]: number } = {
     ["super lightning"] = 135,
     ["chest breaker"] = 130,
     ["treasure hunter"] = 120,
+    ["happy pets"] = 115,
     ["strong pets"] = 110,
     ["criticals"] = 95,
     ["coins"] = 85,
+    ["swift taps"] = 80,
     ["tap power"] = 75,
     ["diamonds"] = 60,
     ["speed"] = 40,
@@ -5166,21 +5175,20 @@ function DuckkEvent.Booth.Step(plot)
     local canStockAttr = padPart and padPart:GetAttribute("CanStock")
     local serverAllowsStock = (padPart ~= nil) and (canStockAttr ~= false)
 
-    -- 2A. Emergency Non-Browsed Slot Free: when Booth is 100% full and a Picky VIP / Celebrity Order (or unseeded Box 4/5) needs a slot,
-    -- recall 1 non-browsed Box 1 (preferring Slot 1 when CanStock==false since server MysteryStoreFill NEVER evicts Slot 1!)
+    -- 2A. Emergency Non-Browsed Slot 1 Free: ONLY when CanStock==false (meaning Slots 2..N have no lower box for server auto-evict, leaving Slot 1!),
+    -- free Slot 1 once (4s cooldown) and immediately latch StockingBatchActive so Box 4/5 lands cleanly on the Booth!
     local recalledThisTick = false
-    if totalBooth >= maxSlots and #boothEntries > 1 and (now - (Runtime.Cache.LastRecallAt or 0)) >= 0.25 then
+    local batchReadyForUrgent = (Runtime.Cache.StockingBatchActive == true) or ((now - (Runtime.Cache.LastStockBatchDoneAt or 0)) >= 2.0)
+    if totalBooth >= maxSlots and canStockAttr == false and batchReadyForUrgent and #boothEntries > 1 and (now - (Runtime.Cache.LastRecallAt or 0)) >= 4.0 then
         local urgentRung: number? = nil
         local isPreseedOnly = false
         for r = 5, 2, -1 do
             if not desiredLocks[r] and (invCounts[r] or 0) > 0 then
                 if (wantedCounts[r] or 0) > (boothCounts[r] or 0) then
-                    if canStockAttr == false or (waitingByRung[r] or 0) > 0 or (basketCounts[r] or 0) > (boothCounts[r] or 0) then
-                        urgentRung = r
-                        isPreseedOnly = false
-                        break
-                    end
-                elseif r >= 4 and r >= minSellRung and (boothCounts[r] or 0) == 0 and canStockAttr == false and (now - (Runtime.Cache.LastPreseedRecallAt or 0)) >= 8.0 then
+                    urgentRung = r
+                    isPreseedOnly = false
+                    break
+                elseif r >= 4 and r >= minSellRung and (boothCounts[r] or 0) == 0 and (now - (Runtime.Cache.LastPreseedRecallAt or 0)) >= 12.0 then
                     urgentRung = r
                     isPreseedOnly = true
                     break
@@ -5192,8 +5200,7 @@ function DuckkEvent.Booth.Step(plot)
             local bestScore = 9999
             for _, bEntry in ipairs(boothEntries) do
                 if bEntry.rung < urgentRung and bEntry.rung <= 2 and not browsingSlots[bEntry.slot] and (basketCounts[bEntry.rung] or 0) <= 0 then
-                    -- Prefer Slot 1 when CanStock==false (server never auto-evicts Slot 1!), otherwise prefer lowest-rung non-browsed slot
-                    local slotBias = (canStockAttr == false and bEntry.slot == 1) and -50 or bEntry.slot
+                    local slotBias = (bEntry.slot == 1) and -50 or bEntry.slot
                     local score = (bEntry.rung * 100) + slotBias
                     if score < bestScore then
                         bestScore = score
@@ -5210,6 +5217,8 @@ function DuckkEvent.Booth.Step(plot)
                 local okUrg, resUrg = pcall(plot.Invoke, plot, NET.UnstockBox, bestSlot)
                 if okUrg and resUrg == true then
                     recalledThisTick = true
+                    Runtime.Cache.StockingBatchActive = true
+                    Runtime.Cache.StockBatchStartedAt = recallTs
                     Runtime.Stats.BoxesRecalled = (Runtime.Stats.BoxesRecalled or 0) + 1
                     Runtime.Helpers.InvalidatePlotSave(plot, VAR.Booth)
                     Log("INFO", "[DuckkEvent] Freed Booth slot #%d for VIP/Order Box %d", bestSlot, urgentRung)
@@ -5218,13 +5227,21 @@ function DuckkEvent.Booth.Step(plot)
         end
     end
 
-    -- 2B. Recall leaked unwanted Box 2/3 (never recalling browsed slots, and ALWAYS keeping Box 1 as shelf filler so Booth stays full 45-90s between trips!)
-    if not recalledThisTick and Config.AutoUnstockLeak ~= false and not inRushWindow and minSellRung >= 2 and goodOnBooth >= 1 and #boothEntries > 1 and (now - (Runtime.Cache.LastRecallAt or 0)) >= 0.35 then
+    -- 2B. Recall leaked unwanted Box 2/3 ONLY when off StockPad and server lock is already active (prevents re-stock ping-pong!)
+    if not recalledThisTick
+        and not Runtime.Cache.StockingBatchActive
+        and Config.AutoUnstockLeak ~= false
+        and not inRushWindow
+        and minSellRung >= 2
+        and goodOnBooth >= 1
+        and #boothEntries > 1
+        and (now - (Runtime.Cache.LastRecallAt or 0)) >= 2.0
+    then
         for _, bEntry in ipairs(boothEntries) do
             if not browsingSlots[bEntry.slot] then
                 local r = bEntry.rung
                 local isWantedRung = (r == 1) or (r >= minSellRung) or ((basketCounts[r] or 0) > 0) or (r == 4 and forceUnlock4) or (r == 3 and unlockBox3Special)
-                if not isWantedRung then
+                if not isWantedRung and DuckkEvent.Booth.IsBoxLocked(curLocks, r) == true then
                     Runtime.Cache.LastRecallAt = os.clock()
                     local okU, resU = pcall(plot.Invoke, plot, NET.UnstockBox, bEntry.slot)
                     if okU and resU == true then
@@ -5640,7 +5657,7 @@ function DuckkEvent.Combat.DispatchServerBulkJoin(assignments)
                 latchPayload[euid] = false
                 anyUnlatched = true
             end
-            if joinedUidMap[euid] ~= bUid or (now - (joinedAtMap[euid] or 0)) >= 0.75 then
+            if joinedUidMap[euid] ~= bUid or (now - (joinedAtMap[euid] or 0)) >= 4.5 then
                 joinedUidMap[euid] = bUid
                 joinedAtMap[euid] = now
                 steerPayload[euid] = { t = targetTypeId, v = bUid }
@@ -5662,10 +5679,23 @@ end
 function DuckkEvent.Combat.FocusAllPets(model, targetUid: string?)
     local pets = DuckkEvent.Combat.GetPets()
     if not pets or #pets == 0 then return end
+    Runtime.Cache.StickyPetTargets = Runtime.Cache.StickyPetTargets or {}
+    local sticky = Runtime.Cache.StickyPetTargets
+    Runtime.Cache.PetEngagedUids = Runtime.Cache.PetEngagedUids or {}
+    local engaged = Runtime.Cache.PetEngagedUids
+    table.clear(engaged)
+    if targetUid then
+        engaged[targetUid] = #pets
+    end
+
     local assignments = {}
     for _, p in ipairs(pets) do
         DuckkEvent.Combat.DirectPet(p, model)
         if targetUid then
+            local euid = tostring(p.euid or "")
+            if euid ~= "" then
+                sticky[euid] = targetUid
+            end
             table.insert(assignments, { pet = p, uid = targetUid })
         end
     end
@@ -5677,17 +5707,81 @@ end
 function DuckkEvent.Combat.SpreadPetsAcrossZone(zoneTargets)
     local pets = DuckkEvent.Combat.GetPets()
     if not pets or #pets == 0 or #zoneTargets == 0 then return end
-    local assignments = {}
-    for idx, pet in ipairs(pets) do
-        local entry = zoneTargets[((idx - 1) % #zoneTargets) + 1]
-        if entry and entry.model and entry.model.Parent then
-            DuckkEvent.Combat.DirectPet(pet, entry.model)
-            table.insert(assignments, { pet = pet, uid = entry.uid })
+
+    Runtime.Cache.StickyPetTargets = Runtime.Cache.StickyPetTargets or {}
+    local sticky = Runtime.Cache.StickyPetTargets
+    Runtime.Cache.PetEngagedUids = Runtime.Cache.PetEngagedUids or {}
+    local engaged = Runtime.Cache.PetEngagedUids
+    table.clear(engaged)
+
+    local byUid: { [string]: any } = {}
+    for _, entry in ipairs(zoneTargets) do
+        if entry and entry.uid and entry.model and entry.model.Parent then
+            byUid[entry.uid] = entry
         end
     end
+
+    local maxPerTarget = math.max(1, math.ceil(#pets / math.max(1, #zoneTargets)))
+    local assignments = {}
+    local unassignedPets = {}
+
+    -- Pass 1: Keep each pet glued to its current alive breakable (prevents mid-swing target resets when other breakables die!)
+    for _, pet in ipairs(pets) do
+        local euid = tostring(pet.euid or "")
+        local curUid = (euid ~= "") and sticky[euid] or nil
+        local entry = curUid and byUid[curUid] or nil
+        if entry and (engaged[curUid] or 0) < maxPerTarget then
+            engaged[curUid] = (engaged[curUid] or 0) + 1
+            DuckkEvent.Combat.DirectPet(pet, entry.model)
+            table.insert(assignments, { pet = pet, uid = entry.uid })
+        else
+            table.insert(unassignedPets, pet)
+        end
+    end
+
+    -- Pass 2: Assign only newly freed pets to the highest-score breakable with the fewest pets currently attacking it
+    for _, pet in ipairs(unassignedPets) do
+        local bestEntry = nil
+        local bestLoad = math.huge
+        for _, entry in ipairs(zoneTargets) do
+            if entry and entry.model and entry.model.Parent then
+                local load = engaged[entry.uid] or 0
+                if load < bestLoad then
+                    bestLoad = load
+                    bestEntry = entry
+                    if load == 0 then
+                        break
+                    end
+                end
+            end
+        end
+        if bestEntry then
+            local euid = tostring(pet.euid or "")
+            if euid ~= "" then
+                sticky[euid] = bestEntry.uid
+            end
+            engaged[bestEntry.uid] = (engaged[bestEntry.uid] or 0) + 1
+            DuckkEvent.Combat.DirectPet(pet, bestEntry.model)
+            table.insert(assignments, { pet = pet, uid = bestEntry.uid })
+        end
+    end
+
     if #assignments > 0 then
         DuckkEvent.Combat.DispatchServerBulkJoin(assignments)
     end
+end
+
+function Runtime.Helpers.EnsureBreakablesWakeHook()
+    if Runtime.Cache.BreakablesWakeBound then return end
+    local things = Workspace:FindFirstChild("__THINGS")
+    local brkFolder = things and things:FindFirstChild("Breakables")
+    if not brkFolder then return end
+    Runtime.Cache.BreakablesWakeBound = true
+    local function markDirty()
+        Runtime.Cache.BreakablesDirty = true
+    end
+    BindConn(brkFolder.ChildRemoved, markDirty)
+    BindConn(brkFolder.ChildAdded, markDirty)
 end
 
 function DuckkEvent.Combat.GetBreakZoneBounds(plot)
@@ -5722,11 +5816,15 @@ function DuckkEvent.Combat.BelongsToMyStore(model: Instance, attrs: any, plotId:
     return false
 end
 
+local BREAKABLE_SCAN_CLASSES = { "Chest", "Comet", "Pinata", "LuckyBlock", "Coin", "Present", "Normal" }
+
 function DuckkEvent.Combat.ScoreBreakable(breakableId: string, isChest: boolean, dist: number): number
     local lower = string.lower(breakableId)
     local tierBonus = 1000
-    if isChest or string.find(lower, "vault", 1, true) or string.find(lower, "safe", 1, true) or string.find(lower, "chest", 1, true) then
-        tierBonus = 8000
+    if isChest or string.find(lower, "vault", 1, true) or string.find(lower, "safe", 1, true) or string.find(lower, "chest", 1, true)
+        or string.find(lower, "comet", 1, true) or string.find(lower, "pinata", 1, true) or string.find(lower, "jar", 1, true)
+    then
+        tierBonus = 9500
     elseif string.find(lower, "large", 1, true) or string.find(lower, "crate", 1, true) then
         tierBonus = 4000
     elseif string.find(lower, "medium", 1, true) then
@@ -5743,6 +5841,7 @@ function DuckkEvent.Combat.StepFarmTargeter(plot)
         return
     end
 
+    Runtime.Helpers.EnsureBreakablesWakeHook()
     local plotId = plot:GetId()
     local areaTag = "MysteryStoreZone_" .. tostring(plotId)
     local bzCf, bzSize = DuckkEvent.Combat.GetBreakZoneBounds(plot)
@@ -5752,27 +5851,41 @@ function DuckkEvent.Combat.StepFarmTargeter(plot)
     local targets = Runtime.Cache.TargetsBufA
     table.clear(targets)
 
-    for _, cls in ipairs({ "Chest", "Normal" }) do
-        local ok, map = pcall(Modules.BreakableFrontend.AllByInstanceAndClass, cls)
-        if ok and type(map) == "table" then
-            local isChest = (cls == "Chest")
-            for uid, data in pairs(map) do
-                local m = data and data.model
-                local attrs = data and data.clientAttributes
-                if m and m.Parent and m:IsA("Model") and DuckkEvent.Combat.BelongsToMyStore(m, attrs, plotId, areaTag, bzCf, bzSize) then
-                    local pos = m:GetPivot().Position
-                    local dist = myPos and HorizontalDist(myPos, pos) or 0
-                    local bId = tostring((data and (data.breakableId or data.id)) or m:GetAttribute("BreakableID") or cls)
-                    local score = DuckkEvent.Combat.ScoreBreakable(bId, isChest, dist)
-                    table.insert(targets, {
-                        uid = tostring(uid),
-                        model = m,
-                        pos = pos,
-                        id = bId,
-                        isChest = isChest,
-                        dist = dist,
-                        score = score,
-                    })
+    local function pushBreakableEntry(uid: any, data: any, fallbackClass: string)
+        local m = data and data.model
+        local attrs = data and data.clientAttributes
+        if m and m.Parent and m:IsA("Model") and DuckkEvent.Combat.BelongsToMyStore(m, attrs, plotId, areaTag, bzCf, bzSize) then
+            local clsName = tostring((data and data.class) or m:GetAttribute("BreakableClass") or fallbackClass)
+            local isSpecial = (clsName ~= "Normal")
+            local pos = m:GetPivot().Position
+            local dist = myPos and HorizontalDist(myPos, pos) or 0
+            local bId = tostring((data and (data.breakableId or data.id)) or m:GetAttribute("BreakableID") or clsName)
+            local score = DuckkEvent.Combat.ScoreBreakable(bId, isSpecial, dist)
+            table.insert(targets, {
+                uid = tostring(uid),
+                model = m,
+                pos = pos,
+                id = bId,
+                isChest = isSpecial,
+                dist = dist,
+                score = score,
+            })
+        end
+    end
+
+    if type(Modules.BreakableFrontend.AllByInstanceAndClasses) == "function" then
+        local okAll, mergedMap = pcall(Modules.BreakableFrontend.AllByInstanceAndClasses, table.unpack(BREAKABLE_SCAN_CLASSES))
+        if okAll and type(mergedMap) == "table" then
+            for uid, data in pairs(mergedMap) do
+                pushBreakableEntry(uid, data, "Normal")
+            end
+        end
+    else
+        for _, cls in ipairs(BREAKABLE_SCAN_CLASSES) do
+            local ok, map = pcall(Modules.BreakableFrontend.AllByInstanceAndClass, cls)
+            if ok and type(map) == "table" then
+                for uid, data in pairs(map) do
+                    pushBreakableEntry(uid, data, cls)
                 end
             end
         end
@@ -5938,12 +6051,125 @@ function DuckkEvent.Boosts.StepAccountProgression()
         end
     end
 
-    -- 3. Auto Drop TNT / TNT Crate / Coin Jar inside MysteryStore BreakZone
-    if Config.AutoDropBreakZoneItems ~= false
+    -- 3. Auto Consume Pet Toys (Toy Bone = +Pet Dmg, Squeaky Toy = +Pet Attack Speed, Toy Ball = +200% Pet Speed)
+    if Config.AutoConsumeToys ~= false
         and IsInEventInstance()
-        and activeFarmTarget ~= nil
         and type(Modules.Network.Invoke) == "function"
-        and (now - (Runtime.Cache.LastBreakZoneItemDropAt or 0)) >= 18.0
+        and (now - (Runtime.Cache.LastToysStepAt or 0)) >= 12.0
+    then
+        Runtime.Cache.LastToysStepAt = now
+        local invMisc = Runtime.Helpers.GetSaveInventory("Misc")
+        local buffsDir = Modules.Directory and Modules.Directory.Buffs
+        if type(invMisc) == "table" then
+            Runtime.Cache.ToyCooldown = Runtime.Cache.ToyCooldown or {}
+            local toySpecs = {
+                { id = "Squeaky Toy", remote = "SqueakyToy_Consume" },
+                { id = "Toy Bone", remote = "ToyBone_Consume" },
+                { id = "Toy Ball", remote = "ToyBall_Consume" },
+            }
+            for _, spec in ipairs(toySpecs) do
+                if now >= (Runtime.Cache.ToyCooldown[spec.id] or 0) then
+                    local hasItem = false
+                    for _, d in pairs(invMisc) do
+                        if type(d) == "table" and d._lk ~= true and d.id == spec.id and (tonumber(d._am) or 1) >= 1 then
+                            hasItem = true
+                            break
+                        end
+                    end
+                    if hasItem then
+                        local activeNow = false
+                        if Modules.BuffCmds and type(Modules.BuffCmds.IsActive) == "function" and type(buffsDir) == "table" and buffsDir[spec.id] ~= nil then
+                            local okB, isAct = callWithSavedIdentity(Modules.BuffCmds.IsActive, buffsDir[spec.id])
+                            activeNow = (okB and isAct == true)
+                        end
+                        if not activeNow then
+                            local okToy, resToy = pcall(Modules.Network.Invoke, spec.remote)
+                            Runtime.Cache.ToyCooldown[spec.id] = os.clock() + ((okToy and resToy ~= false) and 45.0 or 180.0)
+                            if okToy and resToy ~= false then
+                                Log("INFO", "[DuckkEvent] Activated Pet Buff [%s]", spec.id)
+                                task.wait(0.08)
+                            end
+                        else
+                            Runtime.Cache.ToyCooldown[spec.id] = now + 20.0
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    -- 4. Auto Place Zone Flags & Breakable Sprinkler inside MysteryStore BreakZone (only when anchored in BreakZone!)
+    local atBreakZone = IsInEventInstance() and (activeFarmTarget ~= nil) and (not Runtime.Cache.WantStandOnStockPad) and (not IsMoveLocked())
+
+    if Config.AutoZoneFlags ~= false
+        and atBreakZone
+        and Modules.FlexibleFlagCmds
+        and type(Modules.FlexibleFlagCmds.GetMaxPlaceAutomaticContext) == "function"
+        and type(Modules.FlexibleFlagCmds.Consume) == "function"
+        and now >= (Runtime.Cache.ZoneFlagsRetryAt or 0)
+        and (now - (Runtime.Cache.LastZoneFlagStepAt or 0)) >= 15.0
+    then
+        Runtime.Cache.LastZoneFlagStepAt = now
+        local invMisc = Runtime.Helpers.GetSaveInventory("Misc")
+        if type(invMisc) == "table" then
+            local flagPriority: { [string]: number } = {
+                ["Fortune Flag"] = 100,
+                ["Hasty Flag"] = 90,
+                ["Strength Flag"] = 85,
+                ["Coins Flag"] = 80,
+                ["Treasure Flag"] = 75,
+                ["Magnet Flag"] = 50,
+            }
+            local bestFlag = nil
+            for uid, d in pairs(invMisc) do
+                if type(d) == "table" and d._lk ~= true and type(d.id) == "string" then
+                    local prio = flagPriority[d.id]
+                    local amt = math.floor(tonumber(d._am) or 1)
+                    if prio and amt >= 1 and (not bestFlag or prio > bestFlag.prio) then
+                        bestFlag = { uid = tostring(uid), id = d.id, amt = amt, prio = prio }
+                    end
+                end
+            end
+            if bestFlag then
+                local okMax, maxPlace = callWithSavedIdentity(Modules.FlexibleFlagCmds.GetMaxPlaceAutomaticContext, bestFlag.id)
+                if okMax and type(maxPlace) == "number" and maxPlace >= 23 then
+                    local placeQty = math.min(bestFlag.amt, 3, maxPlace)
+                    local okFl, resFl = callWithSavedIdentity(Modules.FlexibleFlagCmds.Consume, bestFlag.id, bestFlag.uid, placeQty)
+                    if okFl and resFl ~= false then
+                        Log("INFO", "[DuckkEvent] Placed %dx [%s] in MysteryStore BreakZone", placeQty, bestFlag.id)
+                    else
+                        Runtime.Cache.ZoneFlagsRetryAt = os.clock() + 300.0
+                    end
+                end
+            end
+        end
+    end
+
+    if Config.AutoZoneSprinklers ~= false
+        and atBreakZone
+        and type(Modules.Network.Invoke) == "function"
+        and now >= (Runtime.Cache.ZoneSprinklerRetryAt or 0)
+    then
+        local invMisc = Runtime.Helpers.GetSaveInventory("Misc")
+        if type(invMisc) == "table" then
+            for uid, d in pairs(invMisc) do
+                if type(d) == "table" and d._lk ~= true and d.id == "Breakable Sprinkler" and (tonumber(d._am) or 1) >= 1 then
+                    local okSp, resSp = pcall(Modules.Network.Invoke, "Sprinklers: Consume", tostring(uid))
+                    Runtime.Cache.ZoneSprinklerRetryAt = os.clock() + ((okSp and resSp ~= false) and 302.0 or 300.0)
+                    if okSp and resSp ~= false then
+                        Log("INFO", "[DuckkEvent] Placed [Breakable Sprinkler] in MysteryStore BreakZone")
+                    end
+                    break
+                end
+            end
+        end
+    end
+
+    -- 5. Auto Drop TNT / TNT Crate / Coin Jar / Comet / Mini Pinata / Mini Lucky Block strictly inside BreakZone
+    if Config.AutoDropBreakZoneItems ~= false
+        and atBreakZone
+        and type(Modules.Network.Invoke) == "function"
+        and (now - (Runtime.Cache.LastBreakZoneItemDropAt or 0)) >= 14.0
     then
         Runtime.Cache.LastBreakZoneItemDropAt = now
         local invMisc = Runtime.Helpers.GetSaveInventory("Misc")
@@ -5952,29 +6178,104 @@ function DuckkEvent.Boosts.StepAccountProgression()
             for uid, d in pairs(invMisc) do
                 if type(d) == "table" and d._lk ~= true and type(d.id) == "string" and (tonumber(d._am) or 1) >= 1 then
                     local idStr = d.id
+                    local uidStr = tostring(uid)
                     if now >= (Runtime.Cache.MiscDropCooldown[idStr] or 0) then
                         if idStr == "TNT" then
                             local okT, resT = pcall(Modules.Network.Invoke, "TNT_Consume")
-                            Runtime.Cache.MiscDropCooldown[idStr] = os.clock() + ((okT and resT ~= false) and 8.0 or 45.0)
+                            Runtime.Cache.MiscDropCooldown[idStr] = os.clock() + ((okT and resT ~= false) and 8.0 or 60.0)
                             if okT and resT ~= false then
                                 Log("INFO", "[DuckkEvent] Dropped TNT in MysteryStore BreakZone")
                             end
                             break
                         elseif idStr == "TNT Crate" then
                             local okTC, resTC = pcall(Modules.Network.Invoke, "TNT_Crate_Consume")
-                            Runtime.Cache.MiscDropCooldown[idStr] = os.clock() + ((okTC and resTC ~= false) and 12.0 or 45.0)
+                            Runtime.Cache.MiscDropCooldown[idStr] = os.clock() + ((okTC and resTC ~= false) and 12.0 or 60.0)
                             if okTC and resTC ~= false then
                                 Log("INFO", "[DuckkEvent] Dropped TNT Crate in MysteryStore BreakZone")
                             end
                             break
                         elseif idStr == "Basic Coin Jar" or idStr == "Giant Coin Jar" then
-                            local okJ, resJ = pcall(Modules.Network.Invoke, "CoinJar_Spawn", uid)
-                            Runtime.Cache.MiscDropCooldown[idStr] = os.clock() + ((okJ and resJ ~= false) and 45.0 or 75.0)
+                            local okJ, resJ = pcall(Modules.Network.Invoke, "CoinJar_Spawn", uidStr)
+                            Runtime.Cache.MiscDropCooldown[idStr] = os.clock() + ((okJ and resJ ~= false) and 45.0 or 120.0)
                             if okJ and resJ ~= false then
                                 Log("INFO", "[DuckkEvent] Spawned %s in MysteryStore BreakZone", idStr)
                             end
                             break
+                        elseif idStr == "Comet" then
+                            local okC, resC = pcall(Modules.Network.Invoke, "Comet_Spawn", uidStr)
+                            Runtime.Cache.MiscDropCooldown[idStr] = os.clock() + ((okC and resC ~= false) and 45.0 or 180.0)
+                            if okC and resC ~= false then
+                                Log("INFO", "[DuckkEvent] Spawned Comet in MysteryStore BreakZone")
+                            end
+                            break
+                        elseif idStr == "Mini Pinata" then
+                            local okP, resP = pcall(Modules.Network.Invoke, "MiniPinata_Consume", uidStr)
+                            Runtime.Cache.MiscDropCooldown[idStr] = os.clock() + ((okP and resP ~= false) and 35.0 or 180.0)
+                            if okP and resP ~= false then
+                                Log("INFO", "[DuckkEvent] Spawned Mini Pinata in MysteryStore BreakZone")
+                            end
+                            break
+                        elseif idStr == "Mini Lucky Block" then
+                            local okL, resL = pcall(Modules.Network.Invoke, "MiniLuckyBlock_Consume", uidStr)
+                            Runtime.Cache.MiscDropCooldown[idStr] = os.clock() + ((okL and resL ~= false) and 25.0 or 180.0)
+                            if okL and resL ~= false then
+                                Log("INFO", "[DuckkEvent] Spawned Mini Lucky Block in MysteryStore BreakZone")
+                            end
+                            break
                         end
+                    end
+                end
+            end
+        end
+    end
+
+    -- 6. Auto Equip & Activate Charged Ultimates (Rebirth 4+: Pet Surge / Tsunami / TNT Shower / Chest Spell / Ground Pound)
+    if Config.AutoUltimates ~= false
+        and atBreakZone
+        and Modules.UltimateCmds
+        and type(Modules.UltimateCmds.UltimatesUnlocked) == "function"
+        and (now - (Runtime.Cache.LastUltimateStepAt or 0)) >= 2.5
+    then
+        Runtime.Cache.LastUltimateStepAt = now
+        local okUnl, unlocked = callWithSavedIdentity(Modules.UltimateCmds.UltimatesUnlocked)
+        if okUnl and unlocked == true then
+            local saveData = Runtime.Helpers.GetSaveData()
+            local eqRaw = saveData and saveData.EquippedUltimate
+            local eqId = (type(eqRaw) == "table" and eqRaw.id) or (type(eqRaw) == "string" and eqRaw) or nil
+            if (not eqId or eqId == "") and saveData and type(saveData.Inventory) == "table" and type(saveData.Inventory.Ultimate) == "table" then
+                local ultPriority: { [string]: number } = {
+                    ["Pet Surge"] = 100,
+                    ["Tsunami"] = 95,
+                    ["TNT Shower"] = 90,
+                    ["Chest Spell"] = 85,
+                    ["Lightning Storm"] = 80,
+                    ["Tornado"] = 75,
+                    ["Ground Pound"] = 70,
+                }
+                local bestUltId, bestPrio = nil, -1
+                for _, uData in pairs(saveData.Inventory.Ultimate) do
+                    if type(uData) == "table" and type(uData.id) == "string" then
+                        local p = ultPriority[uData.id] or 50
+                        if p > bestPrio then
+                            bestPrio = p
+                            bestUltId = uData.id
+                        end
+                    end
+                end
+                if bestUltId and Modules.Network and type(Modules.Network.Invoke) == "function" then
+                    local okEq, resEq = pcall(Modules.Network.Invoke, "Ultimates: Equip", bestUltId)
+                    if okEq and resEq ~= false then
+                        eqId = bestUltId
+                        Log("INFO", "[DuckkEvent] Auto-Equipped Ultimate [%s]", bestUltId)
+                    end
+                end
+            end
+            if eqId and eqId ~= "" and type(Modules.UltimateCmds.IsCharged) == "function" and type(Modules.UltimateCmds.Activate) == "function" then
+                local okChg, isChg = callWithSavedIdentity(Modules.UltimateCmds.IsCharged, eqId)
+                if okChg and isChg == true then
+                    local okAct, resAct = callWithSavedIdentity(Modules.UltimateCmds.Activate, eqId)
+                    if okAct and resAct ~= false then
+                        Log("INFO", "[DuckkEvent] Activated Charged Ultimate [%s]", eqId)
                     end
                 end
             end
@@ -5988,7 +6289,7 @@ local function StepRapidTap()
     if not hrp then return end
     local maxRange = tonumber(Config.TapMaxRange) or 125
 
-    -- Focus 100% of taps on Chest/Vault/Safe when one is alive
+    -- Focus 100% of taps on Special / Chest / CoinJar / Comet / Vault / Safe when one is alive
     if activeFarmTarget and activeFarmTarget.isChest and activeFarmTarget.model and activeFarmTarget.model.Parent then
         if HorizontalDist(hrp.Position, activeFarmTarget.model:GetPivot().Position) <= maxRange then
             pcall(Modules.Network.UnreliableFire, "Breakables_PlayerDealDamage", activeFarmTarget.uid)
@@ -5996,18 +6297,24 @@ local function StepRapidTap()
         end
     end
 
-    -- Round-robin tap across all breakables in range so 1-1 spread pets get balanced player tap/crit assist
+    -- Prefer breakables currently engaged by pets (finishing kills faster so pets rotate cleanly), then fallback to any in-range target
     local pool = Runtime.Cache.TapTargets
     if type(pool) == "table" and #pool > 0 then
+        local engaged = Runtime.Cache.PetEngagedUids
         local n = #pool
         local startIdx = ((tonumber(Runtime.Cache.TapRoundRobinIdx) or 0) % n) + 1
-        for offset = 0, n - 1 do
-            local idx = ((startIdx - 1 + offset) % n) + 1
-            local e = pool[idx]
-            if e and e.model and e.model.Parent and HorizontalDist(hrp.Position, e.model:GetPivot().Position) <= maxRange then
-                Runtime.Cache.TapRoundRobinIdx = idx
-                pcall(Modules.Network.UnreliableFire, "Breakables_PlayerDealDamage", e.uid)
-                return
+        for pass = 1, 2 do
+            for offset = 0, n - 1 do
+                local idx = ((startIdx - 1 + offset) % n) + 1
+                local e = pool[idx]
+                if e and e.model and e.model.Parent then
+                    local hasPet = (type(engaged) == "table") and ((engaged[e.uid] or 0) > 0)
+                    if (pass == 2 or hasPet) and HorizontalDist(hrp.Position, e.model:GetPivot().Position) <= maxRange then
+                        Runtime.Cache.TapRoundRobinIdx = idx
+                        pcall(Modules.Network.UnreliableFire, "Breakables_PlayerDealDamage", e.uid)
+                        return
+                    end
+                end
             end
         end
     end
@@ -8049,18 +8356,21 @@ local function StartDuckkLoops()
         end
     end)
 
-    -- Worker 2: Stand-Still Breakable Targeter, 0ms Server Pet Bulk Join & JIT StockPad (20Hz)
+    -- Worker 2: Stand-Still Breakable Targeter, Sticky 1-1 Pet Lock & 0ms Event-Driven Retargeting
     task.spawn(function()
+        Runtime.Helpers.EnsureBreakablesWakeHook()
         local lastScan = 0
         while IsRunning() do
             local now = os.clock()
             local dead = (activeFarmTarget == nil) or (not activeFarmTarget.model) or (not activeFarmTarget.model.Parent)
+            local dirty = (Runtime.Cache.BreakablesDirty == true)
             local interval = Config.FarmLoopInterval or 0.05
-            if dead or (now - lastScan) >= interval then
+            if dead or dirty or (now - lastScan) >= interval then
+                Runtime.Cache.BreakablesDirty = false
                 lastScan = now
                 pcall(Runtime.Helpers.StepFarmLoopTick)
             end
-            task.wait(Config.UltraLowRAM and 0.05 or 0.025)
+            task.wait(Config.UltraLowRAM and 0.03 or 0.016)
         end
     end)
 
