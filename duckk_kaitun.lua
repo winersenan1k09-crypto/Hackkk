@@ -1,59 +1,76 @@
 --[[
-    Duckk Hub — Pet Simulator 99 Kaitun Engine (Update 103: Pumpkin Patch Tycoon & Turkey Hunt)
-    Architecture: Shared Core Head & Tail + Custom Duckk Event State Machine (by moon)
+    Duckk Hub — Pet Simulator 99 Kaitun Engine (Update 104: Squishy Trading! / MysteryStore)
+    Architecture: Shared Core Head & Tail + Custom Duckk Max-Profit Event Engine (by c4)
 ]]
 
 -- ============================================================================
 -- 0. USER CONFIGURATION (Set getgenv().Config before loadstring, or edit here)
 -- ============================================================================
 getgenv().Config = getgenv().Config or {
-    FPSCap = 60, -- FPScap
+    FPSCap = 60,
     CPUSaver = true,
-    Enchants = {}, -- // Auto Equip Enchants
-    AutoOpen = { "Charm Stone", "Large Gift Bag", "Gift Bag", "Potion Bundle", "Enchant Bundle", "Toy Bundle", "Fruit Bundle", "Flag Bundle", "Large Enchant Bundle", "Large Potion Bundle", "Mini Chest" }, -- // Opening Gifts
-    Potions = {"Diamonds", "Damage", "Treasure Hunter", "Lucky", "Walkspeed", "Coins", "The Cocktail"}, -- // Using Best Tier of Potion
-    AutoBoosts = {"Island Luck Boost", "Patch Coin Boost", "Pumpkin Damage Boost"}, -- "Island Luck Boost", "Patch Coin Boost", "Pumpkin Damage Boost"
-    PumpkinTycoon = {
-        AutoClaimPass = true,
-        AutoBuyMerchant = true,
-        AutoBuyNetsMerchant = true,
-        AutoHunt = {Enable = true, UltraOnHuges = true, Min = 4, VariantOnly = false},
-        MaxRebirths = 0,
-        AutoTurkey = true,
-        UseUltraForHugeAfterTurkey = false
+    Enchants = {},
+    AutoOpen = {
+        "Charm Stone", "Large Gift Bag", "Gift Bag", "Potion Bundle",
+        "Enchant Bundle", "Toy Bundle", "Fruit Bundle", "Flag Bundle",
+        "Large Enchant Bundle", "Large Potion Bundle", "Mini Chest",
+    },
+    Potions = { "Diamonds", "Damage", "Treasure Hunter", "Lucky", "Walkspeed", "Coins", "The Cocktail" },
+    -- Economic Rule: ONLY consume Customer Rarity Boost Tier 1 (~130k); hold Tier 2 (1.64M) & Box Drops Boost I/II (1.26M-4.19M) to sell/mail!
+    AutoBoosts = {
+        ["Customer Rarity Boost"] = { Tier1 = true, Tier2 = false },
+        ["Box Drops Boost"] = false,
+    },
+    MysteryStore = {
+        Strategy = "CELEBRITY_BOX5_FIRST", -- "CELEBRITY_BOX5_FIRST" (Max Gems/h + Garg/Titanic) | "TITANIC_FIRST" | "MAX_HUGE"
+        TargetBox5Buffer = 4,              -- Maintain 4x Mythical Box 5 ready for Celebrity waves
+        Box4OverflowKeep = 2,              -- Once Box 5 buffer is met, keep 2x Legendary Box 4 for Big Spenders (4m pity)
+        MinBox5BeforeBox4 = 1,             -- Secure at least 1x Box 5 before unlocking Box 4 sales
+        AutoClaimPass = true,              -- Auto claim Fall Season Pass (Huge Dumpling Bear)
+        AutoBuyDecorMerchant = true,       -- Snipe Mythical/Legendary/Epic Decor every 10m restock
+        AutoPlaceDecor = true,             -- Auto equip strongest Decor onto all unlocked Plinths (up to +300% cap)
+        AutoCombine = true,                -- Instant 5->1 Box combiner (Box 1 -> 2 -> 3 -> 4 -> 5)
+        AutoUnstockLeak = true,            -- Recall unwanted Box 1/2/3 off Booth via BX_Recall so Bargain Hunters never waste boxes
+        AutoPivotOnSoldOut = false,        -- Keep false for Max Gems/h (Box 5 Stat EV still 3x-7x higher); true = pivot Box 3 if Titanic+Garg sold out
+        ProtectStatPetsFromCraft = true,   -- Prevent -30% to -51% RAP loss from fusing Box 5 stat pets into Gold/Rainbow
     },
     Upgrades = {
-        ["PumpkinTycoonSpawnLuck"] = 99,
-        ["PumpkinTycoonPumpkinCoins"] = 99,
-        ["PumpkinTycoonPumpkinDamage"] = 99,
-        ["PumpkinTycoonRespawnSpeed"] = 99,
-        ["PumpkinTycoonStockSlots"] = 99,
-        ["PumpkinTycoonChaseOdds"] = 99,
-        ["PumpkinTycoonEggLuck"] = 99,
-        ["PumpkinTycoonMerchantLuck"] = 99,
+        ["MysteryStoreBoxDrops"] = 99,
+        ["MysteryStoreCustomerFlow"] = 99,
+        ["MysteryStoreBoothSlots"] = 99,
+        ["MysteryStorePadSpeed"] = 99,
+        ["MysteryStoreCoinYield"] = 99,
     },
-    Lootbox = {"Flannel Gift"},
+    Lootbox = { "Squishy Gift" },
     AutoMail = {
-        Enable = false, -- true/false
-        User = { "" }, -- Your User for mail
+        Enable = false,
+        User = { "" },
         Items = {
-            -- ["Name"] = { Class = "Classitem", Amount = Number },
-        }
+            ["Gargantuan Pets"] = { Class = "Pet", Amount = "Max" },
+            ["Titanic Pets"] = { Class = "Pet", Amount = "Max" },
+            ["Huge Pets"] = { Class = "Pet", Amount = "Max" },
+            ["Crystal Dumpling Monkey"] = { Class = "Pet", Amount = "Max" },
+            ["Bead Jelly Agony"] = { Class = "Pet", Amount = "Max" },
+            ["Bead Jelly Shark"] = { Class = "Pet", Amount = "Max" },
+            ["Box Drops Boost"] = { Class = "Consumable", Amount = "Max" },
+            ["Customer Rarity Boost 2"] = { Class = "Consumable", Tier = 2, Amount = "Max" },
+            -- ["Diamonds"] = { Class = "Currency", Amount = "Max", MinAmount = 5000000, Keep = 500000 },
+        },
     },
     Webhook = {
-        Enable = true, -- true/false
+        Enable = true,
         HugeWebhookURL = "",
         TitanicWebhookURL = "",
         GargantuanWebhookURL = "",
-        DiscordID  = "" -- Discord ID
-    }
+        DiscordID = "",
+    },
 }
 
 -- ============================================================================
 -- 1. RE-EXECUTION TEARDOWN GUARD
 -- ============================================================================
 local GEN_KEY = "_DuckkKaitun"
-for _, k in ipairs({ "_DuckkKaitun", "_PumpkinTycoonKaitun" }) do
+for _, k in ipairs({ "_DuckkKaitun", "_MysteryStoreKaitun", "_PumpkinTycoonKaitun" }) do
     local prevEnv = getgenv()[k]
     if type(prevEnv) == "table" and type(prevEnv.Teardown) == "function" then
         pcall(prevEnv.Teardown)
@@ -75,242 +92,115 @@ local DEFAULT_CONFIG = {
 
     -- Anti-AFK (Roblox 20m + PS99 Idle Tracking)
     AntiAFK = true,
-    AntiAfkMode = "auto",           -- "auto" ("safe" on Mobile/Delta or when Idle Tracking disables cleanly), "safe", "hook"
-    AntiAFKRoblox = true,           -- Periodic VirtualUser pulse (< 120s) + LocalPlayer.Idled fallback against 20m kick
-    AntiAFKRobloxPulseInterval = 45,-- Seconds between proactive VirtualUser & Idle Tracking reset pulses
-    AntiAFKP99 = true,              -- Disables PS99 Scripts.Core["Idle Tracking"] + resets server idle timer
-    AntiAFKP99PulseInterval = 6.5,  -- Seconds between desktop F15 pulses when hook fallback is active
-    BlockNativeMoveServer = true,   -- Suppress "Move Server", "Idle Tracking: Engine Idle", "Idle Tracking: Update Timer"
-    SpoofIdleFocusTrue = true,      -- Force "Idle Tracking: Focus Changed" arg1 = true when unfocused
+    AntiAfkMode = "auto",
+    AntiAFKRoblox = true,
+    AntiAFKRobloxPulseInterval = 45,
+    AntiAFKP99 = true,
+    AntiAFKP99PulseInterval = 6.5,
+    BlockNativeMoveServer = true,
+    SpoofIdleFocusTrue = true,
 
-    -- Phase Progression (A1 - Part 1 + Part 2)
-    RushButtonsFirst = true,        -- Hold Coins purely for Buttons + Completion before spending on Eggs/Merchant/Cocoa
-    AutoBuyButtons = true,
-    AutoCompleteTycoon = true,      -- Invokes BT_Settle on 100% completion for 20x Flannel Gift
-    AutoCompletePart2 = true,       -- Invokes MH_Conclude on 100% Part 2 completion
-    BuyOptionalPart2Buttons = false,-- Optional Zone8_Cannon (14.5T) & Zone8_RebirthShrine (15.3T) after required buttons
-    TargetRebirths = 0,             -- 0 = Off (default); 3 = max 1.0x Huge/Titanic egg odds; 20 = max +400% Coins; -1 = infinite
+    -- MysteryStore Progression & Economic Strategy (Update 104)
+    AutoBuyLevels = true,
+    AutoUpgrades = true,
+    Strategy = "CELEBRITY_BOX5_FIRST",
+    TargetBox5Buffer = 4,
+    TitanicFirstBox5Buffer = 2,
+    Box4OverflowKeep = 2,
+    MinBox5BeforeBox4 = 1,
+    AutoCombine = true,
+    AutoStockBooth = true,
+    AutoUnstockLeak = true,
+    AutoCelebrityOrder = true,
+    AutoPivotOnSoldOut = false,
+    AutoBuyDecorMerchant = true,
+    AutoPlaceDecor = true,
+    DecorReserveCoins = true,
+    AutoEquipBestPets = true,
 
     -- Farm & Combat Speed
     AutoFarm = true,
     AutoTap = true,
     AutoPetFocus = true,
-    AutoSpreadZoneBreakables = true, -- Spread each pet onto its own highest-zone breakable; focus all pets on BonusChest/Pedestal
+    AutoSpreadZoneBreakables = true,
     AutoTeleportToTarget = true,
-    AutoBuffPetSpeed = true,        -- Overrides LocalPlayer CalculateSpeedMultiplier() -> PetSpeedMultiplier
-    PetSpeedMultiplier = 999,       -- Target speedMult (PetRendering multiplies petSpeed * petSpeedMult)
-    FarmOrchardAndHay = true,
-    AutoCollectOrbs = true,         -- Collects both Orbs and Lootbags from __THINGS.Orbs via "Orbs: Collect"
-    TapInterval = 0.065,            -- Matches PS99 Swift Taps 8..16/s cap without 25 Hz overhead
-    TapSendAutoClickerSignal = false, -- Skip AutoClicker_Nearby UI tween/coroutine FX spam; keep Breakables_PlayerDealDamage
-    FarmLoopInterval = 0.10,        -- Pet & movement target refresh interval
-    OrbSweepInterval = 0.50,        -- Sparse fallback sweep for delayed Lootbags alongside Orbs: Create event
-    PedestalLowRungSweepIntervalSec = 20, -- In Zone 6-8, throttle 700-stud trips for R1-R2 pedestals to once every 20s
+    AutoBuffPetSpeed = true,
+    PetSpeedMultiplier = 999,
+    AutoCollectOrbs = true,
+    TapInterval = 0.065,
+    FarmLoopInterval = 0.10,
+    OrbSweepInterval = 0.50,
 
-    -- Keep / Lock / Stock / Merchant (A2)
-    KeepRung = 0,                   -- Ladder: 2=Rare..8=Secret manual; 0=Off in Part 1 (auto EarnRate Lock in Part 2 Zone 6+)
-    AutoKeepPart2Pedestals = true,  -- In Part 2 Zone 6+, automatically lock top EarnRate pedestals for passive Ref[6..8] Coins/s
-    PostCompleteSmartLuckLock = true, -- After 117/117, trim locked pedestals to minimum high-Rung slots needed for full +100% PumpkinLuck (opens 5-7 slots for Token farming)
-    Part2KeepMinRung = 4,           -- Minimum base rung equivalent (4=Legendary / 0.25x Ref) for Part 2 auto-lock
-    Part2MinFarmPedestals = 1,      -- Keep 1 open pedestal for Token farming & Merchant placement in Part 2 (locks 5/6 -> 7/8)
-    LockMinRung = 0,                -- 0 = follow KeepRung; or set >= 2 to override
-    MinFarmPedestals = nil,         -- nil = adaptive; or set integer >= 1
-    AutoLockUpgradeSwap = true,     -- Swap weakest locked pedestal by EarnRate (Cps * VariantMult) when a stronger pumpkin spawns
-    AutoPlaceStock = true,          -- Enable auto-place ("next") + allocate held stock onto free pedestals
-    AutoBuyMerchant = true,         -- Buy Merchant Mythical+/Exotic+/Legendary+ bands (gated by <= 5% Coins in Part 2 Rush)
-    MerchantRequireButtonsComplete = false,
-    MerchantRushRequireZone6 = true,-- Only buy Merchant during Rush once Zone 6+ (Ref=14.17M/s) is unlocked
-    MerchantRushMaxCoinShare = 0.05,-- During Rush, buy Merchant band only if price <= 5% of current Coins
-    MerchantActivateCoins = 100000000, -- Start buying Merchant bands at >= 100M Patch Coins (post-complete)
-    MerchantMinSpareCoins = 50000000,  -- Keep at least 50M Patch Coins spare after a Merchant purchase (post-complete)
-    KeepServerAutoMerchantOff = true, -- Prevent server HM_Sustain from buying low tiers into stock slots
-    MerchantBandOrder = { "ExoticPlus", "MythicalPlus", "LegendaryPlus" },
-    AllowedMerchantBands = {
-        ExoticPlus = true,
-        MythicalPlus = true,
-        LegendaryPlus = true,
-        EpicPlus = false,
-        RarePlus = false,
-    },
-
-    -- Upgrades with PumpkinTokens (A3)
-    AutoUpgrades = true,
-    UpgradeTier1CheapFirst = true,  -- Buy all Tier 1 upgrades <= UpgradeCheapTier1MaxBaseCost before Priority Tier 2+
-    UpgradeCheapTier1MaxBaseCost = 50,
-    UpgradePriority = {
-        "PumpkinCoins",
-        "PumpkinDamage",
-        "RespawnSpeed",
-        "SpawnLuck",
-        "ChaseOdds",
-        "EggLuck",
-        "StockSlots",
-        "MerchantLuck",
-    },
-    UpgradePriorityPostComplete = {
-        "EggLuck",
-        "ChaseOdds",
-        "RespawnSpeed",
-        "SpawnLuck",
-        "MerchantLuck",
-        "StockSlots",
-        "PumpkinDamage",
-        "PumpkinCoins",
-    },
-    UpgradeCheapCatchupRatio = 0.40, -- Buy lower-priority track if cost <= 40% of blocked top priority (0 = strict linear)
-
-    -- Boosts, Fruits, Hot Cocoa Stand & Flannel Gifts (A2/A4)
+    -- Boosts, Fruits, Squishy Gifts & Fall Season Pass
     AutoConsumeBoosts = true,
-    BoostRefreshSeconds = 15,
+    BoostRequireSetup = true,
     AllowedConsumableBoosts = {
-        ["Patch Coin Boost"]     = { Tier1 = true, Tier2 = true, Tier3 = false },
-        ["Pumpkin Damage Boost"] = { Tier1 = true, Tier2 = true, Tier3 = false },
-        ["Island Luck Boost"]    = { Tier1 = true, Tier2 = true, Tier3 = false },
+        ["Customer Rarity Boost"] = { Tier1 = true, Tier2 = false },
+        ["Box Drops Boost"]       = { Tier1 = false, Tier2 = false },
     },
 
     AutoConsumeFruits = true,
-    FruitTargetStack = 20,          -- Keep up to 20x stacked fruits (e.g. Apple = +30% Pet Damage)
-    FruitMinRefillMissing = 4,      -- Batch refill when >= 4 queue slots open (or immediately when 0 active)
+    FruitTargetStack = 20,
+    FruitMinRefillMissing = 4,
     FruitConsumeCooldownSec = 6,
     AllowedFruits = {
         Apple = true,
     },
 
-    AutoCocoaStand = true,
-    CocoaRequireButtonsComplete = false, -- During Rush, gated by CocoaMinIncomePerSec (>= 3.5M/s); set true to block until Part 1 done
-    CocoaMinIncomePerSec = 3500000,      -- Tier 1 Cocoa costs 100M/min (1.67M/s) for +50% Coins -> profitable above 3.33M/s
-    CocoaRushDamageMinIncomePerSec = 15000000, -- Add Damage Cocoa (+50% dmg) during Rush once income >= 15M/s
-    CocoaRushLuckMinIncomePerSec = 30000000,   -- Add IslandLuck Cocoa (+25% luck) during Rush once income >= 30M/s
-    CocoaIncomeMinSampleSec = 45,        -- Require >= 45s sustained rate samples before turning on during Rush
-    CocoaActivateCoins = 300000000,      -- Activate Hot Cocoa Stand at >= 300M Patch Coins
-    CocoaMaintainMinutes = 2,
-    CocoaBuyStepMinutes = 2,             -- Buy 1-2 minutes per refresh cycle while maintaining >= CocoaMinSpareCoins
-    CocoaPostCompleteMaintainMinutes = 30, -- Post-complete (rich Coins): refill when axis timer drops below 30m
-    CocoaPostCompleteBatchMinutes = 120,   -- Post-complete (rich Coins): buy 120m (2h) per trip so character rarely leaves Zone 8 Egg
-    CocoaMinSpareCoins = 150000000,      -- Keep at least 150M Patch Coins spare after Cocoa purchase
-    CocoaRushAxes = { "Coins" },         -- During Rush with KeepRung=0, only Coins Cocoa is net-positive near ~3.5M/s
-    CocoaAxes = { "Coins", "Damage", "IslandLuck" },
-
     AutoOpenGifts = true,
-    GiftBatchAmount = 8,            -- Server clamp [1, 8]
+    GiftBatchAmount = 8,
+    AutoEventPass = true,
 
-    -- Egg Hatching (Smart Early Bootstrap + Post-Buttons Zone 8 Golden Ridge)
-    AutoHatch = true,
-    AutoEarlyHatchForDamage = true,      -- Hatch unlocked eggs during rush when team EventDamage is below target
-    EarlyHatchMaxPerEgg = 8,             -- Minimum basic hatch cap before Gold/Rainbow craft upgrade mode (scales up with maxEquip)
-    EarlyHatchBasicMaxCap = 25,          -- Max basic-only hatches on Zone 1-2 before Gold/Rainbow machine unlocks
-    EarlyHatchUpgradeWithCraft = true,   -- Hatch past basic cap during Rush when Gold/Rainbow machine is unlocked
-    EarlyHatchMaxCoinsPerEgg = 35000000, -- Base upgrade hatch cap (auto-scales to full Rainbow team budget for Part 2 Eggs 6-8)
-    EarlyHatchLowHatchMaxEggs = 300,     -- Early craft hatch egg cap on Part 1 Eggs for low-hatch (maxHatch < 4) accounts
-    EarlyHatchPart2RainbowMinEggs = 1300,-- Minimum egg cap on Part 2 Eggs 6-8 so low/mid-hatch accounts reach full Rainbow team
-    EarlyHatchTargetVariantMult = 4,     -- Target Rainbow tier (4x common EventDamage, or 2x when only Gold is unlocked)
-    EarlyHatchTargetBestMult = 5.5,      -- Stop early once weakest >= Rainbow AND best non-Huge >= 5.5x
-    EarlyHatchMaxShareOfNextButton = 0.25, -- Pause early upgrade hatch once Coins >= 75% of next critical button
-    EarlyHatchMinBalanceRatio = 20,      -- Require Coins >= eggCost * 20 before spending on craft upgrade hatches
-    EarlyHatchReserveCoins = true,       -- Temporarily reserve 1x egg cost during early bootstrap before buying buttons
-    AutoEquipBestPets = true,            -- Ensure AutoEquipPets / EquipBest equips newly hatched stronger pets immediately
-    TargetEggName = "Golden Ridge Egg",
-    HatchStartZone = 8,                  -- 0 = wait for 117/117 buttons | 1..8 (or "8") = hatch continuously once Zone N & its Egg unlock, yielding 1 beat when Coins >= next button
-    FallbackHighestUnlockedEgg = true,
-    HatchDisableAnimation = true,
-    HatchMinBatchMultiplier = 1,    -- Start hatching when Coins >= cost * maxBatch * mult (or >= cost * 1)
-    HatchMoveMaxDist = 30,          -- Server allows CustomEggs_Hatch up to ~36 studs; <=30 overlaps Zone 5 breakables
-    HatchCooldown = 0.02,
-
-    -- Pet Crafting (Gold & Rainbow Machine)
-    AutoMakeGold = true,                -- Automatically craft Normal pets -> Golden at plot GoldMachine
-    AutoMakeRainbow = true,             -- Automatically craft Golden pets -> Rainbow at plot RainbowMachine
-    CraftEventPetsOnly = true,          -- Restrict crafting to PumpkinTycoon event pets
-    CraftProtectShiny = true,           -- Skip Shiny pets (sh == true)
-    CraftProtectLocked = true,          -- Skip locked pets (_lk == true / IsLocked())
-    CraftProtectEquipped = true,        -- Subtract currently equipped stack counts via PetCmds.GetEquipped()
-    CraftReserveMinTeamSlots = true,    -- Preserve at least PetCmds.GetMaxEquipped() total pets across inventory
-    CraftRequireButtonComplete = true,  -- Require plot GoldMachine / RainbowMachine button to be owned before crafting
-    CraftMinBatch = 1,                  -- Minimum crafted output pets per stack before triggering a machine trip
-    CraftPostCompleteMinBatch = 5,      -- Minimum crafted output pets per stack to trigger a craft trip while AFK post-complete hatching
-    CraftMaxBatchPerInvoke = 25,        -- Max crafted pets per single Network.Invoke call (chunks larger stacks)
-    CraftCheckIntervalSec = 1.0,        -- Seconds between craft eligibility scans
-    CraftEarlyHatchYieldIntervalSec = 8.0, -- Yield early bootstrap hatching every 8s to batch 5-7x Gold -> Rainbow crafts with minimal travel overhead
-    CraftHatchYieldIntervalSec = 30.0,  -- Post-complete AFK hatch yield interval (30s) to maximize Huge/Titanic hatch uptime
-    CraftFailCooldownSec = 10,          -- Cooldown backoff after a failed machine invoke
-
-    -- Wild Hunt, Sighting & Pet Net Store (Part 2)
-    AutoHuntWild = true,                -- Scan all owned zones & catch wild pets via RU_Ensnare (3s cooldown)
-    AutoCatchSighting = true,           -- Catch Boss Turkey Sightings (Huge/Titanic/Gargantuan) via PV_Glimpse
-    HuntMinTier = 4,                    -- 0=Any, 1=Uncommon+, 2=Rare+, 3=Epic+, 4=Huges only
-    HuntVariantsOnly = false,           -- Only catch Golden/Rainbow/Shiny wild pets
-    HuntAlwaysCatchHuges = true,        -- Always allow Huge wild pets even when HuntVariantsOnly=true
-    HuntUltraOnHuge = true,             -- Use Ultra Pet Net first on Huges/Sightings and save it exclusively for them
-    HuntUseNormalNetOnHuge = true,      -- Fallback to Pet Net on Huges/Sightings when 0 Ultra Pet Nets remain
-    HuntMinCatchChance = 0,             -- Optional minimum catch probability (0..1)
-    HuntRerollWild = true,              -- Burn spare normal Pet Nets in HuntRerollZone to reroll Wild Huge spawns immediately
-    HuntRerollZone = 1,                 -- Reroll zone (1 = Huge Cocoa Husky 1/237 highest odds; 5 = Huge Gobble Axolotl 1/381)
-    HuntRerollKeepNets = 15,            -- Minimum normal Pet Net reserve to keep for real Huge/Sighting catches
-    HuntRerollRequireButtonsComplete = true, -- Only burn spare Pet Nets after 117/117 buttons complete
-    DisableServerAutoHunt = true,       -- Turn off server 80-stud/6s Auto Hunt when AutoHuntWild is active
-    AutoBuyNetStore = true,             -- Auto buy Pet Net Store via Merchant_RequestPurchase
-    KeepServerAutoNetsOff = true,       -- Turn off server AutoBuyNets so Rush Coins budget is respected
-    NetStoreBuyUltra = true,            -- Always buy Ultra Pet Net whenever affordable (even during Rush)
-    NetStoreBuyNormal = true,           -- Buy Pet Net post-buttons or during Rush when price <= NetStoreMaxRushCoinShare * Coins
-    NetStoreMaxRushCoinShare = 0.05,    -- During Rush, buy normal Pet Net only if price <= 5% of current Coins (0 = post-buttons only)
-    NetStoreMinSpareCoins = 0,          -- Minimum Coins to keep after Net Store purchase (post-buttons)
-    NetStoreCheckIntervalSec = 4.0,     -- Seconds between Net Store shelf checks
-
-    -- Server-Wide Turkey Boss (Part 2 TurkeyArena)
-    AutoTurkeyBoss = true,              -- Fly to TurkeyArena and fight Turkey Boss whenever TurkeyAlive == true
-    TurkeyBossRequireCannon = false,    -- false = attempt direct fly even without Zone8_Cannon; true = require Cannon / Rebirth >= 1
-    TurkeyBossSmartKillCheck = true,    -- Avoid wasting 15m on unkillable solo/low-DPS bosses; monitor TurkeyTop passively to rejoin if help arrives
-    TurkeyBossSoloProbeSec = 25,        -- Seconds to probe a fresh boss solo before returning to island if no other player joins
-    TurkeyBossLowDpsWarmupSec = 60,     -- Warmup seconds while fighting with others before allowing low_dps abort (prevents multi-acc race)
-    TurkeyBossKillMargin = 0.85,        -- Require projected (serverDps * secLeft) >= health * margin to stay/engage
-    TurkeyBossMinShareStop = 0,         -- 0 = stay until boss dies/despawns; > 0 (e.g. 0.015) = leave once PumpkinTurkeyShare >= threshold
-    TurkeyBossNoDamageTimeoutSec = 25,  -- Abort spawn if 0 share after 25s attacking without Cannon so farm is never stalled
-    TurkeyBossStandOffset = 18,         -- Horizontal stand distance (studs) from boss center (inside 20-stud TapReach & 150-stud TurkeyReach)
-
-    -- Optional Event Pass (disabled by default; enable when desired)
-    AutoEventPass = false,
+    -- Pet Crafting (Disabled by default in U104 to protect high-RAP Box 5 Stat Pets & Shinies)
+    AutoMakeGold = false,
+    AutoMakeRainbow = false,
+    ProtectStatPetsFromCraft = true,
+    CraftProtectShiny = true,
+    CraftProtectLocked = true,
+    CraftProtectEquipped = true,
 
     -- Map & Render Optimization
-    UltraLowRAM = "auto",               -- "auto" (enabled on Mobile/Delta) | true | false (PotatoMode + PS99 low-RAM settings + child-cleared Eggs/ShinyRelics/ZoneEggs + slower intervals)
-    FPSCap = 0,                         -- 0 = auto (PC uncapped; Mobile uses MobileFPSCap3dOff/On); > 0 forces FPS cap everywhere
-    MobileFPSCap3dOff = 15,             -- Mobile/Delta FPS cap while 3D rendering is disabled
-    MobileFPSCap3dOn = 25,              -- Mobile/Delta FPS cap while 3D rendering is enabled
-    ClearTerrainVoxels = "auto",        -- "auto" (false on Mobile, true on PC); only calls terrain:Clear() if voxel cells > 0
-    OptimizeMap = true,                 -- Master toggle for world cleanup + visual hiding + lighting/FX reduction
-    StripWorldClutter = true,           -- Destroy unused world maps/props (PSX Portal, Border, Ornaments, __DEBRIS)
-    HideIslandVisuals = true,           -- Make PumpkinTycoonIslands, __THINGS.Plots, Pads, Pumpkins invisible + strip decals/FX (when 3D is active)
-    HideEntityVisuals = true,           -- Make Breakables, CustomEggs, Pets, Orbs & other players invisible (when 3D is active)
-    OptimizeLightingAndEffects = true,  -- Disable Shadows/Sky/Bloom/Atmosphere/PostEffects/Particles and Terrain decoration
-    SafeFloorEnabled = true,            -- Maintain invisible backup Baseplate under own plot to prevent void falls
-    OptimizeScanInterval = 15.0,        -- Seconds between low-cost sweeps for newly streamed clutter/containers
+    UltraLowRAM = "auto",
+    FPSCap = 0,
+    MobileFPSCap3dOff = 15,
+    MobileFPSCap3dOn = 25,
+    ClearTerrainVoxels = "auto",
+    OptimizeMap = true,
+    StripWorldClutter = true,
+    HideIslandVisuals = true,
+    HideEntityVisuals = true,
+    OptimizeLightingAndEffects = true,
+    SafeFloorEnabled = true,
+    OptimizeScanInterval = 15.0,
 
     -- Dashboard UI
-    ShowKaitunUI = true,                -- Full-screen black dashboard overlay + Set3dRenderingEnabled(false)
+    ShowKaitunUI = true,
 
-    -- Discord Pet Drop Webhook (Huge / Titanic / Gargantuan; runs alongside fixed global webhook)
-    WebhookEnabled = true,              -- Enables optional personal WebhookUrl (does not disable built-in global webhook)
-    WebhookUrl = "",                    -- Personal Discord Webhook URL (https://discord.com/api/webhooks/...)
+    -- Discord Pet Drop Webhook (Huge / Titanic / Gargantuan)
+    WebhookEnabled = true,
+    WebhookUrl = "",
     WebhookCategories = {
         Huge = true,
         Titanic = true,
         Gargantuan = true,
     },
-    WebhookPollInterval = 1.0,          -- Snapshot poll interval (seconds)
+    WebhookPollInterval = 1.0,
 
-    -- Auto Mail (Send Only; continuous via EF_Relay, no fee cap by default)
-    AutoMail = false,                   -- Master toggle for Auto Send
-    MailUsernames = {},                 -- Recipient username(s): { "Acc1" } or "Acc1" (self-username auto-skipped)
-    MailItems = {},                     -- Whitelist: ["Name"] = Amount | "Max" | { Class, Amount, MinAmount, Keep } or "Class:Name"
-    MailMinDiamondsReserve = 100000,    -- Diamonds kept on account when sending Currency:Diamonds (actual fee added on top)
-    MailMaxFee = 0,                     -- 0 = unlimited (VIP or up to 5M cap); > 0 = pause send if current fee exceeds cap
-    MailMessage = "",                   -- "" avoids PS99's 60s server message cooldown (GUIs.Mailbox L592)
-    MailSendDelay = 2.2,                -- Delay (seconds) between consecutive EF_Relay sends
-    MailScanInterval = 10.0,            -- Inventory scan interval (seconds)
-    MailSkipLocked = true,              -- Skip locked items/pets (_lk / IsLocked)
-    MailSkipEquippedPets = false,        -- Subtract equipped pet counts (PetCmds.GetEquipped) & skip Daycare pets
-    MailRoundRobin = false,             -- false = send to first valid recipient; true = rotate recipient per send
-    MailWebhookEnabled = false,         -- Optional Discord webhook on sent mail (uses MailWebhookUrl or WebhookUrl)
-    MailWebhookUrl = "",                -- Optional dedicated Discord webhook URL for Mail logs
+    -- Auto Mail (Continuous via EF_Relay + Tier-Aware + Best Stat Damage Anchor Protection)
+    AutoMail = false,
+    MailUsernames = {},
+    MailItems = {},
+    MailKeepBestStatPet = true,
+    MailMinDiamondsReserve = 100000,
+    MailMaxFee = 0,
+    MailMessage = "",
+    MailSendDelay = 2.2,
+    MailScanInterval = 10.0,
+    MailSkipLocked = true,
+    MailSkipEquippedPets = false,
+    MailRoundRobin = false,
+    MailWebhookEnabled = false,
+    MailWebhookUrl = "",
 }
 
 local function ApplyConfigDefaults(dst, src)
@@ -335,14 +225,11 @@ do
     local userSet = {
         ShowKaitunUI = (userConfig.ShowKaitunUI ~= nil or userConfig.CPUSaver ~= nil),
         FarmLoopInterval = userConfig.FarmLoopInterval ~= nil,
-        HatchCooldown = userConfig.HatchCooldown ~= nil,
         TapInterval = userConfig.TapInterval ~= nil,
         WebhookPollInterval = userConfig.WebhookPollInterval ~= nil,
-        CraftCheckIntervalSec = userConfig.CraftCheckIntervalSec ~= nil,
         OptimizeScanInterval = userConfig.OptimizeScanInterval ~= nil,
     }
 
-    -- Normalize structured getgenv().Config keys before merging flat defaults
     if userConfig.CPUSaver ~= nil then
         if userConfig.ShowKaitunUI == nil then
             Config.ShowKaitunUI = (userConfig.CPUSaver == true)
@@ -365,18 +252,35 @@ do
     end
     if type(userConfig.AutoBoosts) == "table" then
         local boostMap = {
-            ["Patch Coin Boost"] = false,
-            ["Pumpkin Damage Boost"] = false,
-            ["Island Luck Boost"] = false,
+            ["Customer Rarity Boost"] = { Tier1 = false, Tier2 = false },
+            ["Box Drops Boost"] = { Tier1 = false, Tier2 = false },
         }
         local anyBoost = false
         for k, v in pairs(userConfig.AutoBoosts) do
             if type(k) == "number" and type(v) == "string" and v ~= "" then
-                boostMap[v] = { Tier1 = true, Tier2 = true, Tier3 = true }
+                if v == "Customer Rarity Boost" then
+                    -- Default safe economic tier if passed as plain string
+                    boostMap[v] = { Tier1 = true, Tier2 = false }
+                elseif v == "Customer Rarity Boost 1" or v == "Customer Rarity Boost I" then
+                    boostMap["Customer Rarity Boost"] = { Tier1 = true, Tier2 = false }
+                elseif v == "Customer Rarity Boost 2" or v == "Customer Rarity Boost II" then
+                    boostMap["Customer Rarity Boost"] = { Tier1 = true, Tier2 = true }
+                else
+                    boostMap[v] = { Tier1 = true, Tier2 = true }
+                end
                 anyBoost = true
-            elseif type(k) == "string" and v then
-                boostMap[k] = (type(v) == "table") and v or { Tier1 = true, Tier2 = true, Tier3 = true }
-                anyBoost = true
+            elseif type(k) == "string" then
+                if v == false then
+                    boostMap[k] = { Tier1 = false, Tier2 = false }
+                elseif type(v) == "table" then
+                    boostMap[k] = v
+                    if v.Tier1 == true or v.Tier2 == true or v[1] == true or v[2] == true then
+                        anyBoost = true
+                    end
+                elseif v == true then
+                    boostMap[k] = { Tier1 = true, Tier2 = true }
+                    anyBoost = true
+                end
             end
         end
         if userConfig.AutoConsumeBoosts == nil then
@@ -386,44 +290,63 @@ do
             Config.AllowedConsumableBoosts = boostMap
         end
     end
-    if type(userConfig.PumpkinTycoon) == "table" then
-        local pt = userConfig.PumpkinTycoon
-        if pt.AutoClaimPass ~= nil then Config.AutoEventPass = (pt.AutoClaimPass == true) end
-        if pt.AutoBuyMerchant ~= nil then Config.AutoBuyMerchant = (pt.AutoBuyMerchant == true) end
-        if pt.AutoBuyNetsMerchant ~= nil then Config.AutoBuyNetStore = (pt.AutoBuyNetsMerchant == true) end
-        if type(pt.AutoHunt) == "table" then
-            local ah = pt.AutoHunt
-            if ah.Enable ~= nil then Config.AutoHuntWild = (ah.Enable == true) end
-            if ah.UltraOnHuges ~= nil then Config.HuntUltraOnHuge = (ah.UltraOnHuges == true) end
-            if ah.Min ~= nil then Config.HuntMinTier = tonumber(ah.Min) or 4 end
-            if ah.VariantOnly ~= nil then Config.HuntVariantsOnly = (ah.VariantOnly == true) end
+
+    if type(userConfig.MysteryStore) == "table" then
+        local ms = userConfig.MysteryStore
+        if type(ms.Strategy) == "string" and ms.Strategy ~= "" then
+            Config.Strategy = string.upper(ms.Strategy)
         end
-        if pt.MaxRebirths ~= nil then
-            Config.TargetRebirths = tonumber(pt.MaxRebirths) or 0
-            if Config.TargetRebirths ~= 0 and userConfig.BuyOptionalPart2Buttons == nil then
-                Config.BuyOptionalPart2Buttons = true
+        if ms.TargetBox5Buffer ~= nil then Config.TargetBox5Buffer = math.max(0, math.floor(tonumber(ms.TargetBox5Buffer) or 4)) end
+        if ms.Box4OverflowKeep ~= nil then Config.Box4OverflowKeep = math.max(0, math.floor(tonumber(ms.Box4OverflowKeep) or 2)) end
+        if ms.MinBox5BeforeBox4 ~= nil then Config.MinBox5BeforeBox4 = math.max(0, math.floor(tonumber(ms.MinBox5BeforeBox4) or 1)) end
+        if ms.AutoClaimPass ~= nil then Config.AutoEventPass = (ms.AutoClaimPass == true) end
+        if ms.AutoBuyDecorMerchant ~= nil then Config.AutoBuyDecorMerchant = (ms.AutoBuyDecorMerchant == true) end
+        if ms.AutoPlaceDecor ~= nil then Config.AutoPlaceDecor = (ms.AutoPlaceDecor == true) end
+        if ms.AutoCombine ~= nil then Config.AutoCombine = (ms.AutoCombine == true) end
+        if ms.AutoStockBooth ~= nil then Config.AutoStockBooth = (ms.AutoStockBooth == true) end
+        if ms.AutoUnstockLeak ~= nil then Config.AutoUnstockLeak = (ms.AutoUnstockLeak == true) end
+        if ms.AutoPivotOnSoldOut ~= nil then Config.AutoPivotOnSoldOut = (ms.AutoPivotOnSoldOut == true) end
+        if ms.ProtectStatPetsFromCraft ~= nil then
+            Config.ProtectStatPetsFromCraft = (ms.ProtectStatPetsFromCraft == true)
+            if Config.ProtectStatPetsFromCraft then
+                Config.AutoMakeGold = false
+                Config.AutoMakeRainbow = false
             end
         end
-        if pt.AutoTurkey ~= nil then Config.AutoTurkeyBoss = (pt.AutoTurkey == true) end
-        if pt.UseUltraForHugeAfterTurkey ~= nil then
-            Config.UseUltraForHugeAfterTurkey = (pt.UseUltraForHugeAfterTurkey == true)
-        end
+    elseif type(userConfig.PumpkinTycoon) == "table" then
+        local pt = userConfig.PumpkinTycoon
+        if pt.AutoClaimPass ~= nil then Config.AutoEventPass = (pt.AutoClaimPass == true) end
+        if pt.AutoBuyMerchant ~= nil then Config.AutoBuyDecorMerchant = (pt.AutoBuyMerchant == true) end
     end
+
     if type(userConfig.Upgrades) == "table" then
         local maxTiers = {}
         local anyUpgrade = false
+        local hasMsUpgrade = false
         for rawKey, maxVal in pairs(userConfig.Upgrades) do
             local cap = math.max(0, math.floor(tonumber(maxVal) or 0))
-            local cleanKey = tostring(rawKey):gsub("^PumpkinTycoon", "")
-            maxTiers[cleanKey] = cap
-            maxTiers[tostring(rawKey)] = cap
-            if cap > 0 then anyUpgrade = true end
+            local keyStr = tostring(rawKey)
+            if string.sub(keyStr, 1, 12) == "MysteryStore" then
+                hasMsUpgrade = true
+                local cleanKey = keyStr:gsub("^MysteryStore", "")
+                maxTiers[cleanKey] = cap
+                maxTiers[keyStr] = cap
+                if cap > 0 then anyUpgrade = true end
+            elseif not string.find(keyStr, "^PumpkinTycoon") then
+                maxTiers[keyStr] = cap
+                maxTiers["MysteryStore" .. keyStr] = cap
+                hasMsUpgrade = true
+                if cap > 0 then anyUpgrade = true end
+            end
         end
-        Config.UpgradeMaxTiers = maxTiers
-        if userConfig.AutoUpgrades == nil then
-            Config.AutoUpgrades = anyUpgrade
+        if hasMsUpgrade then
+            Config.UpgradeMaxTiers = maxTiers
+            if userConfig.AutoUpgrades == nil then
+                Config.AutoUpgrades = anyUpgrade
+            end
         end
     end
+
     if type(userConfig.Lootbox) == "table" then
         Config.Lootbox = userConfig.Lootbox
         if userConfig.AutoOpenGifts == nil then
@@ -440,6 +363,9 @@ do
         end
         if type(am.Items) == "table" then
             Config.MailItems = am.Items
+        end
+        if am.KeepBestStatPet ~= nil then
+            Config.MailKeepBestStatPet = (am.KeepBestStatPet ~= false)
         end
     end
     if type(userConfig.Webhook) == "table" then
@@ -459,17 +385,19 @@ do
 
     local isMobileEnv = false
     pcall(function()
-        if type(Delta) == "table" then
-            if type(Delta.is_android) == "function" then
-                local okA, resA = pcall(Delta.is_android)
+        local g = getfenv() :: any
+        local deltaTbl = g.Delta
+        if type(deltaTbl) == "table" then
+            if type(deltaTbl.is_android) == "function" then
+                local okA, resA = pcall(deltaTbl.is_android)
                 if okA and resA == true then isMobileEnv = true end
             end
-            if not isMobileEnv and type(Delta.is_ios) == "function" then
-                local okI, resI = pcall(Delta.is_ios)
+            if not isMobileEnv and type(deltaTbl.is_ios) == "function" then
+                local okI, resI = pcall(deltaTbl.is_ios)
                 if okI and resI == true then isMobileEnv = true end
             end
-            if not isMobileEnv and type(Delta.get_platform) == "function" then
-                local okP, platStr = pcall(Delta.get_platform)
+            if not isMobileEnv and type(deltaTbl.get_platform) == "function" then
+                local okP, platStr = pcall(deltaTbl.get_platform)
                 if okP and type(platStr) == "string" then
                     local lp = string.lower(platStr)
                     if string.find(lp, "android", 1, true) or string.find(lp, "ios", 1, true) then
@@ -533,17 +461,11 @@ do
         if not userSet.FarmLoopInterval then
             Config.FarmLoopInterval = math.max(tonumber(Config.FarmLoopInterval) or 0.10, 0.18)
         end
-        if not userSet.HatchCooldown then
-            Config.HatchCooldown = math.max(tonumber(Config.HatchCooldown) or 0.02, 0.06)
-        end
         if not userSet.TapInterval then
             Config.TapInterval = math.max(tonumber(Config.TapInterval) or 0.065, 0.085)
         end
         if not userSet.WebhookPollInterval then
             Config.WebhookPollInterval = math.max(tonumber(Config.WebhookPollInterval) or 1.0, 3.0)
-        end
-        if not userSet.CraftCheckIntervalSec then
-            Config.CraftCheckIntervalSec = math.max(tonumber(Config.CraftCheckIntervalSec) or 1.0, 2.5)
         end
         if not userSet.OptimizeScanInterval then
             Config.OptimizeScanInterval = math.max(tonumber(Config.OptimizeScanInterval) or 15.0, 20.0)
@@ -572,7 +494,7 @@ local Lighting = game:GetService("Lighting")
 local HttpService = game:GetService("HttpService")
 local UserInputService = game:GetService("UserInputService")
 local VirtualUser = game:GetService("VirtualUser")
-local VirtualInputManager = nil
+local VirtualInputManager: any = nil
 local Workspace = game:GetService("Workspace")
 
 local LocalPlayer = Players.LocalPlayer
@@ -591,44 +513,35 @@ local Runtime = {
     Stats = {
         StartTime = os.time(),
         Phase = "Initializing",
+        EffectiveStrategy = tostring(Config.Strategy or "CELEBRITY_BOX5_FIRST"),
         Coins = 0,
         CoinsPerSec = 0,
-        Tokens = 0,
-        ButtonsDone = 0,
-        ButtonsTotal = 0,
-        Part1Complete = false,
-        Part2Complete = false,
-        TycoonComplete = false,
-        CompletedClaimed = false,
-        Completed2Claimed = false,
-        Rebirths = 0,
-        IslandLuck = 0,
+        StoreLevel = 1,
+        MaxStoreLevel = 5,
+        TotalSales = 0,
+        BoothCount = 0,
+        BoothMax = 6,
+        BoxCounts = { 0, 0, 0, 0, 0 },
+        BoothBoxCounts = { 0, 0, 0, 0, 0 },
+        BoxesCombined = 0,
+        BoxesRecalled = 0,
+        DecorPlacedCount = 0,
+        DecorMaxPlinths = 4,
+        DecorRarityPct = 0,
+        DecorBought = 0,
+        CustomerRarityPct = 0,
+        GiftsOpened = 0,
+        PassClaimed = 0,
+        SalesRank = nil,
+        SalesScore = 0,
         ActiveTargetUid = nil,
         ActiveTargetDesc = "None",
-        IsHatching = false,
-        EggsHatched = 0,
-        EarlyEggsHatched = 0,
+        StandingOnStockPad = false,
+        BestStatPetDmg = 1,
+        BestStatPetId = "None",
         GoldCrafted = 0,
         RainbowCrafted = 0,
         ShinyCrafted = 0,
-        LockedPedestals = 0,
-        MaxKeepSlots = 0,
-        TeamPowerWeakest = 0,
-        TeamPowerBest = 0,
-        GiftsOpened = 0,
-        NetsBought = 0,
-        WildThrows = 0,
-        WildCaught = 0,
-        WildHugesCaught = 0,
-        SightingsCaught = 0,
-        CatchesRank = nil,
-        CatchesScore = 0,
-        FightingTurkeyBoss = false,
-        TurkeyBossShare = 0,
-        TurkeyBossHealth = 0,
-        TurkeyBossMaxHealth = 0,
-        TurkeyBossFights = 0,
-        TurkeyBossKills = 0,
         PetSpeedMult = 1,
         AfkPulsesRoblox = 0,
         AfkPulsesP99 = 0,
@@ -644,31 +557,16 @@ local Runtime = {
     Cache = {
         IslandBox = nil,
         IslandBoxAt = 0,
-        Buttons = nil,
-        ButtonsAt = 0,
-        CriticalButtons = nil,
-        CriticalButtonsPart2 = nil,
-        LastComplete2FailAt = 0,
-        Complete2Unsupported = false,
-        LastRebirthFailAt = 0,
-        EggCostCache = {},
-        EggEventDmgCache = {},
-        EarlyHatchedByEgg = {},
-        EarlyCoinsSpentByEgg = {},
-        ReserveEarlyEggCost = 0,
         TrackedCoinsSpent = 0,
         CoinRateSamples = {},
         LastCoinRateSampleAt = 0,
         LastGrossCoins = nil,
         CumulativeCoinsEarned = 0,
         LastEquipBestAt = 0,
-        TeamPowerSnapshot = nil,
-        TeamPowerSnapshotAt = 0,
         BoostConsumeCooldown = {},
         FruitConsumeCooldown = {},
         FruitRejectBackoff = {},
-        LastEarlyHatchLogAt = 0,
-        LastAutoPlace = nil,
+        PotionConsumeCooldown = {},
         PetSpeedHookActive = false,
         PetSpeedHookWrapper = nil,
         PetSpeedCreatedConnBound = false,
@@ -692,14 +590,10 @@ local Runtime = {
         PrevFpsCap = nil,
         PrevTargetFramerate = nil,
         ActiveFpsCap = nil,
-        KaitunGuiUsedCoreGui = false,
         PrevNotificationsGuiEnabled = nil,
         PrevEggOpenGuiEnabled = nil,
         EggOpenGuiConnBound = false,
-        OrbCreateBatch = {},
-        TurkeyRaycastParams = nil,
-        TurkeyRaycastFilter = nil,
-        TurkeyRaycastShared = nil,
+        LowRamGuiWatched = nil,
         PlayerCharConns = setmetatable({}, { __mode = "k" }),
         VisualStripQueue = {
             head = 1,
@@ -712,111 +606,59 @@ local Runtime = {
         VisualStripHbBound = false,
         LastDebrisSweepAt = 0,
         LastConnPruneAt = 0,
-        MyIslandResweepToken = 0,
         UltraLowRamApplied = false,
         PrevPotatoMode = nil,
         LastOptimizeScanAt = 0,
-        LastButtonsDoneForDecor = -1,
         PlotSavePlot = nil,
         PlotSaveEntries = {},
         PlotSaveConnsBound = {},
-        PedInfoVer = -1,
-        PedInfoCache = nil,
-        TapReachVal = nil,
-        TapReachAt = 0,
-        TargetEggCache = {},
-        TargetEggSig = nil,
         TargetsBufA = {},
-        TargetsBufB = {},
-        TargetsUseB = false,
-        EntryPoolA = {},
-        EntryPoolB = {},
-        EmergencyScratch = {},
-        AllByClassScratch = {},
-        LockedPedScratch = {},
-        ZonePoolScratch = {},
-        PoolByModelScratch = {},
-        ClaimedCountScratch = {},
-        NeedAssignScratch = {},
+        TapTargets = nil,
         ActiveTargetCopy = {},
-        OrbSweepIds = {},
-        OrbSweepSeen = {},
         CachedOrbRemote = nil,
         OrbsCreateConnBound = false,
         ItemsUpdateConnBound = false,
+        MerchantUpdateConnBound = false,
+        DecorMerchantOfferCache = nil,
+        DecorMerchantSenvRef = nil,
+        DecorMerchantGcScanned = false,
+        LastDecorBuyAt = 0,
+        LastDecorBuyFailAt = 0,
+        LastDecorPlaceAt = 0,
         TutorialDonePlot = nil,
         AllUpgradesMaxed = false,
         AllUpgradesMaxedAt = 0,
-        GiftEmptyBoxesRef = nil,
         GiftBagDirty = true,
         WebhookInvDirty = true,
         WebhookLastSnapshot = nil,
         WebhookLastContainer = nil,
         WebhookLastInvRef = nil,
         WebhookLastReadAt = 0,
+        WebhookLastActivitySig = nil,
         LastJoinAttemptAt = 0,
         LastTutorialInvokeAt = 0,
-        LastPolicyInvokeAt = 0,
-        LastCocoaCheckAt = 0,
-        LastGiftAttemptAt = 0,
-        LastPassCheckAt = 0,
-        LastButtonsStepAt = 0,
-        ButtonBuyRequestedAt = 0,
-        LastButtonBuyFailAt = 0,
-        LastKeepLockStepAt = 0,
+        LastLevelStepAt = 0,
         LastUpgradesStepAt = 0,
         LastBoostsStepAt = 0,
         LastFruitsStepAt = 0,
-        LastGiftsStepAt = 0,
-        LastNetStoreStepAt = 0,
-        LastNetStoreFailAt = 0,
-        LastNetStoreShelfFetchAt = 0,
-        LastNetStoreAutoSyncAt = 0,
-        LastNetStoreRefreshIn = nil,
-        ForceNetStoreShelfFetch = false,
-        NetStoreForcePadUntil = 0,
+        LastGiftAttemptAt = 0,
+        LastAutoOpenItemsAt = 0,
+        LastPotionsStepAt = 0,
+        LastEnchantsStepAt = 0,
+        LastPassCheckAt = 0,
+        LastCombineStepAt = 0,
+        LastLockSyncAt = 0,
+        LastRecallAt = 0,
+        LastCraftCheckAt = 0,
+        CombineNeedsPad = false,
+        UpgradeNeedsPad = false,
+        LevelNeedsPad = false,
+        WantStandOnStockPad = false,
+        StockPadTargetPos = nil,
         WarnThrottle = {},
-        LastWildStepAt = 0,
-        LastWildThrowAt = 0,
-        LastWildFailAt = 0,
-        LastHuntAutoSyncAt = 0,
-        SightingHookBound = false,
-        ActiveSighting = nil,
-        WildSpeciesMap = nil,
-        WildSlotCooldown = {},
-        WildRerollActive = false,
-        WildRerollSoldOutLogged = false,
-        NetStoreShelfCache = nil,
-        TurkeyBossActiveEndsAt = 0,
-        TurkeyBossEngagedAt = 0,
-        TurkeyBossSkippedEndsAt = 0,
-        TurkeyBossReturnPos = nil,
-        TurkeyBossLastHealth = nil,
-        TurkeyBossWatchedWindow = 0,
-        TurkeyBossProbedWindow = 0,
-        TurkeyBossLastMyDps = 0,
-        TurkeyBossTopRaw = nil,
-        TurkeyBossTopParsed = nil,
-        TurkeyBossOtherShareSum = 0,
-        TurkeyBossOtherActiveAt = 0,
-        TurkeyBossOtherLiveDps = 0,
-        TurkeyBossHpSampleAt = 0,
-        TurkeyBossHpSampleVal = nil,
-        TurkeyBossRejoinAfterAt = 0,
-        TurkeyBossLastPassiveLogAt = 0,
-        TurkeyBossLastPassiveLogKey = nil,
         MoveLockUntil = 0,
         MachineSessionDepth = 0,
-        HatchYieldUntil = 0,
-        HatchInFlight = false,
         LastTeleportAt = 0,
-        LastCocoaFailAt = 0,
-        LastMerchantFailAt = 0,
-        LastCraftCheckAt = 0,
-        LastCraftTripAt = 0,
-        PendingCraftReadySince = 0,
-        CraftFailUntil = { Gold = 0, Rainbow = 0 },
-        CraftEventPetSet = nil,
         KaitunGui = nil,
         KaitunUiToken = nil,
         WebhookThumbnails = {},
@@ -853,17 +695,19 @@ function Runtime.Helpers.DetectMobileAntiAfk()
     end)
     local isDeltaMobile = false
     pcall(function()
-        if type(Delta) == "table" then
-            if type(Delta.is_android) == "function" then
-                local okA, resA = pcall(Delta.is_android)
+        local g = getfenv() :: any
+        local deltaTbl = g.Delta
+        if type(deltaTbl) == "table" then
+            if type(deltaTbl.is_android) == "function" then
+                local okA, resA = pcall(deltaTbl.is_android)
                 if okA and resA == true then isDeltaMobile = true end
             end
-            if not isDeltaMobile and type(Delta.is_ios) == "function" then
-                local okI, resI = pcall(Delta.is_ios)
+            if not isDeltaMobile and type(deltaTbl.is_ios) == "function" then
+                local okI, resI = pcall(deltaTbl.is_ios)
                 if okI and resI == true then isDeltaMobile = true end
             end
-            if not isDeltaMobile and type(Delta.get_platform) == "function" then
-                local okP, platStr = pcall(Delta.get_platform)
+            if not isDeltaMobile and type(deltaTbl.get_platform) == "function" then
+                local okP, platStr = pcall(deltaTbl.get_platform)
                 if okP and type(platStr) == "string" then
                     local lp = string.lower(platStr)
                     if string.find(lp, "android", 1, true) or string.find(lp, "ios", 1, true) then
@@ -909,7 +753,7 @@ function Runtime.Helpers.ApplyFpsCap(targetFps)
     if Runtime.Cache.ActiveFpsCap == cap then return true end
     local genv = (type(getgenv) == "function" and getgenv()) or _G
     if Runtime.Cache.PrevFpsCap == nil then
-        local getCapFn = genv.getfpscap or genv.get_fps_cap or getfpscap
+        local getCapFn = genv.getfpscap or genv.get_fps_cap or (getfenv() :: any).getfpscap
         if type(getCapFn) == "function" then
             local okPrev, prevCap = pcall(getCapFn)
             if okPrev and type(prevCap) == "number" and prevCap > 0 then
@@ -925,7 +769,7 @@ function Runtime.Helpers.ApplyFpsCap(targetFps)
     end
     pcall(function()
         local userSettings = UserSettings and UserSettings()
-        local ugs = userSettings and userSettings:GetService("UserGameSettings")
+        local ugs = userSettings and (userSettings:GetService("UserGameSettings") :: any)
         if ugs and ugs.TargetFramerate ~= nil then
             if Runtime.Cache.PrevTargetFramerate == nil then
                 Runtime.Cache.PrevTargetFramerate = ugs.TargetFramerate
@@ -972,7 +816,7 @@ function Runtime.Helpers.RestoreFpsCap()
     if prevTf ~= nil then
         pcall(function()
             local userSettings = UserSettings and UserSettings()
-            local ugs = userSettings and userSettings:GetService("UserGameSettings")
+            local ugs = userSettings and (userSettings:GetService("UserGameSettings") :: any)
             if ugs then
                 ugs.TargetFramerate = prevTf
             end
@@ -1030,7 +874,6 @@ local function IsRunning()
     return Runtime.Running and Config.Enabled and Runtime.Token == SessionToken
 end
 
--- Register an early teardown guard so re-executing during cold boot cancels this waiter.
 Runtime.Teardown = function()
     Runtime.Running = false
     for _, conn in ipairs(Connections) do
@@ -1046,7 +889,7 @@ getgenv()[GEN_KEY] = Runtime
 local function Log(level, fmt, ...)
     if level == "DEBUG" and not Config.Debug then return end
     local ok, text = pcall(string.format, fmt, ...)
-    print(string.format("[PumpkinKaitun][%s] %s", level, ok and text or tostring(fmt)))
+    print(string.format("[DuckkKaitun][%s] %s", level, ok and text or tostring(fmt)))
 end
 
 local function LogWarnThrottled(key, cooldownSec, fmt, ...)
@@ -1101,13 +944,13 @@ function Runtime.Helpers.PruneConnections()
 end
 
 -- ============================================================================
--- 3. MODULE RESOLUTION (AUTOEXEC BOOT WAIT)
+-- 3. MODULE RESOLUTION (AUTOEXEC BOOT WAIT + SAVED THREAD IDENTITY)
 -- ============================================================================
 local function requireModule(inst: Instance): any
     return (require :: any)(inst)
 end
 
-local function callWithSavedIdentity(fn: (...any) -> ...any, ...: any): (boolean, any)
+local function callWithSavedIdentity(fn: (...any) -> ...any, ...: any): (boolean, ...any)
     local env = getfenv() :: any
     local getId = env.getthreadidentity or env.getidentity or env.getthreadcontext
     local setId = env.setthreadidentity or env.setidentity or env.setthreadcontext
@@ -1116,11 +959,11 @@ local function callWithSavedIdentity(fn: (...any) -> ...any, ...: any): (boolean
         local ok, id = pcall(getId)
         if ok then oldId = id end
     end
-    local okCall, result = pcall(fn, ...)
+    local packed = table.pack(pcall(fn, ...))
     if oldId ~= nil and type(setId) == "function" then
         pcall(setId, oldId)
     end
-    return okCall, result
+    return table.unpack(packed, 1, packed.n)
 end
 
 local function GetBootReadiness()
@@ -1164,7 +1007,6 @@ local function WaitBootReady()
         end
         task.wait(0.25)
     end
-
     return false
 end
 
@@ -1172,11 +1014,11 @@ if not WaitBootReady() then return end
 
 local Library = ReplicatedStorage:FindFirstChild("Library") or ReplicatedStorage:WaitForChild("Library", 30)
 
-local function SafeRequire(parent, ...)
-    local cur = parent
+local function SafeRequire(parent: Instance?, ...: string): any
+    local cur: Instance? = parent
     for _, childName in ipairs({ ... }) do
         if not cur then return nil end
-        cur = cur:FindFirstChild(childName) or cur:WaitForChild(childName, 10)
+        cur = cur:FindFirstChild(childName) or cur:WaitForChild(childName, 8)
     end
     if not cur then return nil end
     local ok, mod = pcall(requireModule, cur)
@@ -1209,10 +1051,7 @@ local Modules = {
     DaycareCmds = SafeRequire(Library, "Client", "DaycareCmds"),
     ExclusiveDaycareCmds = SafeRequire(Library, "Client", "ExclusiveDaycareCmds"),
     TabController = SafeRequire(Library, "Client", "TabController"),
-    CustomEggsCmds = SafeRequire(Library, "Client", "CustomEggsCmds"),
-    EggCmds = SafeRequire(Library, "Client", "EggCmds"),
     EventUpgradeCmds = SafeRequire(Library, "Client", "EventUpgradeCmds"),
-    LootboxLocation = SafeRequire(Library, "Client", "LootboxCmds", "LocationFinder"),
     InventoryCmds = SafeRequire(Library, "Client", "InventoryCmds"),
     GlobalExistCmds = SafeRequire(Library, "Client", "GlobalExistCmds"),
     RAPCmds = SafeRequire(Library, "Client", "RAPCmds"),
@@ -1221,89 +1060,75 @@ local Modules = {
     AbstractItem = SafeRequire(Library, "Items", "AbstractItem"),
     PetItem = SafeRequire(Library, "Items", "PetItem"),
     MiscItem = SafeRequire(Library, "Items", "MiscItem"),
+    LootboxItem = SafeRequire(Library, "Items", "LootboxItem"),
     BalancingConstants = SafeRequire(Library, "Balancing", "Constants"),
     MailboxTypes = SafeRequire(Library, "Types", "Mailbox"),
 
-    -- PumpkinTycoon Types & Utils
-    PumpkinTycoon = SafeRequire(Library, "Types", "PumpkinTycoon"),
-    ButtonsTypes = SafeRequire(Library, "Types", "PumpkinTycoon", "Buttons"),
-    ChaseTypes = SafeRequire(Library, "Types", "PumpkinTycoon", "Chase"),
-    MerchantTypes = SafeRequire(Library, "Types", "PumpkinTycoon", "Merchant"),
-    UpgradesTypes = SafeRequire(Library, "Types", "PumpkinTycoon", "Upgrades"),
-    WildTypes = SafeRequire(Library, "Types", "PumpkinTycoon", "Wild"),
-    LootboxTypes = SafeRequire(Library, "Types", "Lootboxes"),
+    -- MysteryStore (Update 104: Squishy Trading!) Types & Utils
+    MysteryStore = SafeRequire(Library, "Types", "MysteryStore"),
+    BoxesTypes = SafeRequire(Library, "Types", "MysteryStore", "Boxes"),
+    ButtonsTypes = SafeRequire(Library, "Types", "MysteryStore", "Buttons"),
+    ChaseTypes = SafeRequire(Library, "Types", "MysteryStore", "Chase"),
+    DecorTypes = SafeRequire(Library, "Types", "MysteryStore", "Decor"),
+    UpgradesTypes = SafeRequire(Library, "Types", "MysteryStore", "Upgrades"),
 
-    PumpkinButtonsUtil = SafeRequire(Library, "Util", "PumpkinTycoonButtons"),
-    PumpkinUpgradesUtil = SafeRequire(Library, "Util", "PumpkinTycoonUpgrades"),
-    PumpkinBoostsUtil = SafeRequire(Library, "Util", "PumpkinTycoonBoosts"),
-    PumpkinCocoaUtil = SafeRequire(Library, "Util", "PumpkinTycoonCocoa"),
-    PumpkinDamageUtil = SafeRequire(Library, "Util", "PumpkinTycoonDamage"),
-    PumpkinEarnUtil = SafeRequire(Library, "Util", "PumpkinTycoonEarn"),
-    PumpkinGiftUtil = SafeRequire(Library, "Util", "PumpkinTycoonGift"),
-    PumpkinWildUtil = SafeRequire(Library, "Util", "PumpkinTycoonWild"),
-    PumpkinStoreUtil = SafeRequire(Library, "Util", "PumpkinTycoonStore"),
-    PumpkinSightingUtil = SafeRequire(Library, "Util", "PumpkinTycoonSighting"),
-    PumpkinTurkeyUtil = SafeRequire(Library, "Util", "PumpkinTycoonTurkey"),
-    PumpkinContestsUtil = SafeRequire(Library, "Util", "PumpkinTycoonContests"),
-    PumpkinIslandCmds = SafeRequire(Library, "Client", "PumpkinTycoonCmds", "Island"),
-    PumpkinTurkeyCmds = SafeRequire(Library, "Client", "PumpkinTycoonCmds", "Turkey"),
+    MysteryButtonsUtil = SafeRequire(Library, "Util", "MysteryStoreButtons"),
+    MysteryUpgradesUtil = SafeRequire(Library, "Util", "MysteryStoreUpgrades"),
+    MysteryBoostsUtil = SafeRequire(Library, "Util", "MysteryStoreBoosts"),
+    MysteryCombineUtil = SafeRequire(Library, "Util", "MysteryStoreCombine"),
+    MysteryDecorUtil = SafeRequire(Library, "Util", "MysteryStoreDecor"),
+    MysteryMerchantUtil = SafeRequire(Library, "Util", "MysteryStoreMerchant"),
+    MysteryGiftUtil = SafeRequire(Library, "Util", "MysteryStoreGift"),
+    MysteryBoardUtil = SafeRequire(Library, "Util", "MysteryStoreBoard"),
+    MysteryOddsUtil = SafeRequire(Library, "Util", "MysteryStoreOdds"),
+    MysteryOrderUtil = SafeRequire(Library, "Util", "MysteryStoreOrder"),
+    MysteryRarityUtil = SafeRequire(Library, "Util", "MysteryStoreRarity"),
+    MysteryScheduleUtil = SafeRequire(Library, "Util", "MysteryStoreSchedule"),
+    MysteryDamageMod = SafeRequire(Library, "Modules", "InstanceDamageModules", "MysteryStore"),
 
-    -- Optional Event Pass
+    -- Event Pass (Fall 2026 Season Pass)
     EventPassTypes = SafeRequire(Library, "Types", "EventPass"),
     EventPassUtil = SafeRequire(Library, "Util", "EventPassUtil"),
 }
 
--- EventCmds submodules (loaded via PumpkinTycoonCmds if available)
-local PT_Cmds = SafeRequire(Library, "Client", "PumpkinTycoonCmds")
-local PT_Buttons = PT_Cmds and SafeRequire(Library, "Client", "PumpkinTycoonCmds", "Buttons")
-local PT_AutoBreak = PT_Cmds and SafeRequire(Library, "Client", "PumpkinTycoonCmds", "AutoBreak")
+local MS_Cmds = SafeRequire(Library, "Client", "MysteryStoreCmds")
+local MS_Base = MS_Cmds and SafeRequire(Library, "Client", "MysteryStoreCmds", "Base")
+local MS_Booth = MS_Cmds and SafeRequire(Library, "Client", "MysteryStoreCmds", "Booth")
+local MS_Pad = MS_Cmds and SafeRequire(Library, "Client", "MysteryStoreCmds", "Pad")
+local MS_Panel = MS_Cmds and SafeRequire(Library, "Client", "MysteryStoreCmds", "Panel")
 
-local CRITICAL_MODULE_PATHS = {
+local CRITICAL_MODULE_PATHS: { [string]: { string } } = {
     Network = { "Client", "Network" },
     Save = { "Client", "Save" },
     FFlags = { "Client", "FFlags" },
     Directory = { "Directory" },
     InstancingCmds = { "Client", "InstancingCmds" },
     ClientPlot = { "Client", "PlotCmds", "ClientPlot" },
-    MachineCmds = { "Client", "MachineCmds" },
     PetCmds = { "Client", "PetCmds" },
     PetItem = { "Items", "PetItem" },
-    PumpkinTycoon = { "Types", "PumpkinTycoon" },
-    PumpkinButtonsUtil = { "Util", "PumpkinTycoonButtons" },
-    PumpkinDamageUtil = { "Util", "PumpkinTycoonDamage" },
-    PumpkinStoreUtil = { "Util", "PumpkinTycoonStore" },
+    MysteryStore = { "Types", "MysteryStore" },
+    BoxesTypes = { "Types", "MysteryStore", "Boxes" },
+    UpgradesTypes = { "Types", "MysteryStore", "Upgrades" },
+    MysteryButtonsUtil = { "Util", "MysteryStoreButtons" },
+    MysteryMerchantUtil = { "Util", "MysteryStoreMerchant" },
 }
 
 local function ResolveEventCmdsSubmodules()
-    if not PT_Cmds then
-        PT_Cmds = SafeRequire(Library, "Client", "PumpkinTycoonCmds")
+    if not MS_Cmds then
+        MS_Cmds = SafeRequire(Library, "Client", "MysteryStoreCmds")
     end
-    if PT_Cmds and not PT_Buttons then
-        PT_Buttons = SafeRequire(Library, "Client", "PumpkinTycoonCmds", "Buttons")
+    if MS_Cmds and not MS_Base then
+        MS_Base = SafeRequire(Library, "Client", "MysteryStoreCmds", "Base")
     end
-    if PT_Cmds and not PT_AutoBreak then
-        PT_AutoBreak = SafeRequire(Library, "Client", "PumpkinTycoonCmds", "AutoBreak")
+    if MS_Cmds and not MS_Booth then
+        MS_Booth = SafeRequire(Library, "Client", "MysteryStoreCmds", "Booth")
     end
-end
-
-local function CollectMissingCriticalModules()
-    local missing = {}
-    for key, path in pairs(CRITICAL_MODULE_PATHS) do
-        if not Modules[key] then
-            Modules[key] = SafeRequire(Library, table.unpack(path))
-            if not Modules[key] and key == "FFlags" then
-                Modules[key] = SafeRequire(Library, "Universal", "FFlags")
-            end
-        end
-        if not Modules[key] then
-            table.insert(missing, key)
-        end
+    if MS_Cmds and not MS_Pad then
+        MS_Pad = SafeRequire(Library, "Client", "MysteryStoreCmds", "Pad")
     end
-    ResolveEventCmdsSubmodules()
-    if not PT_Cmds then
-        table.insert(missing, "PumpkinTycoonCmds")
+    if MS_Cmds and not MS_Panel then
+        MS_Panel = SafeRequire(Library, "Client", "MysteryStoreCmds", "Panel")
     end
-    return missing
 end
 
 local function WaitForFFlagsLoaded(timeoutSec)
@@ -1318,32 +1143,33 @@ local function WaitForFFlagsLoaded(timeoutSec)
 end
 
 local function EnsureCriticalModules()
-    local missing = CollectMissingCriticalModules()
-    if #missing == 0 then
-        WaitForFFlagsLoaded(6.0)
-        return true
-    end
-
-    for _ = 1, 6 do
-        if not IsRunning() then return false end
-        task.wait(0.5)
-        missing = CollectMissingCriticalModules()
-        if #missing == 0 then
-            WaitForFFlagsLoaded(6.0)
-            return true
+    local missing = {}
+    for key, path in pairs(CRITICAL_MODULE_PATHS) do
+        if not Modules[key] then
+            Modules[key] = SafeRequire(Library, table.unpack(path))
+            if not Modules[key] and key == "FFlags" then
+                Modules[key] = SafeRequire(Library, "Universal", "FFlags")
+            end
+        end
+        if not Modules[key] then
+            table.insert(missing, key)
         end
     end
-
-    table.sort(missing)
-    Log("WARN", "Some modules failed to resolve after boot: %s", table.concat(missing, ", "))
-    WaitForFFlagsLoaded(3.0)
-    return false
+    ResolveEventCmdsSubmodules()
+    if #missing > 0 then
+        table.sort(missing)
+        Log("WARN", "Some modules failed to resolve on first pass: %s", table.concat(missing, ", "))
+    end
+    WaitForFFlagsLoaded(6.0)
 end
 
 EnsureCriticalModules()
 if not IsRunning() then return end
 
-local NET_FIRE_HOOK_KEY = "_PumpkinTycoonKaitun_NetFireHookTarget"
+-- ============================================================================
+-- 3B. ANTI-AFK 2-LAYER & PET SPEED 999X HOOK
+-- ============================================================================
+local NET_FIRE_HOOK_KEY = "_DuckkKaitun_NetFireHookTarget"
 
 function Runtime.Helpers.GetEffectiveAntiAfkStrategy()
     local envInfo = Runtime.Helpers.DetectMobileAntiAfk()
@@ -1412,73 +1238,59 @@ function Runtime.Helpers.PulseP99SafeIdleReset(isMobile)
 end
 
 local function RestoreAntiAfkNetworkHook()
-    local rec = getgenv()[NET_FIRE_HOOK_KEY]
-    if type(rec) == "table" then
-        rec.enabled = false
-        rec.runtime = nil
-        rec.token = nil
-        rec.config = nil
-        rec.log = nil
-        local hookedTarget = rec.target or Runtime.Cache.NetFireHookTarget
-        local unhooked = false
-        if hookedTarget and type(restorefunction) == "function" then
-            local shouldRestore = true
-            if type(isfunctionhooked) == "function" then
-                local okH, hooked = pcall(isfunctionhooked, hookedTarget)
-                shouldRestore = okH and (hooked == true)
-            end
-            if shouldRestore then
-                local okR = pcall(restorefunction, hookedTarget)
-                if okR then
-                    if type(isfunctionhooked) == "function" then
-                        local okH2, stillHooked = pcall(isfunctionhooked, hookedTarget)
-                        unhooked = (not okH2) or (stillHooked ~= true)
-                    else
-                        unhooked = true
-                    end
+    local env = getgenv()
+    local restoreFn = (getfenv() :: any).restorefunction
+    local isHookedFn = (getfenv() :: any).isfunctionhooked
+    for _, key in ipairs({ NET_FIRE_HOOK_KEY, "_PumpkinTycoonKaitun_NetFireHookTarget" }) do
+        local rec = env[key]
+        if type(rec) == "table" then
+            rec.enabled = false
+            rec.runtime = nil
+            rec.token = nil
+            rec.config = nil
+            rec.log = nil
+            local hookedTarget = rec.target or Runtime.Cache.NetFireHookTarget
+            if hookedTarget and type(restoreFn) == "function" then
+                local shouldRestore = true
+                if type(isHookedFn) == "function" then
+                    local okH, hooked = pcall(isHookedFn, hookedTarget)
+                    shouldRestore = okH and (hooked == true)
                 end
-            else
-                unhooked = true
+                if shouldRestore then
+                    pcall(restoreFn, hookedTarget)
+                end
             end
+            env[key] = nil
         end
-        if unhooked then
-            getgenv()[NET_FIRE_HOOK_KEY] = nil
-        end
-    elseif rec then
-        if type(restorefunction) == "function" then
-            pcall(restorefunction, rec)
-        end
-        getgenv()[NET_FIRE_HOOK_KEY] = nil
-    elseif Runtime.Cache.NetFireHookTarget and type(restorefunction) == "function" then
-        pcall(restorefunction, Runtime.Cache.NetFireHookTarget)
     end
     Runtime.Cache.AntiAfkHookActive = false
     Runtime.Cache.NetFireHookTarget = nil
 end
 
-function Runtime.Helpers.DisableIdleScriptInstance(idleScript)
+function Runtime.Helpers.DisableIdleScriptInstance(idleScript: Instance?)
     if not idleScript or not (idleScript:IsA("LocalScript") or idleScript:IsA("Script")) then return false end
+    local ls = idleScript :: BaseScript
     pcall(function()
-        idleScript.Disabled = true
+        ls.Disabled = true
     end)
     pcall(function()
-        idleScript.Enabled = false
+        ls.Enabled = false
     end)
     local isDisabled = false
     local okCheck, resCheck = pcall(function()
-        return idleScript.Disabled == true or idleScript.Enabled == false
+        return ls.Disabled == true or ls.Enabled == false
     end)
     if okCheck then
         isDisabled = (resCheck == true)
     end
     if isDisabled then
-        if Runtime.Cache.IdleTrackingScript ~= idleScript then
-            Runtime.Cache.IdleTrackingScript = idleScript
-            BindConn(idleScript:GetPropertyChangedSignal("Enabled"), function()
-                if IsRunning() and Config.AntiAFK and Config.AntiAFKP99 and idleScript.Enabled then
+        if Runtime.Cache.IdleTrackingScript ~= ls then
+            Runtime.Cache.IdleTrackingScript = ls
+            BindConn(ls:GetPropertyChangedSignal("Enabled"), function()
+                if IsRunning() and Config.AntiAFK and Config.AntiAFKP99 and ls.Enabled then
                     pcall(function()
-                        idleScript.Disabled = true
-                        idleScript.Enabled = false
+                        ls.Disabled = true
+                        ls.Enabled = false
                     end)
                 end
             end)
@@ -1501,7 +1313,7 @@ function Runtime.Helpers.TryDisableIdleTracking()
 
     if not Runtime.Cache.IdleTrackingWatchBound and LocalPlayer then
         Runtime.Cache.IdleTrackingWatchBound = true
-        local function attachCoreWatcher(core)
+        local function attachCoreWatcher(core: Instance?)
             if not core then return end
             BindConn(core.ChildAdded, function(child)
                 if IsRunning() and Config.AntiAFK and Config.AntiAFKP99 and child and child.Name == "Idle Tracking" then
@@ -1511,7 +1323,7 @@ function Runtime.Helpers.TryDisableIdleTracking()
                 end
             end)
         end
-        local function attachScriptsWatcher(scripts)
+        local function attachScriptsWatcher(scripts: Instance?)
             if not scripts then return end
             local c = scripts:FindFirstChild("Core")
             if c then
@@ -1532,27 +1344,9 @@ function Runtime.Helpers.TryDisableIdleTracking()
                 end)
             end
         end
-        local function attachPlayerScriptsWatcher(playerScripts)
-            if not playerScripts then return end
-            local s = playerScripts:FindFirstChild("Scripts")
-            if s then
-                attachScriptsWatcher(s)
-            else
-                BindConn(playerScripts.ChildAdded, function(child)
-                    if IsRunning() and child and child.Name == "Scripts" then
-                        attachScriptsWatcher(child)
-                    end
-                end)
-            end
-        end
         if ps then
-            attachPlayerScriptsWatcher(ps)
-        else
-            BindConn(LocalPlayer.ChildAdded, function(child)
-                if IsRunning() and child and child.Name == "PlayerScripts" then
-                    attachPlayerScriptsWatcher(child)
-                end
-            end)
+            local s = ps:FindFirstChild("Scripts")
+            if s then attachScriptsWatcher(s) end
         end
     end
     return Runtime.Cache.IdleTrackingDisabled == true
@@ -1570,8 +1364,8 @@ local function EnsureAntiAfkNetworkHook()
         pcall(function()
             for _, conn in ipairs(getconnections(RunService.RenderStepped)) do
                 local fn = conn and conn.Function
-                if fn and debug and debug.getinfo then
-                    local okInfo, info = pcall(debug.getinfo, fn)
+                if fn and debug and (debug :: any).getinfo then
+                    local okInfo, info = pcall((debug :: any).getinfo, fn)
                     local src = (okInfo and info and info.source) or ""
                     if string.find(src, "Idle Tracking", 1, true) then
                         if conn.Disable then
@@ -1597,18 +1391,19 @@ local function EnsureAntiAfkNetworkHook()
         existingRec.enabled = true
         Runtime.Cache.NetFireHookTarget = net.Fire
         Runtime.Cache.AntiAfkHookActive = true
-        Log("INFO", "PS99 Anti-AFK fallback hook re-armed.")
         return
     end
 
-    if type(isfunctionhooked) == "function" and type(restorefunction) == "function" then
-        local okH, hooked = pcall(isfunctionhooked, net.Fire)
+    local isHookedFn = (getfenv() :: any).isfunctionhooked
+    local restoreFn = (getfenv() :: any).restorefunction
+    if type(isHookedFn) == "function" and type(restoreFn) == "function" then
+        local okH, hooked = pcall(isHookedFn, net.Fire)
         if okH and hooked then
-            pcall(restorefunction, net.Fire)
+            pcall(restoreFn, net.Fire)
         end
     end
 
-    local hookRec = {
+    local hookRec: any = {
         installed = false,
         enabled = true,
         runtime = Runtime,
@@ -1652,9 +1447,6 @@ local function EnsureAntiAfkNetworkHook()
         Runtime.Cache.NetFireHookTarget = net.Fire
         Runtime.Cache.AntiAfkHookActive = true
         getgenv()[NET_FIRE_HOOK_KEY] = hookRec
-        Log("INFO", "PS99 Idle Tracking & Move Server PC fallback hook enabled.")
-    else
-        Log("DEBUG", "Failed to hook Network.Fire for PS99 Anti-AFK: %s", tostring(prev))
     end
 end
 
@@ -1745,12 +1537,14 @@ local function DisableNativeAutoFarmOnce()
     end
 end
 
+local PET_HOLD_TAG = "MysteryStoreKaitun"
+
 local function ReleaseHeldPets()
     if not Modules.PlayerPet or not Modules.PlayerPet.GetByPlayer then return end
     local releasedAny = false
     pcall(function()
         for _, pet in pairs(Modules.PlayerPet.GetByPlayer(LocalPlayer)) do
-            if pet and pet.AIHold == "PumpkinKaitun" then
+            if pet and (pet.AIHold == PET_HOLD_TAG or pet.AIHold == "PumpkinKaitun") then
                 pet.AIHold = nil
                 releasedAny = true
             end
@@ -1761,8 +1555,8 @@ local function ReleaseHeldPets()
     end
 end
 
-local ORIG_PET_SPEED_KEY = "_PumpkinTycoonKaitun_OrigCalcPetSpeed"
-local HOOK_PET_SPEED_KEY = "_PumpkinTycoonKaitun_HookCalcPetSpeed"
+local ORIG_PET_SPEED_KEY = "_DuckkKaitun_OrigCalcPetSpeed"
+local HOOK_PET_SPEED_KEY = "_DuckkKaitun_HookCalcPetSpeed"
 
 local function RefreshLocalPetSpeeds(useOriginalCalc)
     local pp = Modules.PlayerPet
@@ -1812,7 +1606,7 @@ end
 local function RestorePetSpeedBuff()
     local pp = Modules.PlayerPet
     local env = getgenv()
-    local orig = env[ORIG_PET_SPEED_KEY]
+    local orig = env[ORIG_PET_SPEED_KEY] or env["_PumpkinTycoonKaitun_OrigCalcPetSpeed"]
     local myWrapper = Runtime.Cache.PetSpeedHookWrapper
     if pp and type(orig) == "function" and (pp.CalculateSpeedMultiplier == myWrapper or pp.CalculateSpeedMultiplier == env[HOOK_PET_SPEED_KEY]) then
         local wasFrozen = type(table.isfrozen) == "function" and table.isfrozen(pp)
@@ -1839,7 +1633,7 @@ local function StepPetSpeedBuff()
     local pp = Modules.PlayerPet
     if not pp or type(pp.CalculateSpeedMultiplier) ~= "function" then return end
     local env = getgenv()
-    local orig = env[ORIG_PET_SPEED_KEY]
+    local orig = env[ORIG_PET_SPEED_KEY] or env["_PumpkinTycoonKaitun_OrigCalcPetSpeed"]
     if type(orig) ~= "function" and pp.CalculateSpeedMultiplier ~= env[HOOK_PET_SPEED_KEY] then
         orig = pp.CalculateSpeedMultiplier
         env[ORIG_PET_SPEED_KEY] = orig
@@ -1916,10 +1710,10 @@ local function StepPetSpeedBuff()
 end
 
 -- ============================================================================
--- 3C. MAP & RENDER OPTIMIZER (METHOD B STRUCTURAL + CONDITIONAL BOUNDED 3D QUEUE)
+-- 3C. MAP & RENDER OPTIMIZER (MYSTERYSTORE ADAPTED)
 -- ============================================================================
-local SAFE_FLOOR_NAME = "_PumpkinKaitun_SafeFloor"
-local OPTIMIZER_EVENT_ID = "PumpkinTycoon"
+local SAFE_FLOOR_NAME = "_DuckkKaitun_SafeFloor"
+local OPTIMIZER_EVENT_ID = "MysteryStore"
 local WORLD_CLUTTER_NAMES = {
     ["PSX Portal"] = true,
     ["Border"] = true,
@@ -1936,7 +1730,7 @@ local DEBRIS_PRESERVE_NAMES = {
     GREYBOX_WIP = true,
     Ragdolls = true,
     ASSETS = true,
-    TurkeyTag = true,
+    MysteryStoreSwap = true,
 }
 local THINGS_CLEAR_FOLDERS = {
     "Ornaments",
@@ -1974,9 +1768,8 @@ local function DestroyClutterInstance(inst, defer)
     end
 end
 
-local function StripVisualObject(obj, stripCollision)
+local function StripVisualObject(obj: Instance?, stripCollision: boolean)
     if not obj or not obj.Parent or obj.Name == SAFE_FLOOR_NAME then return end
-    if obj.Name == "Highlight" and obj.Parent and obj.Parent.Name == "RenderedEggs" then return end
     if obj:IsA("BasePart") then
         local changed = false
         if obj.Transparency < 1 then
@@ -1990,15 +1783,9 @@ local function StripVisualObject(obj, stripCollision)
             obj.Material = Enum.Material.SmoothPlastic
         end
         if stripCollision then
-            if obj.CanCollide then
-                obj.CanCollide = false
-            end
-            if obj.CanTouch then
-                obj.CanTouch = false
-            end
-            if obj.CanQuery then
-                obj.CanQuery = false
-            end
+            if obj.CanCollide then obj.CanCollide = false end
+            if obj.CanTouch then obj.CanTouch = false end
+            if obj.CanQuery then obj.CanQuery = false end
         end
         if changed then
             Runtime.Stats.VisualsHiddenCount = (Runtime.Stats.VisualsHiddenCount or 0) + 1
@@ -2039,13 +1826,11 @@ local function StripVisualObject(obj, stripCollision)
     end
 end
 
-local function StripLocalCharacterFx(charModel)
+local function StripLocalCharacterFx(charModel: Instance?)
     if not charModel then return end
     for _, d in ipairs(charModel:GetDescendants()) do
         if d:IsA("BasePart") then
-            if d.CastShadow then
-                d.CastShadow = false
-            end
+            if d.CastShadow then d.CastShadow = false end
         elseif d:IsA("ParticleEmitter") then
             d.Enabled = false
             d.Rate = 0
@@ -2126,19 +1911,12 @@ function Runtime.Helpers.EnqueueVisualStrip(inst, stripCollision)
     q.queued[inst] = true
 end
 
-local function HookContainerChildAdded(container, stripCollision, isIslandsFolder)
+local function HookContainerChildAdded(container, stripCollision)
     if not container or HookedContainers[container] then return end
     HookedContainers[container] = true
-    local myUidStr = isIslandsFolder and tostring(LocalPlayer.UserId) or nil
     BindConn(container.ChildAdded, function(child)
         if not IsRunning() or not Config.OptimizeMap or not Runtime.Cache.Is3dRenderingEnabled then return end
-        if isIslandsFolder then
-            if not Config.HideIslandVisuals then return end
-            local isMine = (child.Name == myUidStr)
-            Runtime.Helpers.EnqueueVisualStrip(child, not isMine)
-        else
-            Runtime.Helpers.EnqueueVisualStrip(child, stripCollision)
-        end
+        Runtime.Helpers.EnqueueVisualStrip(child, stripCollision)
     end)
 end
 
@@ -2148,14 +1926,13 @@ local function StripContainerTree(container, stripCollision, watchChildren, forc
     local alreadyTracked = (TrackedContainers[container] == true)
     if alreadyTracked and not forceResweep then
         if watchChildren then
-            HookContainerChildAdded(container, stripCollision, false)
+            HookContainerChildAdded(container, stripCollision)
         end
         return
     end
-
     TrackContainer(container)
     if watchChildren then
-        HookContainerChildAdded(container, stripCollision, false)
+        HookContainerChildAdded(container, stripCollision)
     end
     Runtime.Helpers.EnqueueVisualStrip(container, stripCollision)
 end
@@ -2182,7 +1959,7 @@ local function ApplyLightingAndEffectsOptimization()
     if not Runtime.Cache.SavedLightingState then
         local savedChildren = setmetatable({}, { __mode = "k" })
         for _, child in ipairs(Lighting:GetChildren()) do
-            local entry = {}
+            local entry: any = {}
             if child:IsA("PostEffect") then
                 entry.Enabled = child.Enabled
             elseif child:IsA("Atmosphere") then
@@ -2218,7 +1995,7 @@ local function ApplyLightingAndEffectsOptimization()
         end)
         pcall(function()
             local userSettings = UserSettings()
-            local ugs = userSettings and userSettings:GetService("UserGameSettings")
+            local ugs = userSettings and (userSettings:GetService("UserGameSettings") :: any)
             if ugs then
                 prevSavedQuality = ugs.SavedQualityLevel
                 if ugs.SavedQualityLevel ~= Enum.SavedQualitySetting.QualityLevel1 then
@@ -2241,7 +2018,7 @@ local function ApplyLightingAndEffectsOptimization()
         local terrain = Workspace:FindFirstChildOfClass("Terrain")
         if terrain then
             pcall(function()
-                terrain.Decoration = false
+                (terrain :: any).Decoration = false
             end)
             terrain.WaterWaveSize = 0
             terrain.WaterWaveSpeed = 0
@@ -2258,27 +2035,15 @@ local function ApplyLightingAndEffectsOptimization()
         end
     end
 
-    if Lighting.GlobalShadows then
-        Lighting.GlobalShadows = false
-    end
-    if Lighting.Brightness ~= 0 then
-        Lighting.Brightness = 0
-    end
-    if Lighting.FogEnd < 9e8 then
-        Lighting.FogEnd = 9e9
-    end
-    if Lighting.EnvironmentDiffuseScale ~= 0 then
-        Lighting.EnvironmentDiffuseScale = 0
-    end
-    if Lighting.EnvironmentSpecularScale ~= 0 then
-        Lighting.EnvironmentSpecularScale = 0
-    end
+    if Lighting.GlobalShadows then Lighting.GlobalShadows = false end
+    if Lighting.Brightness ~= 0 then Lighting.Brightness = 0 end
+    if Lighting.FogEnd < 9e8 then Lighting.FogEnd = 9e9 end
+    if Lighting.EnvironmentDiffuseScale ~= 0 then Lighting.EnvironmentDiffuseScale = 0 end
+    if Lighting.EnvironmentSpecularScale ~= 0 then Lighting.EnvironmentSpecularScale = 0 end
 
     for _, child in ipairs(Lighting:GetChildren()) do
         if child:IsA("PostEffect") then
-            if child.Enabled then
-                child.Enabled = false
-            end
+            if child.Enabled then child.Enabled = false end
         elseif child:IsA("Atmosphere") then
             child.Density = 0
             child.Offset = 0
@@ -2300,7 +2065,7 @@ local function ApplyLightingAndEffectsOptimization()
     end
 end
 
-local function CleanOtherPlayerCharacter(model)
+local function CleanOtherPlayerCharacter(model: Instance?)
     if not Runtime.Cache.Is3dRenderingEnabled or not model or model == LocalPlayer.Character or not model:IsA("Model") then return end
     local plr = Players:GetPlayerFromCharacter(model)
     local isOtherChar = (plr ~= nil and plr ~= LocalPlayer)
@@ -2308,18 +2073,6 @@ local function CleanOtherPlayerCharacter(model)
     if isOtherChar then
         StripContainerTree(model, true, false, false)
     end
-end
-
-local function StripIslandsFolder(islands)
-    if not islands or not Runtime.Cache.Is3dRenderingEnabled then return end
-    local myUidStr = tostring(LocalPlayer.UserId)
-    for _, islandModel in ipairs(islands:GetChildren()) do
-        if not TrackedContainers[islandModel] then
-            local isMine = (islandModel.Name == myUidStr)
-            StripContainerTree(islandModel, not isMine, false, false)
-        end
-    end
-    HookContainerChildAdded(islands, false, true)
 end
 
 local function EnsureSafeFloor(plot)
@@ -2376,36 +2129,24 @@ function Runtime.Helpers.ApplyUltraLowRamSettings()
         watchedGuis = setmetatable({}, { __mode = "k" })
         Runtime.Cache.LowRamGuiWatched = watchedGuis
     end
-    local function suppressLowRamGui(child)
+    local function suppressLowRamGui(child: Instance?)
         if not child or not child:IsA("ScreenGui") then return end
-        local name = child.Name
-        local shouldLock = false
-        if name == "Notifications" then
+        local sg = child :: ScreenGui
+        if sg.Name == "Notifications" then
             if Runtime.Cache.PrevNotificationsGuiEnabled == nil then
-                Runtime.Cache.PrevNotificationsGuiEnabled = child.Enabled
+                Runtime.Cache.PrevNotificationsGuiEnabled = sg.Enabled
             end
-            shouldLock = true
-        elseif Config.HatchDisableAnimation and (name == "EggOpenAnimation" or name == "HatchAnimation") then
-            if name == "EggOpenAnimation" and Runtime.Cache.PrevEggOpenGuiEnabled == nil then
-                Runtime.Cache.PrevEggOpenGuiEnabled = child.Enabled
+            if sg.Enabled then
+                pcall(function() sg.Enabled = false end)
             end
-            shouldLock = true
-        end
-        if not shouldLock then return end
-        if child.Enabled then
-            pcall(function()
-                child.Enabled = false
-            end)
-        end
-        if not watchedGuis[child] then
-            watchedGuis[child] = true
-            BindConn(child:GetPropertyChangedSignal("Enabled"), function()
-                if IsRunning() and Config.UltraLowRAM and child.Enabled then
-                    pcall(function()
-                        child.Enabled = false
-                    end)
-                end
-            end)
+            if not watchedGuis[sg] then
+                watchedGuis[sg] = true
+                BindConn(sg:GetPropertyChangedSignal("Enabled"), function()
+                    if IsRunning() and Config.UltraLowRAM and sg.Enabled then
+                        pcall(function() sg.Enabled = false end)
+                    end
+                end)
+            end
         end
     end
 
@@ -2422,60 +2163,6 @@ function Runtime.Helpers.ApplyUltraLowRamSettings()
                 end
             end)
         end
-    end
-
-    if Modules.Network and type(Modules.Network.Invoke) == "function" then
-        task.spawn(function()
-            local sc = Modules.SettingsCmds
-            local hasSc = type(sc) == "table" and type(sc.Get) == "function" and type(sc.GetValue) == "function"
-            local function readSetting(name)
-                if hasSc then
-                    local okG, strVal = pcall(sc.Get, name)
-                    local okV, numVal = pcall(sc.GetValue, name)
-                    return okG and strVal or nil, okV and numVal or nil
-                end
-                local saveData = Runtime.Helpers.GetSaveData and Runtime.Helpers.GetSaveData()
-                local raw = saveData and saveData.Settings and saveData.Settings[name]
-                return nil, raw
-            end
-            local function ensureToggleState(name, wantStr, wantNum)
-                if not IsRunning() then return end
-                local curStr, curNum = readSetting(name)
-                if curStr == wantStr or (curStr == nil and curNum == wantNum) then return end
-                if curStr == nil and curNum == nil then return end
-                pcall(Modules.Network.Invoke, "Toggle Setting", name)
-                task.wait(0.08)
-            end
-            local function ensureSliderZero(name)
-                if not IsRunning() then return end
-                local _, curNum = readSetting(name)
-                if type(curNum) == "number" and curNum ~= 0 then
-                    pcall(Modules.Network.Invoke, "Slider Setting", name, 0)
-                    task.wait(0.08)
-                end
-            end
-
-            -- Verified PS99 SettingsCmds values: 1="On", 2="Off"
-            for _, settingName in ipairs({ "PotatoMode", "EggPotatoMode", "ReduceOrbs", "HideOwnPets" }) do
-                ensureToggleState(settingName, "On", 1)
-            end
-            for _, settingName in ipairs({ "ShowOtherPets", "PetSFX", "NotificationsSFX", "Vibrations" }) do
-                ensureToggleState(settingName, "Off", 2)
-            end
-
-            -- Multi-state ItemNotifications (1="All" -> cycle to "Off" / 2 with bounded attempts)
-            for _ = 1, 6 do
-                if not IsRunning() then break end
-                local curStr, curNum = readSetting("ItemNotifications")
-                if curStr == "Off" or curNum == 2 or (curStr == nil and curNum == nil) then break end
-                local okInv = pcall(Modules.Network.Invoke, "Toggle Setting", "ItemNotifications")
-                if not okInv then break end
-                task.wait(0.08)
-            end
-
-            ensureSliderZero("SFX")
-            ensureSliderZero("Music")
-        end)
     end
 end
 
@@ -2500,12 +2187,10 @@ local function RunMapOptimizerPass(plot)
     if Config.StripWorldClutter then
         Runtime.Helpers.SweepDebris(Workspace:FindFirstChild("__DEBRIS"))
         Runtime.Cache.LastDebrisSweepAt = os.clock()
-
         if things then
             for _, folderName in ipairs(THINGS_CLEAR_FOLDERS) do
                 Runtime.Helpers.ClearFolderChildrenOnce(things:FindFirstChild(folderName))
             end
-
             if Config.UltraLowRAM then
                 for _, subName in ipairs({ "Eggs", "ShinyRelics", "ZoneEggs" }) do
                     local subFolder = things:FindFirstChild(subName)
@@ -2515,39 +2200,18 @@ local function RunMapOptimizerPass(plot)
                     end
                 end
             end
-
-            local ic = things:FindFirstChild("__INSTANCE_CONTAINER")
-            local activeFolder = ic and ic:FindFirstChild("Active")
-            local ptActive = activeFolder and activeFolder:FindFirstChild(OPTIMIZER_EVENT_ID)
-            if ptActive then
-                local water = ptActive:FindFirstChild("Water")
-                if water then
-                    DestroyClutterInstance(water, false)
-                end
-                if not HookedContainers[ptActive] then
-                    HookedContainers[ptActive] = true
-                    BindConn(ptActive.ChildAdded, function(child)
-                        if IsRunning() and Config.OptimizeMap and Config.StripWorldClutter and child.Name == "Water" then
-                            task.defer(DestroyClutterInstance, child, false)
-                        end
-                    end)
-                end
-            end
         end
     end
 
     if is3dOn then
         if Config.HideIslandVisuals then
-            StripIslandsFolder(Workspace:FindFirstChild("PumpkinTycoonIslands"))
             if things then
                 StripContainerTree(things:FindFirstChild("Plots"), false, true, false)
             end
-            StripContainerTree(Workspace:FindFirstChild("PumpkinTycoonPads"), false, true, false)
-            StripContainerTree(Workspace:FindFirstChild("PumpkinTycoonPumpkins"), false, true, false)
+            StripContainerTree(Workspace:FindFirstChild("MysteryStoreLevelPads"), false, true, false)
         end
-
         if Config.HideEntityVisuals and things then
-            for _, entityFolderName in ipairs({ "Breakables", "CustomEggs", "Pets", "PetsHidden", "Orbs" }) do
+            for _, entityFolderName in ipairs({ "Breakables", "Pets", "PetsHidden", "Orbs" }) do
                 StripContainerTree(things:FindFirstChild(entityFolderName), false, true, false)
             end
         end
@@ -2557,7 +2221,7 @@ local function RunMapOptimizerPass(plot)
     Runtime.Cache.MapClutterClearedInEvent = true
 end
 
-local function HookOtherPlayerEvents(plr)
+local function HookOtherPlayerEvents(plr: Player?)
     if not plr or plr == LocalPlayer then return end
     local charConns = Runtime.Cache.PlayerCharConns
     if charConns[plr] then
@@ -2609,9 +2273,7 @@ local function SetupMapOptimizer()
                 return
             end
             if not Runtime.Cache.Is3dRenderingEnabled then return end
-            if Config.HideIslandVisuals and child.Name == "PumpkinTycoonIslands" then
-                StripIslandsFolder(child)
-            elseif Config.HideIslandVisuals and (child.Name == "PumpkinTycoonPads" or child.Name == "PumpkinTycoonPumpkins") then
+            if Config.HideIslandVisuals and child.Name == "MysteryStoreLevelPads" then
                 StripContainerTree(child, false, true, false)
             elseif Config.HideEntityVisuals and child:IsA("Model") then
                 CleanOtherPlayerCharacter(child)
@@ -2635,37 +2297,19 @@ local function SetupMapOptimizer()
         task.spawn(function()
             RunMapOptimizerPass(nil)
             Runtime.Cache.LastOptimizeScanAt = os.clock()
-            Log("INFO", "Map optimizer active (3dOn=%s, destroyed=%d, visualsHidden=%d).",
+            Log("INFO", "Map optimizer active in %s (3dOn=%s, destroyed=%d, visualsHidden=%d).",
+                OPTIMIZER_EVENT_ID,
                 tostring(Runtime.Cache.Is3dRenderingEnabled == true),
                 tonumber(Runtime.Stats.MapDestroyedCount) or 0,
                 tonumber(Runtime.Stats.VisualsHiddenCount) or 0)
         end)
-    else
-        Log("INFO", "Map optimizer armed (3dOn=%s); clutter pass deferred until PumpkinTycoon.",
-            tostring(Runtime.Cache.Is3dRenderingEnabled == true))
     end
-end
-
-local function ScheduleMyIslandResweep()
-    if not Runtime.Cache.Is3dRenderingEnabled or not Config.OptimizeMap or not Config.HideIslandVisuals then return end
-    local token = (Runtime.Cache.MyIslandResweepToken or 0) + 1
-    Runtime.Cache.MyIslandResweepToken = token
-    task.delay(0.85, function()
-        if not IsRunning() or Runtime.Cache.MyIslandResweepToken ~= token then return end
-        if not Config.OptimizeMap or not Config.HideIslandVisuals or not Runtime.Cache.Is3dRenderingEnabled then return end
-        local islands = Workspace:FindFirstChild("PumpkinTycoonIslands")
-        local myDecor = islands and islands:FindFirstChild(tostring(LocalPlayer.UserId))
-        if myDecor then
-            Runtime.Helpers.EnqueueVisualStrip(myDecor, false)
-        end
-    end)
 end
 
 function Runtime.Helpers.On3dRenderingChanged(active)
     if not IsRunning() then return end
     if not active then
         Runtime.Helpers.ClearVisualQueue()
-        Runtime.Cache.MyIslandResweepToken = (Runtime.Cache.MyIslandResweepToken or 0) + 1
         return
     end
     if Config.OptimizeMap and Runtime.Helpers.IsInEventInstance and Runtime.Helpers.IsInEventInstance() then
@@ -2682,23 +2326,7 @@ local function StepMapOptimizer(plot)
     if not Runtime.Cache.MapClutterClearedInEvent then
         Runtime.Cache.LastOptimizeScanAt = now
         RunMapOptimizerPass(plot)
-        Log("INFO", "Map optimizer entered %s (3dOn=%s, destroyed=%d, visualsHidden=%d).",
-            OPTIMIZER_EVENT_ID,
-            tostring(Runtime.Cache.Is3dRenderingEnabled == true),
-            tonumber(Runtime.Stats.MapDestroyedCount) or 0,
-            tonumber(Runtime.Stats.VisualsHiddenCount) or 0)
         return
-    end
-
-    if Runtime.Cache.Is3dRenderingEnabled then
-        local buttonsDone = tonumber(Runtime.Stats.ButtonsDone) or 0
-        local prevButtonsDone = tonumber(Runtime.Cache.LastButtonsDoneForDecor) or -1
-        if buttonsDone ~= prevButtonsDone then
-            Runtime.Cache.LastButtonsDoneForDecor = buttonsDone
-            if prevButtonsDone >= 0 then
-                ScheduleMyIslandResweep()
-            end
-        end
     end
 
     if Config.StripWorldClutter and (now - (Runtime.Cache.LastDebrisSweepAt or 0)) >= 2.5 then
@@ -2720,31 +2348,19 @@ end
 
 local function RestoreMapOptimizer()
     Runtime.Helpers.ClearVisualQueue()
-    Runtime.Cache.MyIslandResweepToken = (Runtime.Cache.MyIslandResweepToken or 0) + 1
     if Runtime.Cache.PrevPotatoMode ~= nil and Modules.Variables then
         Modules.Variables.PotatoMode = Runtime.Cache.PrevPotatoMode
         Runtime.Cache.PrevPotatoMode = nil
     end
     local pg = LocalPlayer and LocalPlayer:FindFirstChild("PlayerGui")
-    if pg then
-        if Runtime.Cache.PrevNotificationsGuiEnabled ~= nil then
-            local notifsGui = pg:FindFirstChild("Notifications")
-            if notifsGui and notifsGui:IsA("ScreenGui") then
-                pcall(function()
-                    notifsGui.Enabled = Runtime.Cache.PrevNotificationsGuiEnabled
-                end)
-            end
-            Runtime.Cache.PrevNotificationsGuiEnabled = nil
+    if pg and Runtime.Cache.PrevNotificationsGuiEnabled ~= nil then
+        local notifsGui = pg:FindFirstChild("Notifications")
+        if notifsGui and notifsGui:IsA("ScreenGui") then
+            pcall(function()
+                notifsGui.Enabled = Runtime.Cache.PrevNotificationsGuiEnabled
+            end)
         end
-        if Runtime.Cache.PrevEggOpenGuiEnabled ~= nil then
-            local eggGui = pg:FindFirstChild("EggOpenAnimation")
-            if eggGui and eggGui:IsA("ScreenGui") then
-                pcall(function()
-                    eggGui.Enabled = Runtime.Cache.PrevEggOpenGuiEnabled
-                end)
-            end
-            Runtime.Cache.PrevEggOpenGuiEnabled = nil
-        end
+        Runtime.Cache.PrevNotificationsGuiEnabled = nil
     end
     Runtime.Cache.EggOpenGuiConnBound = false
     if type(Runtime.Cache.LowRamGuiWatched) == "table" then
@@ -2756,9 +2372,7 @@ local function RestoreMapOptimizer()
     local charConns = Runtime.Cache.PlayerCharConns
     if type(charConns) == "table" then
         for _, c in pairs(charConns) do
-            if c then
-                pcall(c.Disconnect, c)
-            end
+            if c then pcall(c.Disconnect, c) end
         end
         table.clear(charConns)
     end
@@ -2781,18 +2395,14 @@ local function RestoreMapOptimizer()
         if saved.RenderQualityLevel ~= nil then
             pcall(function()
                 local r = settings and settings().Rendering
-                if r then
-                    r.QualityLevel = saved.RenderQualityLevel
-                end
+                if r then r.QualityLevel = saved.RenderQualityLevel end
             end)
         end
         if saved.SavedQualityLevel ~= nil then
             pcall(function()
                 local userSettings = UserSettings()
-                local ugs = userSettings and userSettings:GetService("UserGameSettings")
-                if ugs then
-                    ugs.SavedQualityLevel = saved.SavedQualityLevel
-                end
+                local ugs = userSettings and (userSettings:GetService("UserGameSettings") :: any)
+                if ugs then ugs.SavedQualityLevel = saved.SavedQualityLevel end
             end)
         end
         if type(saved.Children) == "table" then
@@ -2829,69 +2439,17 @@ Runtime.Teardown = function()
     Runtime.Cache.PlotSavePlot = nil
     table.clear(Runtime.Cache.PlotSaveEntries)
     table.clear(Runtime.Cache.PlotSaveConnsBound)
-    Runtime.Cache.PedInfoCache = nil
     Runtime.Cache.TapTargets = nil
     if type(Runtime.Cache.ActiveTargetCopy) == "table" then
         Runtime.Cache.ActiveTargetCopy.model = nil
     end
-    for _, pool in ipairs({ Runtime.Cache.EntryPoolA, Runtime.Cache.EntryPoolB }) do
-        if type(pool) == "table" then
-            for i = 1, #pool do
-                if type(pool[i]) == "table" then
-                    pool[i].model = nil
-                end
-            end
-        end
-    end
-    Runtime.Cache.TurkeyRaycastShared = nil
-    Runtime.Cache.TurkeyRaycastFilter = nil
-    Runtime.Cache.TurkeyRaycastParams = nil
-    table.clear(Runtime.Cache.TargetEggCache)
     Runtime.Cache.MachineSessionDepth = 0
-    Runtime.Cache.HatchYieldUntil = 0
-    Runtime.Cache.HatchInFlight = false
     Runtime.Cache.MoveLockUntil = 0
-    Runtime.Cache.SightingHookBound = false
-    Runtime.Cache.ActiveSighting = nil
-    Runtime.Cache.WildRerollActive = false
-    Runtime.Cache.WildRerollSoldOutLogged = false
-    Runtime.Cache.Complete2Unsupported = false
-    Runtime.Cache.NetStoreShelfCache = nil
-    Runtime.Cache.LastNetStoreRefreshIn = nil
-    Runtime.Cache.ForceNetStoreShelfFetch = false
-    Runtime.Cache.NetStoreForcePadUntil = 0
-    Runtime.Cache.ButtonBuyRequestedAt = 0
-    Runtime.Cache.LastButtonBuyFailAt = 0
+    Runtime.Cache.WantStandOnStockPad = false
+    Runtime.Cache.StockPadTargetPos = nil
     if type(Runtime.Cache.WarnThrottle) == "table" then
         table.clear(Runtime.Cache.WarnThrottle)
     end
-    Runtime.Cache.TurkeyBossActiveEndsAt = 0
-    Runtime.Cache.TurkeyBossEngagedAt = 0
-    Runtime.Cache.TurkeyBossSkippedEndsAt = 0
-    Runtime.Cache.TurkeyBossReturnPos = nil
-    Runtime.Cache.TurkeyBossLastHealth = nil
-    Runtime.Cache.TurkeyBossWatchedWindow = 0
-    Runtime.Cache.TurkeyBossProbedWindow = 0
-    Runtime.Cache.TurkeyBossLastMyDps = 0
-    Runtime.Cache.TurkeyBossTopRaw = nil
-    Runtime.Cache.TurkeyBossTopParsed = nil
-    Runtime.Cache.TurkeyBossOtherShareSum = 0
-    Runtime.Cache.TurkeyBossOtherActiveAt = 0
-    Runtime.Cache.TurkeyBossOtherLiveDps = 0
-    Runtime.Cache.TurkeyBossHpSampleAt = 0
-    Runtime.Cache.TurkeyBossHpSampleVal = nil
-    Runtime.Cache.TurkeyBossRejoinAfterAt = 0
-    Runtime.Cache.TurkeyBossLastPassiveLogAt = 0
-    Runtime.Cache.TurkeyBossLastPassiveLogKey = nil
-    Runtime.Stats.FightingTurkeyBoss = false
-    Runtime.Stats.TurkeyBossShare = 0
-    Runtime.Stats.TurkeyBossHealth = 0
-    Runtime.Stats.TurkeyBossMaxHealth = 0
-    if type(Runtime.Cache.WildSlotCooldown) == "table" then
-        table.clear(Runtime.Cache.WildSlotCooldown)
-    end
-    Runtime.Cache.MailRecipientIdx = 0
-    Runtime.Cache.MailMessageCooldownUntil = 0
     if type(Runtime.Cache.MailFailCooldownByKey) == "table" then
         table.clear(Runtime.Cache.MailFailCooldownByKey)
     end
@@ -2905,15 +2463,35 @@ getgenv()[GEN_KEY] = Runtime
 -- ============================================================================
 -- 4. CORE HELPER UTILITIES
 -- ============================================================================
-local PT = Modules.PumpkinTycoon
-local INSTANCE_ID = (PT and PT.INSTANCE_ID) or "PumpkinTycoon"
-local NET = (PT and PT.NET) or {}
-local VAR = (PT and PT.VAR) or {}
+local MS = Modules.MysteryStore
+local INSTANCE_ID = (MS and MS.INSTANCE_ID) or "MysteryStore"
+local PLOT_DIR = (MS and MS.PLOT_DIR) or "MysteryStore"
+local COIN_ID = (MS and MS.COIN) or "MysteryStoreCoins"
+local NET = (MS and MS.NET) or {
+    BuyLevel = "GL_Ascend",
+    PlaceDecor = "DP_Arrange",
+    TutorialDone = "TN_Mark",
+    BuyDecor = "MB_Acquire",
+    CombineBoxes = "BX_Merge",
+    LockBox = "BX_Hold",
+    UnstockBox = "BX_Recall",
+}
+local VAR = (MS and MS.VAR) or {
+    Version = "V",
+    Level = "Level",
+    Booth = "Booth",
+    Plinths = "Plinths",
+    Stats = "Stats",
+    Tutorial = "Tutorial",
+}
 
-local function GetCharacter()
+local function GetCharacter(): (Model?, BasePart?)
     local char = LocalPlayer.Character
     local hrp = char and (char.PrimaryPart or char:FindFirstChild("HumanoidRootPart"))
-    return char, hrp
+    if hrp and hrp:IsA("BasePart") then
+        return char, hrp
+    end
+    return char, nil
 end
 
 local function WaitReady()
@@ -2944,19 +2522,22 @@ local function WaitReady()
     return false
 end
 
-local function HorizontalDist(a, b)
+local function HorizontalDist(a: Vector3, b: Vector3): number
     local dx = a.X - b.X
     local dz = a.Z - b.Z
     return math.sqrt(dx * dx + dz * dz)
 end
 
-local function MoveNear(targetPos, minThreshold)
+local function MoveNear(targetPos: Vector3?, minThreshold: number?)
     local _, hrp = GetCharacter()
     if not hrp or not targetPos then return false end
     local dist = HorizontalDist(hrp.Position, targetPos)
-    if dist <= (minThreshold or 14) then return true end
-    -- Offset cleanly on the same Y+2 plane to avoid lodging inside models
-    hrp.CFrame = CFrame.new(targetPos + Vector3.new(0, 2.5, 4))
+    if dist <= (minThreshold or 14) and math.abs(hrp.Position.Y - targetPos.Y) <= 10 then return true end
+    pcall(function()
+        hrp.AssemblyLinearVelocity = Vector3.zero
+        hrp.AssemblyAngularVelocity = Vector3.zero
+    end)
+    hrp.CFrame = CFrame.new(targetPos + Vector3.new(0, 2.8, 3.5))
     Runtime.Cache.LastTeleportAt = os.clock()
     return true
 end
@@ -2976,7 +2557,6 @@ local function ReleaseMoveLock()
     Runtime.Cache.MoveLockUntil = 0
 end
 
---- Close a machine UI modal only when TabController confirms that specific machine tab is open.
 local function CloseMachineTab(machineName)
     local tc = Modules.TabController
     if not tc or type(machineName) ~= "string" then return end
@@ -2987,46 +2567,15 @@ local function CloseMachineTab(machineName)
     end
 end
 
---- Acquire a nested machine session lock and pause active AutoHatch cleanly before moving.
-local function BeginMachineSession(waitTimeoutSec)
+local function WithMachineSession(callback)
     Runtime.Cache.MachineSessionDepth = (Runtime.Cache.MachineSessionDepth or 0) + 1
-    local lockSec = 4.0
-    Runtime.Cache.HatchYieldUntil = math.max(Runtime.Cache.HatchYieldUntil or 0, os.clock() + lockSec)
-    AcquireMoveLock(lockSec)
-
-    if Runtime.Cache.MachineSessionDepth == 1 then
-        local deadline = os.clock() + (tonumber(waitTimeoutSec) or 1.5)
-        while IsRunning() and Runtime.Cache.HatchInFlight and os.clock() < deadline do
-            Runtime.Cache.HatchYieldUntil = math.max(Runtime.Cache.HatchYieldUntil or 0, os.clock() + lockSec)
-            AcquireMoveLock(lockSec)
-            task.wait(0.03)
-        end
-    end
-end
-
---- Extend both MoveLock and HatchYieldUntil during multi-invoke machine batches.
-local function ExtendMachineSession(lockSec)
-    local dur = tonumber(lockSec) or 4.0
-    if (Runtime.Cache.MachineSessionDepth or 0) > 0 then
-        Runtime.Cache.HatchYieldUntil = math.max(Runtime.Cache.HatchYieldUntil or 0, os.clock() + dur)
-    end
-    AcquireMoveLock(dur)
-end
-
-local function EndMachineSession()
+    AcquireMoveLock(4.0)
+    local ok, err = pcall(callback)
     local depth = math.max(0, (Runtime.Cache.MachineSessionDepth or 1) - 1)
     Runtime.Cache.MachineSessionDepth = depth
     if depth == 0 then
-        Runtime.Cache.HatchYieldUntil = 0
         ReleaseMoveLock()
     end
-end
-
---- Run a callback across one or more machine visits while holding MoveLock and pausing AutoHatch.
-local function WithMachineSession(callback)
-    BeginMachineSession(1.5)
-    local ok, err = pcall(callback)
-    EndMachineSession()
     if not ok then
         Log("DEBUG", "Machine session error: %s", tostring(err))
         return false
@@ -3034,180 +2583,56 @@ local function WithMachineSession(callback)
     return true
 end
 
-local function IsMobileLowFpsEnv()
-    local envInfo = Runtime.Helpers and Runtime.Helpers.DetectMobileAntiAfk and Runtime.Helpers.DetectMobileAntiAfk()
-    return (envInfo and envInfo.isMobile == true) or (Config.UltraLowRAM == true)
+local function FindPlotMachinePad(plot, machineName): BasePart?
+    if not plot or not machineName then return nil end
+    local okM, plotModel = pcall(plot.GetModel, plot)
+    if not okM or not plotModel then return nil end
+    local interact = plotModel:FindFirstChild("Interactable")
+    local machines = interact and interact:FindFirstChild("Machines")
+    local machModel = (machines and machines:FindFirstChild(machineName)) or plotModel:FindFirstChild(machineName, true)
+    if machModel then
+        local pad = machModel:FindFirstChild("Pad")
+        if pad and pad:IsA("BasePart") then return pad end
+        if machModel:IsA("BasePart") then return machModel end
+        local anyPart = machModel:FindFirstChildWhichIsA("BasePart", true)
+        if anyPart then return anyPart end
+    end
+    return nil
 end
 
-local function EnsureNearMachinePad(plot, machineName, rangeFn, standOnPad)
-    if not plot or not machineName or not Modules.PumpkinButtonsUtil or not Modules.PumpkinButtonsUtil.MachinePad then
-        return false, "missing_util"
-    end
-    local okPlot, plotModel = pcall(plot.GetModel, plot)
-    if not okPlot or not plotModel then
-        return false, "no_plot_model"
-    end
-    local pad = Modules.PumpkinButtonsUtil.MachinePad(plotModel, machineName)
-    if not pad or not pad:IsA("BasePart") then
-        local retryDeadline = os.clock() + (IsMobileLowFpsEnv() and 0.80 or 0.35)
-        while IsRunning() and os.clock() < retryDeadline do
-            task.wait(0.10)
-            okPlot, plotModel = pcall(plot.GetModel, plot)
-            pad = (okPlot and plotModel) and Modules.PumpkinButtonsUtil.MachinePad(plotModel, machineName) or nil
-            if pad and pad:IsA("BasePart") then break end
+local function WithPlotMachinePad(plot, machineName: string, callback, closeTabName: string?)
+    local pad = FindPlotMachinePad(plot, machineName)
+    if not pad then return false end
+    return WithMachineSession(function()
+        local _, hrp = GetCharacter()
+        if hrp and (HorizontalDist(hrp.Position, pad.Position) > 6 or math.abs(hrp.Position.Y - pad.Position.Y) > 6) then
+            pcall(function()
+                hrp.AssemblyLinearVelocity = Vector3.zero
+                hrp.AssemblyAngularVelocity = Vector3.zero
+            end)
+            hrp.CFrame = CFrame.new(pad.Position + Vector3.new(0, (pad.Size.Y * 0.5) + 2.8, 0))
+            Runtime.Cache.LastTeleportAt = os.clock()
+            task.wait(0.32)
         end
-        if not pad or not pad:IsA("BasePart") then
-            return false, "pad_not_found"
-        end
-    end
-    local range = 20
-    if type(rangeFn) == "number" and rangeFn >= 6 then
-        range = rangeFn
-    elseif type(rangeFn) == "function" then
-        local okR, r = pcall(rangeFn)
-        if okR and type(r) == "number" and r >= 6 then
-            range = r
-        end
-    end
-    local moveDist = standOnPad and 2.5 or math.clamp(range - 8, 4, 12)
-    local _, hrp = GetCharacter()
-    if not hrp then return false, "no_hrp" end
-    ExtendMachineSession(5.0)
-
-    local isMobile = IsMobileLowFpsEnv()
-    local jumpDist = (hrp.Position - pad.Position).Magnitude
-    local needMove = HorizontalDist(hrp.Position, pad.Position) > moveDist
-        or math.abs(hrp.Position.Y - pad.Position.Y) > 6
-    if standOnPad and Modules.MachineCmds and Modules.MachineCmds.IsStandingOn then
-        local okOn, standing = pcall(Modules.MachineCmds.IsStandingOn, machineName)
-        if okOn and standing == false then
-            needMove = true
-        end
-    end
-
-    local targetOffset = standOnPad
-        and Vector3.new(0, (pad.Size.Y * 0.5) + 2.8, 0)
-        or Vector3.new(0, 2.5, 1.5)
-    local function snapToPad(rootPart)
-        if not rootPart or not pad or not pad.Parent then return end
-        pcall(function()
-            rootPart.AssemblyLinearVelocity = Vector3.zero
-            rootPart.AssemblyAngularVelocity = Vector3.zero
-        end)
-        rootPart.CFrame = CFrame.new(pad.Position + targetOffset)
-    end
-
-    if needMove then
-        if Workspace.StreamingEnabled and jumpDist > 300 and type(LocalPlayer.RequestStreamAroundAsync) == "function" then
-            ExtendMachineSession(5.0)
-            pcall(LocalPlayer.RequestStreamAroundAsync, LocalPlayer, pad.Position, isMobile and 1.2 or 0.8)
-            _, hrp = GetCharacter()
-            if not hrp then return false, "no_hrp" end
-        end
-        snapToPad(hrp)
-        Runtime.Cache.LastTeleportAt = os.clock()
-    end
-
-    local minSettleSec = isMobile
-        and ((needMove and jumpDist > 500) and 0.70 or 0.55)
-        or 0.38
-    local maxSettleSec = isMobile
-        and ((needMove and jumpDist > 500) and 1.35 or 1.00)
-        or 0.70
-    local settledAt = Runtime.Cache.LastTeleportAt or os.clock()
-    local minReadyAt = settledAt + minSettleSec
-    local maxDeadline = settledAt + maxSettleSec
-
-    while IsRunning() do
-        ExtendMachineSession(5.0)
-        _, hrp = GetCharacter()
-        if not hrp or not pad or not pad.Parent then
-            return false, "lost_hrp_or_pad"
-        end
-        local curHoriz = HorizontalDist(hrp.Position, pad.Position)
-        local curDist = (hrp.Position - pad.Position).Magnitude
-        local fellBelow = hrp.Position.Y < (pad.Position.Y - 3.5)
-
-        if curHoriz > (moveDist + 2) or fellBelow then
-            snapToPad(hrp)
-            local snapWait = isMobile and 0.25 or 0.15
-            minReadyAt = math.min(maxDeadline, math.max(minReadyAt, os.clock() + snapWait))
-        end
-
-        local now = os.clock()
-        if now >= minReadyAt and curDist <= (range - 1) and not fellBelow then
-            if not standOnPad then
-                return true, nil
-            end
-            local readySignal = false
-            if Modules.MachineCmds then
-                if type(Modules.MachineCmds.CanUse) == "function" then
-                    local okUse, canUse = pcall(Modules.MachineCmds.CanUse, machineName)
-                    if okUse and canUse == true then
-                        readySignal = true
-                    end
-                end
-                if not readySignal and type(Modules.MachineCmds.IsStandingOn) == "function" then
-                    local okOn, standing = pcall(Modules.MachineCmds.IsStandingOn, machineName)
-                    if okOn and standing == true then
-                        readySignal = true
-                    end
-                end
-            end
-            if readySignal or now >= (minReadyAt + (isMobile and 0.20 or 0.08)) then
-                return true, nil
-            end
-        end
-
-        if now >= maxDeadline then break end
-        task.wait(isMobile and 0.08 or 0.05)
-    end
-
-    _, hrp = GetCharacter()
-    if not hrp or not pad or not pad.Parent then
-        return false, "lost_hrp_or_pad"
-    end
-    local finalDist = (hrp.Position - pad.Position).Magnitude
-    if finalDist > (range - 1) then
-        return false, string.format("out_of_range(%.1f>%d)", finalDist, range - 1)
-    end
-    return true, nil
-end
-
-local function WithMachinePad(plot, machineName, rangeFn, callback, opts)
-    BeginMachineSession(1.5)
-    local standOnPad = type(opts) == "table" and opts.standOnPad == true
-    local closeModal = type(opts) == "table" and opts.closeModal == true
-    local nearOk, nearErr = EnsureNearMachinePad(plot, machineName, rangeFn, standOnPad)
-    if not nearOk then
-        EndMachineSession()
-        LogWarnThrottled("pad_" .. tostring(machineName), 20, "Machine pad unreachable [%s]: %s", tostring(machineName), tostring(nearErr))
-        return false, nearErr
-    end
-    if closeModal then
-        CloseMachineTab(machineName)
-    end
-    local ok, err = pcall(callback)
-    if closeModal then
-        CloseMachineTab(machineName)
-        task.delay(0.2, function()
-            if IsRunning() then
-                CloseMachineTab(machineName)
-            end
-        end)
-    end
-    EndMachineSession()
-    if not ok then
-        LogWarnThrottled("act_" .. tostring(machineName), 20, "Machine action error [%s]: %s", tostring(machineName), tostring(err))
-        return false, tostring(err)
-    end
-    return true, nil
+        if closeTabName then CloseMachineTab(closeTabName) end
+        callback()
+        if closeTabName then CloseMachineTab(closeTabName) end
+    end)
 end
 
 local function GetCurrency(currencyId)
     if Modules.CurrencyCmds and Modules.CurrencyCmds.Get then
-        local ok, val = pcall(Modules.CurrencyCmds.Get, currencyId)
+        local ok, val = callWithSavedIdentity(Modules.CurrencyCmds.Get, currencyId)
         if ok and type(val) == "number" then return val end
+    end
+    local saveData = Runtime.Helpers.GetSaveData and Runtime.Helpers.GetSaveData()
+    local invCur = saveData and saveData.Inventory and saveData.Inventory.Currency
+    if type(invCur) == "table" then
+        for _, v in pairs(invCur) do
+            if type(v) == "table" and v.id == currencyId then
+                return math.max(0, tonumber(v._am) or 0)
+            end
+        end
     end
     return 0
 end
@@ -3244,7 +2669,7 @@ end
 
 function Runtime.Helpers.GetMaxEquippedPets()
     if Modules.PetCmds and type(Modules.PetCmds.GetMaxEquipped) == "function" then
-        local ok, m = pcall(Modules.PetCmds.GetMaxEquipped)
+        local ok, m = callWithSavedIdentity(Modules.PetCmds.GetMaxEquipped)
         if ok and type(m) == "number" and m >= 1 then return math.floor(m) end
     end
     return 4
@@ -3259,12 +2684,10 @@ function Runtime.Helpers.FormatCommas(value, invalidFallback)
 end
 
 function Runtime.Helpers.GetGiftItemName()
-    return (Modules.PumpkinGiftUtil and Modules.PumpkinGiftUtil.ID)
-        or (Modules.ButtonsTypes and Modules.ButtonsTypes.COMPLETION_GIFT)
-        or "Flannel Gift"
+    return (Modules.MysteryGiftUtil and Modules.MysteryGiftUtil.ID) or "Squishy Gift"
 end
 
-function Runtime.Helpers.ScanFlannelGiftBag(boxesOverride)
+function Runtime.Helpers.ScanSquishyGiftBag(boxesOverride)
     local giftName = Runtime.Helpers.GetGiftItemName()
     local boxes = boxesOverride ~= nil and boxesOverride or Runtime.Helpers.GetSaveInventory("Lootbox")
     if type(boxes) ~= "table" or next(boxes) == nil then
@@ -3318,7 +2741,7 @@ function Runtime.Helpers.UpdateCoinRateSampler(coinsOverride)
         return tonumber(Runtime.Stats.CoinsPerSec) or 0
     end
     Runtime.Cache.LastCoinRateSampleAt = now
-    local coins = tonumber(coinsOverride) or GetCurrency((PT and PT.COIN) or "PumpkinTycoonCoins")
+    local coins = tonumber(coinsOverride) or GetCurrency(COIN_ID)
     local gross = coins + (Runtime.Cache.TrackedCoinsSpent or 0)
     if Runtime.Cache.LastGrossCoins == nil then
         Runtime.Cache.LastGrossCoins = gross
@@ -3344,22 +2767,11 @@ function Runtime.Helpers.UpdateCoinRateSampler(coinsOverride)
     return cps
 end
 
-function Runtime.Helpers.IsIncomeSustainedForCocoa(minCps)
-    Runtime.Helpers.UpdateCoinRateSampler()
-    local minSampleSec = math.max(10, tonumber(Config.CocoaIncomeMinSampleSec) or 45)
-    local longCps, longSpan = Runtime.Helpers.GetWindowCps(60)
-    local shortCps, shortSpan = Runtime.Helpers.GetWindowCps(20)
-    if longSpan < minSampleSec or shortSpan < 10 then return false, longCps end
-    return (longCps >= minCps and shortCps >= (minCps * 0.85)), longCps
-end
-
 function Runtime.Helpers.InvalidatePlotSave(plot, key)
     if not plot or (Runtime.Cache.PlotSavePlot ~= nil and Runtime.Cache.PlotSavePlot ~= plot) then
         Runtime.Cache.PlotSavePlot = nil
         table.clear(Runtime.Cache.PlotSaveEntries)
         table.clear(Runtime.Cache.PlotSaveConnsBound)
-        Runtime.Cache.PedInfoCache = nil
-        Runtime.Cache.PedInfoVer = -1
         return
     end
     local entries = Runtime.Cache.PlotSaveEntries
@@ -3370,19 +2782,12 @@ function Runtime.Helpers.InvalidatePlotSave(plot, key)
             entry.at = 0
             entry.ver = (entry.ver or 0) + 1
         end
-        if key == VAR.Pedestals then
-            Runtime.Cache.PedInfoCache = nil
-        elseif key == VAR.Buttons then
-            table.clear(Runtime.Cache.TargetEggCache)
-        end
     else
         for _, entry in pairs(entries) do
             entry.dirty = true
             entry.at = 0
             entry.ver = (entry.ver or 0) + 1
         end
-        Runtime.Cache.PedInfoCache = nil
-        table.clear(Runtime.Cache.TargetEggCache)
     end
 end
 
@@ -3392,8 +2797,6 @@ function Runtime.Helpers.GetPlotSave(plot, key, forceRefresh)
         Runtime.Cache.PlotSavePlot = plot
         table.clear(Runtime.Cache.PlotSaveEntries)
         table.clear(Runtime.Cache.PlotSaveConnsBound)
-        Runtime.Cache.PedInfoCache = nil
-        Runtime.Cache.PedInfoVer = -1
         Runtime.Cache.TutorialDonePlot = nil
         if plot.Destroying and type(plot.Destroying.Connect) == "function" then
             BindConn(plot.Destroying, function()
@@ -3401,8 +2804,6 @@ function Runtime.Helpers.GetPlotSave(plot, key, forceRefresh)
                     Runtime.Cache.PlotSavePlot = nil
                     table.clear(Runtime.Cache.PlotSaveEntries)
                     table.clear(Runtime.Cache.PlotSaveConnsBound)
-                    Runtime.Cache.PedInfoCache = nil
-                    Runtime.Cache.PedInfoVer = -1
                 end
             end)
         end
@@ -3424,11 +2825,7 @@ function Runtime.Helpers.GetPlotSave(plot, key, forceRefresh)
                 entry.dirty = true
                 entry.at = 0
                 entry.ver = (entry.ver or 0) + 1
-                if key == VAR.Pedestals then
-                    Runtime.Cache.PedInfoCache = nil
-                elseif key == VAR.Buttons then
-                    table.clear(Runtime.Cache.TargetEggCache)
-                elseif key == VAR.Tutorial then
+                if key == VAR.Tutorial then
                     Runtime.Cache.TutorialDonePlot = nil
                 end
             end)
@@ -3436,7 +2833,9 @@ function Runtime.Helpers.GetPlotSave(plot, key, forceRefresh)
     end
 
     local now = os.clock()
-    if not forceRefresh and entry.hasVal and not entry.dirty and (now - entry.at) < 1.5 then return entry.val, entry.ver end
+    if not forceRefresh and entry.hasVal and not entry.dirty and (now - entry.at) < 0.8 then
+        return entry.val, entry.ver
+    end
 
     local okSave, res = pcall(plot.Save, plot, key)
     if okSave then
@@ -3449,25 +2848,6 @@ function Runtime.Helpers.GetPlotSave(plot, key, forceRefresh)
     return entry.val, entry.ver
 end
 
-function Runtime.Helpers.HasCraftMachineUnlocked(machineName, plot, buttons)
-    if Config.CraftRequireButtonComplete == false then return true end
-    local btnState = buttons or (plot and Runtime.Helpers.GetPlotSave(plot, VAR.Buttons))
-    if not btnState or not Modules.PumpkinButtonsUtil or not Modules.PumpkinButtonsUtil.Owned then return false end
-    return Modules.PumpkinButtonsUtil.Owned(btnState, machineName) == true
-end
-
-local function GetFlag(keyName, fallback)
-    local FFlags = Modules.FFlags
-    if FFlags and FFlags.Keys and FFlags.Get then
-        local k = FFlags.Keys[keyName]
-        if k ~= nil then
-            local ok, v = pcall(FFlags.Get, k)
-            if ok and v ~= nil then return v end
-        end
-    end
-    return fallback
-end
-
 local function IsInEventInstance()
     if Modules.InstancingCmds and Modules.InstancingCmds.IsInInstance then
         local ok, inside = pcall(Modules.InstancingCmds.IsInInstance, INSTANCE_ID)
@@ -3477,116 +2857,36 @@ local function IsInEventInstance()
         local ok, info = pcall(Modules.InstancingCmds.Get)
         if ok and type(info) == "table" and info.instanceID == INSTANCE_ID then return true end
     end
+    local things = Workspace:FindFirstChild("__THINGS")
+    local ic = things and things:FindFirstChild("__INSTANCE_CONTAINER")
+    local active = ic and ic:FindFirstChild("Active")
+    if active and active:FindFirstChild(INSTANCE_ID) ~= nil then
+        return true
+    end
     return LocalPlayer:GetAttribute("InstanceId") == INSTANCE_ID
 end
 Runtime.Helpers.IsInEventInstance = IsInEventInstance
 
 local function GetMyPlot()
-    if not Modules.ClientPlot or not Modules.ClientPlot.GetByPlayer then return nil end
-    local ok, plot = pcall(Modules.ClientPlot.GetByPlayer, LocalPlayer)
-    if ok and plot and not plot:IsDestroyed() then
-        local dir = plot:GetDirectory()
-        local dirId = type(dir) == "table" and (dir._id or dir.SaveId) or dir
-        local targetDir = (PT and PT.PLOT_DIR) or INSTANCE_ID
-        if dirId == targetDir or dirId == INSTANCE_ID then return plot end
+    if Modules.ClientPlot then
+        if type(Modules.ClientPlot.GetLocal) == "function" then
+            local okL, pL = pcall(Modules.ClientPlot.GetLocal, PLOT_DIR)
+            if okL and pL and not pL:IsDestroyed() then return pL end
+        end
+        if type(Modules.ClientPlot.GetByPlayer) == "function" then
+            local ok, plot = pcall(Modules.ClientPlot.GetByPlayer, LocalPlayer)
+            if ok and plot and not plot:IsDestroyed() then
+                local dir = plot:GetDirectory()
+                local dirId = type(dir) == "table" and (dir._id or dir.SaveId) or dir
+                if dirId == PLOT_DIR or dirId == INSTANCE_ID then return plot end
+            end
+        end
     end
     return nil
 end
 
-local function GetIslandBox(plot)
-    if not plot then return nil end
-    local now = os.clock()
-    if Runtime.Cache.IslandBox and (now - Runtime.Cache.IslandBoxAt < 2.0) then return Runtime.Cache.IslandBox end
-    local model = plot:GetModel()
-    if not model then return nil end
-    local cf, size = model:GetBoundingBox()
-    Runtime.Cache.IslandBox = { cf = cf, size = size, model = model }
-    Runtime.Cache.IslandBoxAt = now
-    return Runtime.Cache.IslandBox
-end
-
-local function IsOnMyIsland(model, islandBox)
-    if not model or not model.Parent then return false end
-    if model:GetAttribute("OwnerUsername") == LocalPlayer.Name then return true end
-    if islandBox and PT and PT.OnIsland then return PT.OnIsland(islandBox.cf, islandBox.size, model:GetPivot().Position) end
-    return false
-end
-
-function Runtime.Helpers.IsPlotPart2Active(plot)
-    local flagOn = GetFlag("PumpkinTycoon_Part2", false) == true
-    if not flagOn and PT_Cmds and type(PT_Cmds.Part2) == "function" then
-        local ok, res = pcall(PT_Cmds.Part2)
-        flagOn = ok and res == true
-    end
-    if not flagOn then return false end
-    if plot and type(plot.GetModel) == "function" then
-        local okM, model = pcall(plot.GetModel, plot)
-        if okM and model then
-            local builtAttr = (PT and PT.PART2_BUILT) or "Part2Built"
-            return model:GetAttribute(builtAttr) == true
-        end
-        return false
-    end
-    return false
-end
-
-local function GetZoneCount(plot)
-    if Runtime.Helpers.IsPlotPart2Active(plot) then return #(PT and PT.ZONES or {}) end
-    return (PT and PT.PART1_ZONES) or 5
-end
-
-local function GetProgressState(plot, forceRefresh)
-    local buttons = plot and Runtime.Helpers.GetPlotSave(plot, VAR.Buttons, forceRefresh) or nil
-    local isPart2 = Runtime.Helpers.IsPlotPart2Active(plot)
-    local p1Done, p1Total = 0, 0
-    local p2Done, p2Total = 0, 0
-    local done, total = 0, 0
-    local btnUtil = Modules.PumpkinButtonsUtil
-    if btnUtil then
-        if btnUtil.Progress then
-            p1Done, p1Total = btnUtil.Progress(buttons, 1)
-            if isPart2 then
-                p2Done, p2Total = btnUtil.Progress(buttons, 2)
-            end
-        end
-        if isPart2 and btnUtil.CompleteProgress then
-            done, total = btnUtil.CompleteProgress(buttons, true)
-        elseif isPart2 then
-            done = p1Done + p2Done
-            total = p1Total + p2Total
-        else
-            done, total = p1Done, p1Total
-        end
-    end
-
-    local part1Complete = (p1Total > 0 and p1Done >= p1Total)
-    local part2Complete = isPart2 and (p2Total > 0 and p2Done >= p2Total) or false
-    local tycoonComplete = (total > 0 and done >= total)
-    local claimedComplete = (btnUtil and btnUtil.Completed and btnUtil.Completed(buttons)) == true
-    local claimedComplete2 = (btnUtil and btnUtil.Completed2 and btnUtil.Completed2(buttons)) == true
-    local rawRebirths = plot and Runtime.Helpers.GetPlotSave(plot, VAR.Rebirths, forceRefresh) or 0
-    local rebirths = math.max(0, math.floor(tonumber(rawRebirths) or 0))
-
-    Runtime.Cache.Buttons = buttons
-    Runtime.Cache.ButtonsAt = os.clock()
-    Runtime.Stats.ButtonsDone = done
-    Runtime.Stats.ButtonsTotal = total
-    Runtime.Stats.Part1Complete = part1Complete
-    Runtime.Stats.Part2Complete = part2Complete
-    Runtime.Stats.TycoonComplete = tycoonComplete
-    Runtime.Stats.CompletedClaimed = claimedComplete
-    Runtime.Stats.Completed2Claimed = claimedComplete2
-    Runtime.Stats.Rebirths = rebirths
-    Runtime.Stats.Coins = GetCurrency((PT and PT.COIN) or "PumpkinTycoonCoins")
-    Runtime.Stats.Tokens = GetCurrency((PT and PT.TOKENS) or "PumpkinTokens")
-    Runtime.Stats.IslandLuck = tonumber(LocalPlayer:GetAttribute("PumpkinTycoonIslandLuck")) or 0
-
-    return buttons, tycoonComplete, claimedComplete, claimedComplete2, isPart2, rebirths
-end
-
-
 -- ============================================================================
--- 4B. GENERAL PS99 INVENTORY AUTOMATION (FRUITS, BUNDLES, POTIONS, ENCHANTS)
+-- 4B. GENERAL PS99 INVENTORY AUTOMATION (FRUITS, BUNDLES, LOOTBOXES, POTIONS, ENCHANTS)
 -- ============================================================================
 local function SafeDirLookup(dirTable, key)
     if type(dirTable) ~= "table" or key == nil then return nil end
@@ -3601,18 +2901,10 @@ local function SafeDirLookup(dirTable, key)
     return nil
 end
 
-local function ResolvePetItem(uid)
-    local petItemCls = Modules.PetItem
-    if not petItemCls or uid == nil or type(petItemCls.Get) ~= "function" then return nil end
-    local okG, inst = pcall(petItemCls.Get, petItemCls, uid)
-    if okG and inst then return inst end
-    return nil
-end
-
 function Runtime.Helpers.GetActiveFruitCount(targetFruitId)
     local fCmds = Modules.FruitCmds
     if not fCmds or type(fCmds.GetActiveFruits) ~= "function" then return 0 end
-    local ok, active = pcall(fCmds.GetActiveFruits)
+    local ok, active = callWithSavedIdentity(fCmds.GetActiveFruits)
     if not ok or type(active) ~= "table" then return 0 end
     if type(targetFruitId) == "string" then
         local entry = active[targetFruitId]
@@ -3639,7 +2931,7 @@ function Runtime.Helpers.StepConsumeFruits()
 
     local targetStack = math.clamp(math.floor(tonumber(Config.FruitTargetStack) or 20), 1, 20)
     if type(fCmds.ComputeFruitQueueLimit) == "function" then
-        local okL, lim = pcall(fCmds.ComputeFruitQueueLimit)
+        local okL, lim = callWithSavedIdentity(fCmds.ComputeFruitQueueLimit)
         if okL and type(lim) == "number" and lim >= 1 then
             targetStack = math.clamp(math.floor(tonumber(Config.FruitTargetStack) or 20), 1, math.floor(lim))
         end
@@ -3695,7 +2987,7 @@ function Runtime.Helpers.StepConsumeFruits()
     end)
 
     local function TryConsumeAndConfirm(uid, fruitId, amt, beforeCnt)
-        local cOk = pcall(fCmds.Consume, uid, amt)
+        local cOk = callWithSavedIdentity(fCmds.Consume, uid, amt)
         if not cOk then return beforeCnt end
         local deadline = os.clock() + 0.45
         local cur = Runtime.Helpers.GetActiveFruitCount(fruitId)
@@ -3714,7 +3006,7 @@ function Runtime.Helpers.StepConsumeFruits()
             if missing > 0 and (activeCnt == 0 or missing >= minMissing) then
                 local maxCan = missing
                 if type(fCmds.GetMaxConsume) == "function" then
-                    local okM, lim = pcall(fCmds.GetMaxConsume, st.uid)
+                    local okM, lim = callWithSavedIdentity(fCmds.GetMaxConsume, st.uid)
                     if okM and type(lim) == "number" then
                         maxCan = math.min(maxCan, math.floor(lim))
                     end
@@ -3723,7 +3015,6 @@ function Runtime.Helpers.StepConsumeFruits()
                 if eatAmt >= 1 then
                     local afterCnt = TryConsumeAndConfirm(st.uid, st.id, eatAmt, activeCnt)
                     if afterCnt <= activeCnt and eatAmt > 1 then
-                        -- Server queue may sit closer to cap than client timer (client/server drift); retry with 1x
                         afterCnt = TryConsumeAndConfirm(st.uid, st.id, 1, activeCnt)
                     end
                     if afterCnt > activeCnt then
@@ -3736,10 +3027,6 @@ function Runtime.Helpers.StepConsumeFruits()
                         local nextBo = (prevBo <= 0) and 30 or math.min(120, prevBo * 2)
                         rejectBackoff[st.id] = nextBo
                         Runtime.Cache.FruitConsumeCooldown[st.id] = os.clock() + nextBo
-                        if prevBo == 0 then
-                            Log("DEBUG", "Fruit consume deferred [%s] (client=%d/%d, server full; retry in %ds)",
-                                st.id, activeCnt, targetStack, nextBo)
-                        end
                     end
                 end
             end
@@ -3751,10 +3038,13 @@ local function MakeLootboxObject(uid, giftName)
     local dirData = nil
     local dir = Modules.Directory
     if type(dir) == "table" and type(dir.Lootboxes) == "table" then
-        for id, data in pairs(dir.Lootboxes) do
-            if string.lower(tostring(id)) == string.lower(tostring(giftName)) then
-                dirData = data
-                break
+        dirData = SafeDirLookup(dir.Lootboxes, giftName)
+        if not dirData then
+            for id, data in pairs(dir.Lootboxes) do
+                if string.lower(tostring(id)) == string.lower(tostring(giftName)) then
+                    dirData = data
+                    break
+                end
             end
         end
     end
@@ -3777,6 +3067,35 @@ local function MakeLootboxObject(uid, giftName)
             return function() return dirData end
         end,
     })
+end
+
+local function OpenLootboxBatchSafe(uid: string, giftName: string, openQty: number): boolean
+    if not Modules.LootboxCmds or type(Modules.LootboxCmds.Open) ~= "function" then
+        return false
+    end
+    local itemObj = MakeLootboxObject(uid, giftName)
+    if Modules.PresentCmds and type(Modules.PresentCmds.OpenCurrent) == "function" then
+        callWithSavedIdentity(Modules.PresentCmds.OpenCurrent)
+    end
+    local okOpen = callWithSavedIdentity(Modules.LootboxCmds.Open, itemObj, openQty)
+    task.wait(0.8)
+    if Modules.PresentCmds and type(Modules.PresentCmds.OpenCurrent) == "function" then
+        callWithSavedIdentity(Modules.PresentCmds.OpenCurrent)
+    end
+    if Modules.PresentCmds and type(Modules.PresentCmds.Current) == "function" then
+        callWithSavedIdentity(function()
+            local cur = Modules.PresentCmds.Current()
+            if type(cur) == "table" then
+                for k, p in pairs(cur) do
+                    if type(p) == "table" then
+                        p._destroyed = true
+                    end
+                    cur[k] = nil
+                end
+            end
+        end)
+    end
+    return okOpen == true
 end
 
 local function StepAutoOpenItems()
@@ -3826,43 +3145,23 @@ local function StepAutoOpenItems()
         end
     end
 
-    -- 2. Standard Lootboxes (LootboxCmds.Open + PresentCmds.OpenCurrent)
-    local flannelName = string.lower(tostring(Runtime.Helpers.GetGiftItemName() or "Flannel Gift"))
-    local eventOpenerOn = (Workspace:GetAttribute("PumpkinTycoonGiftOpener") == true)
+    -- 2. Standard Lootboxes (excluding Squishy Gift handled by StepSquishyGifts & MysteryStore Box 1..5)
+    local squishyLower = string.lower(tostring(Runtime.Helpers.GetGiftItemName()))
     local invLootbox = Runtime.Helpers.GetSaveInventory("Lootbox")
-    if type(invLootbox) == "table" and Modules.LootboxCmds and type(Modules.LootboxCmds.Open) == "function" then
+    if type(invLootbox) == "table" then
         for uid, itemData in pairs(invLootbox) do
             if type(itemData) == "table" and type(itemData.id) == "string" then
                 local idStr = itemData.id
                 local lowerId = string.lower(idStr)
-                if targetSet[lowerId] and not (eventOpenerOn and lowerId == flannelName) then
+                local isBoothBox = string.sub(idStr, 1, 17) == "MysteryStore Box "
+                if targetSet[lowerId] and lowerId ~= squishyLower and not isBoothBox then
                     local amt = math.max(1, math.floor(tonumber(itemData._am) or 1))
                     local openQty = math.clamp(math.min(amt, Config.GiftBatchAmount or 8), 1, 8)
-                    local itemObj = MakeLootboxObject(tostring(uid), idStr)
-                    if Modules.PresentCmds and type(Modules.PresentCmds.OpenCurrent) == "function" then
-                        callWithSavedIdentity(Modules.PresentCmds.OpenCurrent)
+                    if OpenLootboxBatchSafe(tostring(uid), idStr, openQty) then
+                        Runtime.Stats.GiftsOpened = (Runtime.Stats.GiftsOpened or 0) + openQty
+                        Log("INFO", "Opened %dx %s (Lootbox)", openQty, idStr)
+                        break
                     end
-                    callWithSavedIdentity(Modules.LootboxCmds.Open, itemObj, openQty)
-                    task.wait(0.8)
-                    if Modules.PresentCmds and type(Modules.PresentCmds.OpenCurrent) == "function" then
-                        callWithSavedIdentity(Modules.PresentCmds.OpenCurrent)
-                    end
-                    if Modules.PresentCmds and type(Modules.PresentCmds.Current) == "function" then
-                        callWithSavedIdentity(function()
-                            local cur = Modules.PresentCmds.Current()
-                            if type(cur) == "table" then
-                                for k, p in pairs(cur) do
-                                    if type(p) == "table" then
-                                        p._destroyed = true
-                                    end
-                                    cur[k] = nil
-                                end
-                            end
-                        end)
-                    end
-                    Runtime.Stats.GiftsOpened = (Runtime.Stats.GiftsOpened or 0) + openQty
-                    Log("INFO", "Opened %dx %s (Lootbox)", openQty, idStr)
-                    break
                 end
             end
         end
@@ -4031,34 +3330,88 @@ local function StepEquipEnchants()
 end
 
 -- ============================================================================
--- 5. DUCKK CUSTOM EVENT ENGINE — STATE & ONBOARDING (UPDATE 103: TURKEY HUNT)
+-- 5. DUCKK CUSTOM EVENT ENGINE — UPDATE 104: SQUISHY TRADING! (MYSTERYSTORE)
 -- ============================================================================
 local DuckkEvent = {
     Onboarding = {},
-    Dag = {},
-    Pedestals = {},
-    Tokens = {},
+    Levels = {},
+    Upgrades = {},
+    Decor = {},
+    Boxes = {},
+    Booth = {},
     Boosts = {},
-    Turkey = {},
-    Wild = {},
     Combat = {},
-    Hatch = {},
     Fusion = {},
 }
 
-local activeFarmTarget = nil
-local Craft = {} -- Exposed for AutoMail Daycare UID protection compatibility
+local activeFarmTarget: any = nil
+local Craft = {}
+
+local ROSTER_SLOT_DAMAGE: { [string]: number } = {}
+do
+    if MS and type(MS.ROSTER) == "table" and type(MS.SLOT_DAMAGE) == "table" then
+        for _, entry in ipairs(MS.ROSTER) do
+            if type(entry) == "table" and type(entry.Pet) == "string" and type(entry.Slot) == "number" then
+                ROSTER_SLOT_DAMAGE[entry.Pet] = tonumber(MS.SLOT_DAMAGE[entry.Slot]) or 1
+            end
+        end
+    else
+        local fallbackRoster = {
+            { "Butter Dooooog", 3 },
+            { "Wax Platypus", 6 },
+            { "Wax Narwhal", 12 },
+            { "Dumpling Bear", 24 },
+            { "Dumpling Elephant", 48 },
+            { "Dumpling Dragon", 96 },
+            { "Gel Bunny", 190 },
+            { "Gel Ladybug", 380 },
+            { "Gel Chameleon", 760 },
+            { "Bead Jelly Shark", 1500 },
+            { "Bead Jelly Agony", 3000 },
+            { "Crystal Dumpling Monkey", 6000 },
+        }
+        for _, row in ipairs(fallbackRoster) do
+            ROSTER_SLOT_DAMAGE[row[1]] = row[2]
+        end
+    end
+end
+
+local BOX5_VALUABLE_STAT_PETS: { [string]: boolean } = {
+    ["Crystal Dumpling Monkey"] = true,
+    ["Bead Jelly Agony"] = true,
+    ["Bead Jelly Shark"] = true,
+    ["Gel Chameleon"] = true,
+}
+
+function DuckkEvent.Onboarding.EnsureMerchantHook()
+    if Runtime.Cache.MerchantUpdateConnBound or not Modules.Network or type(Modules.Network.Fired) ~= "function" then
+        return
+    end
+    local okSig, sig = pcall(Modules.Network.Fired, "Merchant_Updated")
+    if okSig and sig and type(sig.Connect) == "function" then
+        Runtime.Cache.MerchantUpdateConnBound = true
+        BindConn(sig, function(payload)
+            if not IsRunning() or type(payload) ~= "table" then return end
+            local mName = (Modules.MysteryMerchantUtil and Modules.MysteryMerchantUtil.MERCHANT) or "MysteryStoreDecorMerchant"
+            local mData = payload[mName]
+            if type(mData) == "table" and type(mData.Seed) == "number" and type(mData.Offers) == "table" then
+                Runtime.Cache.DecorMerchantOfferCache = mData
+            end
+        end)
+    end
+end
 
 function DuckkEvent.Onboarding.EnsurePlot()
+    ResolveEventCmdsSubmodules()
     if IsInEventInstance() then
         local plot = GetMyPlot()
         if plot then return plot end
-        Runtime.Stats.Phase = "Binding Plot"
+        Runtime.Stats.Phase = "Binding Store Plot"
         local waitUntil = os.clock() + 5.0
         while IsRunning() and IsInEventInstance() and os.clock() < waitUntil do
             plot = GetMyPlot()
             if plot then
-                Log("INFO", "[DuckkEvent] Bound plot %s", tostring(plot:GetId()))
+                Log("INFO", "[DuckkEvent] Bound MysteryStore plot #%s", tostring(plot:GetId()))
                 return plot
             end
             task.wait(0.15)
@@ -4071,7 +3424,7 @@ function DuckkEvent.Onboarding.EnsurePlot()
     if (now - (Runtime.Cache.LastJoinAttemptAt or 0)) < 3.0 then return nil end
     Runtime.Cache.LastJoinAttemptAt = now
 
-    Runtime.Stats.Phase = "Entering Event"
+    Runtime.Stats.Phase = "Entering MysteryStore"
     Log("INFO", "[DuckkEvent] Entering %s instance...", tostring(INSTANCE_ID))
     if Modules.InstancingCmds and type(Modules.InstancingCmds.Enter) == "function" then
         pcall(Modules.InstancingCmds.Enter, INSTANCE_ID)
@@ -4084,7 +3437,7 @@ function DuckkEvent.Onboarding.EnsurePlot()
     while IsRunning() and os.clock() < deadline do
         local plot = GetMyPlot()
         if IsInEventInstance() and plot then
-            Log("INFO", "[DuckkEvent] Entered plot %s", tostring(plot:GetId()))
+            Log("INFO", "[DuckkEvent] Entered MysteryStore plot #%s", tostring(plot:GetId()))
             return plot
         end
         task.wait(0.2)
@@ -4102,805 +3455,229 @@ function DuckkEvent.Onboarding.StepTutorial(plot)
     local now = os.clock()
     if (now - (Runtime.Cache.LastTutorialInvokeAt or 0)) < 5.0 then return end
     Runtime.Cache.LastTutorialInvokeAt = now
-    if pcall(plot.Invoke, plot, NET.TutorialDone) then
+    local ok, res = pcall(plot.Invoke, plot, NET.TutorialDone)
+    if ok and res == true then
+        Runtime.Cache.TutorialDonePlot = plot
         Runtime.Helpers.InvalidatePlotSave(plot, VAR.Tutorial)
     end
 end
 
 -- ============================================================================
--- 6. DUCKK DAG CRITICAL-PATH BUTTON SOLVER & REBIRTH PIPELINE
+-- 6. STORE ZONE LEVELS (LEVEL 1 -> 5) & WEIGHTED ROI UPGRADE REGISTER
 -- ============================================================================
-local PRODUCTIVE_BUTTON_IDS = {
-    UpgradeMachine = true,
-    CocoaStand = true,
-    GoldMachine = true,
-    RainbowMachine = true,
-    PetNetStore = true,
-    Merchant = true,
-}
-
-local PRODUCTIVE_SUBCLASSES = {
-    IslandLuck = true,
-    CoinsBoost = true,
-    DamageBoost = true,
-}
-
-function DuckkEvent.Dag.IsProductiveNode(btn)
-    if type(btn) ~= "table" or btn.Optional == true then return false end
-    if btn.Opens or btn.PathIndex or btn.Egg or btn.Pedestal then return true end
-    local id = tostring(btn.Id or "")
-    if PRODUCTIVE_BUTTON_IDS[id] or PRODUCTIVE_SUBCLASSES[tostring(btn.Subclass or "")] then
-        return true
+function DuckkEvent.Levels.GetLevel(plot): number
+    local raw = plot and Runtime.Helpers.GetPlotSave(plot, VAR.Level) or 1
+    if Modules.MysteryButtonsUtil and type(Modules.MysteryButtonsUtil.Level) == "function" then
+        local ok, lvl = pcall(Modules.MysteryButtonsUtil.Level, raw)
+        if ok and type(lvl) == "number" then return lvl end
     end
-    if string.sub(id, 1, 12) == "OrchardChest" or string.sub(id, -5) == "_Luck" or string.find(id, "Pedestal", 1, true) then
-        return true
-    end
-    return false
+    local n = math.floor(tonumber(raw) or 1)
+    return math.clamp(n, 1, 5)
 end
 
-function DuckkEvent.Dag.GetCriticalSet(isPart2)
-    local p2 = (isPart2 == true)
-    if Runtime.Cache.CriticalButtons ~= nil and Runtime.Cache.CriticalButtonsPart2 == p2 then
-        return Runtime.Cache.CriticalButtons
-    end
-    local crit = {}
-    local byId = Modules.ButtonsTypes and Modules.ButtonsTypes.BY_ID
-    local allBtns = Modules.ButtonsTypes and Modules.ButtonsTypes.BUTTONS
-    if type(allBtns) == "table" then
-        local bfs = {}
-        for _, b in ipairs(allBtns) do
-            local part = b.Part or 1
-            if type(b) == "table" and b.Id and ((part == 1) or (p2 and part == 2)) and DuckkEvent.Dag.IsProductiveNode(b) then
-                if not crit[b.Id] then
-                    crit[b.Id] = true
-                    table.insert(bfs, b)
-                end
-            end
-        end
-        local head = 1
-        while head <= #bfs do
-            local node = bfs[head]
-            head = head + 1
-            if type(node.Required) == "table" and type(byId) == "table" then
-                for _, reqId in ipairs(node.Required) do
-                    if not crit[reqId] then
-                        crit[reqId] = true
-                        if type(byId[reqId]) == "table" then
-                            table.insert(bfs, byId[reqId])
-                        end
-                    end
-                end
-            end
-        end
-    end
-    Runtime.Cache.CriticalButtons = crit
-    Runtime.Cache.CriticalButtonsPart2 = p2
-    return crit
+function DuckkEvent.Levels.GetMaxLevel(): number
+    return (MS and type(MS.LEVELS) == "table" and #MS.LEVELS > 0) and #MS.LEVELS or 5
 end
 
-function DuckkEvent.Dag.GetPriceMult()
-    if PT_Buttons and type(PT_Buttons.PriceMult) == "function" then
-        local ok, m = pcall(PT_Buttons.PriceMult)
-        if ok and type(m) == "number" then return m end
-    end
-    return tonumber(GetFlag("PumpkinTycoon_ButtonPriceMult", 1)) or 1
-end
-
-function DuckkEvent.Dag.WantRebirth(rebirths)
-    local tgt = math.floor(tonumber(Config.TargetRebirths) or 0)
-    return (tgt < 0) or (tgt > 0 and (tonumber(rebirths) or 0) < tgt)
-end
-
-function DuckkEvent.Dag.ScanBuyable(buttons, zones, isPart2, priceMult, tycoonComplete, spendableCoins, rebirths)
-    local avail = Modules.PumpkinButtonsUtil.Available(buttons, zones, isPart2, priceMult)
-    local critSet = DuckkEvent.Dag.GetCriticalSet(isPart2)
-    local minCritPrice = math.huge
-    local hasCrit = false
-    local candidates = {}
-    local wantReb = DuckkEvent.Dag.WantRebirth(rebirths)
-
-    for _, btn in ipairs(avail) do
-        local isOptional = (btn.Optional == true)
-        local allowOptional = false
-        if isOptional and tycoonComplete then
-            if btn.Id == "Zone8_Cannon" and Config.AutoTurkeyBoss ~= false then
-                allowOptional = true
-            elseif btn.Id == "Zone8_RebirthShrine" and wantReb then
-                allowOptional = true
-            elseif Config.BuyOptionalPart2Buttons == true then
-                allowOptional = true
-            end
+function DuckkEvent.Levels.GetNextOffer(curLevel: number): (number?, number?)
+    local maxLvl = DuckkEvent.Levels.GetMaxLevel()
+    if curLevel >= maxLvl then return nil, nil end
+    local nextLvl = curLevel + 1
+    if Modules.MysteryButtonsUtil and type(Modules.MysteryButtonsUtil.CanBuy) == "function" then
+        local ok, canBuy, _, _, price = pcall(Modules.MysteryButtonsUtil.CanBuy, curLevel, nextLvl)
+        if ok and canBuy == true and type(price) == "number" then
+            return nextLvl, price
         end
-
-        if (not isOptional) or allowOptional then
-            local price = Modules.PumpkinButtonsUtil.Price(btn, priceMult)
-            local tier = isOptional and 3 or (critSet[btn.Id] and 1 or 2)
-            if tier == 1 then
-                hasCrit = true
-                if price < minCritPrice then minCritPrice = price end
-            end
-            table.insert(candidates, { btn = btn, price = price, tier = tier })
+    elseif Modules.MysteryButtonsUtil and type(Modules.MysteryButtonsUtil.Price) == "function" then
+        local okP, p = pcall(Modules.MysteryButtonsUtil.Price, nextLvl)
+        if okP and type(p) == "number" then
+            return nextLvl, p
         end
     end
-
-    -- Duckk 3% Dead-End Guard: never leak Rush coins into decorative leaves unless <= 3% of next critical button
-    local nextMinPrice = nil
-    local buyable = {}
-    for _, c in ipairs(candidates) do
-        if c.tier == 1 or (not hasCrit) or c.price <= (minCritPrice * 0.03) then
-            if type(c.price) == "number" and c.price > 0 and (not nextMinPrice or c.price < nextMinPrice) then
-                nextMinPrice = c.price
-            end
-            if spendableCoins ~= nil and c.price <= spendableCoins then
-                table.insert(buyable, c)
-            end
-        end
-    end
-
-    table.sort(buyable, function(a, b)
-        if a.tier ~= b.tier then return a.tier < b.tier end
-        if a.price ~= b.price then return a.price < b.price end
-        return tostring(a.btn.Id) < tostring(b.btn.Id)
-    end)
-
-    return buyable, nextMinPrice, (hasCrit and minCritPrice or nil)
+    local fallbackPrices = { 0, 6000, 160000, 4300000, 115000000 }
+    return nextLvl, fallbackPrices[nextLvl]
 end
 
-function Runtime.Helpers.IsEarlyZoneHatchActive(plot, buttons)
-    local startZone = math.floor(tonumber(Config.HatchStartZone) or 0)
-    if startZone < 1 or not plot or not Modules.PumpkinButtonsUtil or not Modules.PumpkinButtonsUtil.Owned then
-        return false
+function DuckkEvent.Levels.Step(plot): (number, number?)
+    local curLevel = DuckkEvent.Levels.GetLevel(plot)
+    local maxLvl = DuckkEvent.Levels.GetMaxLevel()
+    Runtime.Stats.StoreLevel = curLevel
+    Runtime.Stats.MaxStoreLevel = maxLvl
+
+    local nextLvl, nextPrice = DuckkEvent.Levels.GetNextOffer(curLevel)
+    if not Config.AutoBuyLevels or not plot or not nextLvl or not nextPrice then
+        return curLevel, nextPrice
     end
-    local zoneList = PT and PT.ZONES
-    if type(zoneList) ~= "table" then return false end
-    local zoneMeta = zoneList[math.clamp(startZone, 1, #zoneList)]
-    if type(zoneMeta) ~= "table" or type(zoneMeta.Section) ~= "string" then return false end
-    local btnState = buttons or Runtime.Cache.Buttons or Runtime.Helpers.GetPlotSave(plot, VAR.Buttons)
-    if type(btnState) ~= "table" then return false end
-    return Modules.PumpkinButtonsUtil.Owned(btnState, zoneMeta.Section .. "_Zone") == true
-        and Modules.PumpkinButtonsUtil.Owned(btnState, zoneMeta.Section .. "_Egg") == true
-end
-
-function Runtime.Helpers.GetNextBuyableButtonMinPrice(plot, buttons, tycoonComplete)
-    if not plot or not Modules.PumpkinButtonsUtil or not Modules.PumpkinButtonsUtil.Available then return nil end
-    local btnState = buttons or Runtime.Cache.Buttons or Runtime.Helpers.GetPlotSave(plot, VAR.Buttons)
-    if type(btnState) ~= "table" then return nil end
-    local isPart2 = Runtime.Helpers.IsPlotPart2Active(plot)
-    local _, nextMin = DuckkEvent.Dag.ScanBuyable(
-        btnState, GetZoneCount(plot), isPart2, DuckkEvent.Dag.GetPriceMult(), tycoonComplete == true, nil, Runtime.Stats.Rebirths
-    )
-    return nextMin
-end
-
-function DuckkEvent.Dag.ClaimAndRebirth(plot, buttons, tycoonComplete, claimed1, claimed2, isPart2, rebirths)
-    local now = os.clock()
-
-    if Config.AutoCompleteTycoon and tycoonComplete and not claimed1 then
-        local ok, res = pcall(plot.Invoke, plot, NET.Complete)
-        if ok and res ~= false then
-            Runtime.Helpers.InvalidatePlotSave(plot, VAR.Buttons)
-            Log("INFO", "[DuckkEvent] Claimed Part 1 Tycoon Completion (BT_Settle)!")
-            buttons, tycoonComplete, claimed1, claimed2, isPart2, rebirths = GetProgressState(plot, true)
-        end
-    end
-
-    if Config.AutoCompletePart2 ~= false and isPart2 and tycoonComplete and not claimed2 and NET.Complete2 and not Runtime.Cache.Complete2Unsupported then
-        if (now - (Runtime.Cache.LastComplete2FailAt or 0)) >= 15.0 then
-            local ok2, res2, err2 = pcall(plot.Invoke, plot, NET.Complete2)
-            if ok2 and res2 ~= false then
-                Runtime.Cache.LastComplete2FailAt = 0
-                Runtime.Helpers.InvalidatePlotSave(plot, VAR.Buttons)
-                Log("INFO", "[DuckkEvent] Claimed Part 2 Tycoon Completion (MH_Conclude)!")
-                buttons, tycoonComplete, claimed1, claimed2, isPart2, rebirths = GetProgressState(plot, true)
-            else
-                Runtime.Cache.LastComplete2FailAt = now
-                if string.find(tostring(err2 or res2), "UnhandledOwnerInvoke", 1, true) then
-                    Runtime.Cache.Complete2Unsupported = true
-                end
-            end
-        end
-    end
-
-    if DuckkEvent.Dag.WantRebirth(rebirths) and isPart2 and tycoonComplete and NET.Rebirth
-        and GetFlag("PumpkinTycoon_Rebirth", false) == true
-        and (not Config.AutoCompleteTycoon or claimed1)
-        and (Config.AutoCompletePart2 == false or claimed2 or Runtime.Cache.Complete2Unsupported == true)
-        and (now - (Runtime.Cache.LastRebirthFailAt or 0)) >= 10.0
-    then
-        local okR, resR, _, giftsR, newRebR = pcall(plot.Invoke, plot, NET.Rebirth)
-        if okR and resR == true then
-            Runtime.Cache.LastRebirthFailAt = 0
-            Runtime.Helpers.InvalidatePlotSave(plot, VAR.Buttons)
-            Runtime.Helpers.InvalidatePlotSave(plot, VAR.Rebirths)
-            table.clear(Runtime.Cache.TargetEggCache)
-            table.clear(Runtime.Cache.EarlyHatchedByEgg)
-            table.clear(Runtime.Cache.EarlyCoinsSpentByEgg)
-            Runtime.Cache.ReserveEarlyEggCost = 0
-            Runtime.Cache.LastButtonsDoneForDecor = -1
-            Runtime.Cache.LastCoinRateSampleAt = 0
-            table.clear(Runtime.Cache.CoinRateSamples)
-            Runtime.Cache.LastGrossCoins = nil
-            Log("INFO", "[DuckkEvent] Rebirth #%s complete (+%s Gifts)!", tostring(newRebR or (rebirths + 1)), tostring(giftsR or "?"))
-            buttons, tycoonComplete, claimed1, claimed2, isPart2, rebirths = GetProgressState(plot, true)
-        else
-            Runtime.Cache.LastRebirthFailAt = now
-        end
-    end
-
-    return buttons, tycoonComplete, claimed1, claimed2, isPart2, rebirths
-end
-
-function DuckkEvent.Dag.Step(plot)
-    if not plot or not Modules.PumpkinButtonsUtil then return nil, false, false, false, false, 0 end
 
     local now = os.clock()
-    local urgent = (Runtime.Cache.ButtonBuyRequestedAt or 0) > (Runtime.Cache.LastButtonsStepAt or 0)
-    if not urgent and Runtime.Cache.Buttons ~= nil and (now - (Runtime.Cache.LastButtonsStepAt or 0)) < 0.45 then
-        return Runtime.Cache.Buttons, Runtime.Stats.TycoonComplete, Runtime.Stats.CompletedClaimed,
-            Runtime.Stats.Completed2Claimed, Runtime.Helpers.IsPlotPart2Active(plot), Runtime.Stats.Rebirths
-    end
-    Runtime.Cache.LastButtonsStepAt = now
-    Runtime.Cache.ButtonBuyRequestedAt = 0
-
-    local buttons, tycoonComplete, claimed1, claimed2, isPart2, rebirths = GetProgressState(plot)
-    buttons, tycoonComplete, claimed1, claimed2, isPart2, rebirths =
-        DuckkEvent.Dag.ClaimAndRebirth(plot, buttons, tycoonComplete, claimed1, claimed2, isPart2, rebirths)
-
-    if not Config.AutoBuyButtons then
-        return buttons, tycoonComplete, claimed1, claimed2, isPart2, rebirths
+    if (now - (Runtime.Cache.LastLevelStepAt or 0)) < 0.40 then
+        return curLevel, nextPrice
     end
 
-    local zones = GetZoneCount(plot)
-    local priceMult = DuckkEvent.Dag.GetPriceMult()
-    local coins = GetCurrency((PT and PT.COIN) or "PumpkinTycoonCoins")
-    local zoneHatchOn = Runtime.Helpers.IsEarlyZoneHatchActive(plot, buttons)
-
-    if not tycoonComplete and not zoneHatchOn then
-        DuckkEvent.Hatch.EvaluateBootstrap(plot, buttons)
-    else
-        Runtime.Cache.ReserveEarlyEggCost = 0
+    local coins = GetCurrency(COIN_ID)
+    Runtime.Stats.Coins = coins
+    if coins < nextPrice then
+        return curLevel, nextPrice
     end
 
-    local burst = 0
-    while IsRunning() and burst < 100 do
-        if Config.RushButtonsFirst and not tycoonComplete and not zoneHatchOn and Runtime.Stats.IsHatching then break end
-        local spendable = math.max(0, coins - (Runtime.Cache.ReserveEarlyEggCost or 0))
-        local buyable = DuckkEvent.Dag.ScanBuyable(buttons, zones, isPart2, priceMult, tycoonComplete, spendable, rebirths)
-        if #buyable == 0 then break end
-
-        local target = buyable[1]
-        local ok, res = pcall(plot.Invoke, plot, NET.Buy, target.btn.Id)
-        if not ok or res == false then
-            Runtime.Cache.LastButtonBuyFailAt = os.clock()
-            break
-        end
-        Runtime.Cache.LastButtonBuyFailAt = 0
-        burst = burst + 1
-        Runtime.Helpers.InvalidatePlotSave(plot, VAR.Buttons)
-        table.clear(Runtime.Cache.TargetEggCache)
-        Runtime.Helpers.RecordCoinsSpent(target.price)
-        Log("INFO", "[DuckkEvent] Unlocked [%s] (%s Coins)", tostring(target.btn.Id), tostring(target.price))
-
-        buttons, tycoonComplete, claimed1, claimed2, isPart2, rebirths = GetProgressState(plot, true)
-        coins = Runtime.Stats.Coins
-        zoneHatchOn = Runtime.Helpers.IsEarlyZoneHatchActive(plot, buttons)
-        if not tycoonComplete and not zoneHatchOn then
-            DuckkEvent.Hatch.EvaluateBootstrap(plot, buttons)
-        else
-            Runtime.Cache.ReserveEarlyEggCost = 0
-        end
-        task.wait(0.02)
-    end
-
-    buttons, tycoonComplete, claimed1, claimed2, isPart2, rebirths =
-        DuckkEvent.Dag.ClaimAndRebirth(plot, buttons, tycoonComplete, claimed1, claimed2, isPart2, rebirths)
-
-    return buttons, tycoonComplete, claimed1, claimed2, isPart2, rebirths
-end
-
--- ============================================================================
--- 7. DUCKK DUAL-MODE PEDESTAL ARBITER & MERCHANT ALLOCATOR
---    Mode A (Rush Z6+): Maximize Passive Patch Coins/s (EarnRate Lock)
---    Mode B (Endgame 117/117): Minimal-Slot +100% Luck Lock -> Max Token Slots
--- ============================================================================
-local BASE_CPS_LADDER = { 0.02, 0.05, 0.10, 0.25, 0.50, 1.00, 2.50, 6.00 }
-local BASE_LUCK_LADDER = { 1, 2, 4, 8, 15, 30, 60, 120 }
-
-function Runtime.Helpers.GetRungBaseCps(rung)
-    local r = math.clamp(math.floor(tonumber(rung) or 1), 1, 8)
-    local earn = Modules.PumpkinEarnUtil
-    if earn and type(earn.Config) == "function" then
-        local ok, cfg = pcall(earn.Config)
-        if ok and type(cfg) == "table" and type(cfg.Cps) == "table" and type(cfg.Cps[r]) == "number" then
-            return cfg.Cps[r]
-        end
-    end
-    return BASE_CPS_LADDER[r] or 0.02
-end
-
-function Runtime.Helpers.ComputePedestalEarnScore(standing)
-    if type(standing) ~= "table" then return 0 end
-    local r = math.clamp(math.floor(tonumber(standing.R) or 1), 1, 8)
-    local earn = Modules.PumpkinEarnUtil
-    if earn and type(earn.Config) == "function" and type(earn.VariantMult) == "function" then
-        local okC, cfg = pcall(earn.Config)
-        if okC and type(cfg) == "table" and type(cfg.Cps) == "table" then
-            local base = tonumber(cfg.Cps[r]) or Runtime.Helpers.GetRungBaseCps(r)
-            local okV, vm = pcall(earn.VariantMult, cfg, standing)
-            if okV and type(vm) == "number" and vm > 0 then return base * vm end
-        end
-    end
-    local mult = (standing.Rb and 5 or (standing.Gold and 2 or 1)) * (standing.Sh and 3 or 1)
-    return Runtime.Helpers.GetRungBaseCps(r) * mult
-end
-
-function Runtime.Helpers.GetPumpkinLuckConfig()
-    local pe = Modules.PumpkinEarnUtil
-    if pe and type(pe.Config) == "function" then
-        local ok, cfg = pcall(pe.Config)
-        if ok and type(cfg) == "table" and type(cfg.Luck) == "table" then
-            return cfg.Luck, tonumber(cfg.PumpkinLuckCap) or 100
-        end
-    end
-    return BASE_LUCK_LADDER, 100
-end
-
-local function AnalyzePedestals(plot)
-    local raw, ver = Runtime.Helpers.GetPlotSave(plot, VAR.Pedestals)
-    if Runtime.Cache.PedInfoCache and Runtime.Cache.PedInfoVer == ver and Runtime.Cache.PlotSavePlot == plot then
-        return Runtime.Cache.PedInfoCache
-    end
-
-    local maxPed = (PT and PT.MAX_PEDESTALS) or 8
-    local unlockedCount = 0
-    local emptyIndices = {}
-    local occupied = {}
-    local lockedList = {}
-    local byIndex = {}
-
-    if type(raw) == "table" then
-        for i = 1, maxPed do
-            local slot = raw[i]
-            if type(slot) == "table" and slot.Unlocked == true then
-                unlockedCount = unlockedCount + 1
-                if type(slot.Standing) ~= "table" then
-                    table.insert(emptyIndices, i)
-                else
-                    local rung = tonumber(slot.Standing.R) or 1
-                    local isLocked = (slot.Locked == true)
-                    local item = {
-                        index = i,
-                        rung = rung,
-                        locked = isLocked,
-                        earnScore = Runtime.Helpers.ComputePedestalEarnScore(slot.Standing),
-                        standing = slot.Standing,
-                    }
-                    byIndex[i] = item
-                    table.insert(occupied, item)
-                    if isLocked then
-                        table.insert(lockedList, item)
-                    end
-                end
-            end
+    Runtime.Cache.LastLevelStepAt = now
+    local bought = false
+    if not Runtime.Cache.LevelNeedsPad then
+        local ok, res, reason = pcall(plot.Invoke, plot, NET.BuyLevel, nextLvl)
+        if ok and res == true then
+            bought = true
+        elseif type(reason) == "string" and (string.find(string.lower(reason), "far") or string.find(string.lower(reason), "close")) then
+            Runtime.Cache.LevelNeedsPad = true
         end
     end
 
-    table.sort(lockedList, function(a, b)
-        if a.earnScore ~= b.earnScore then return a.earnScore < b.earnScore end
-        if a.rung ~= b.rung then return a.rung < b.rung end
-        return a.index < b.index
-    end)
-
-    local info = {
-        raw = raw,
-        unlockedCount = unlockedCount,
-        emptyIndices = emptyIndices,
-        occupied = occupied,
-        lockedList = lockedList,
-        byIndex = byIndex,
-    }
-    Runtime.Cache.PedInfoCache = info
-    Runtime.Cache.PedInfoVer = ver
-    return info
-end
-
-local function GetKeepLockSettings(maxAllowed, unlockedCount, plot, buttons, tycoonComplete)
-    local limit = type(maxAllowed) == "number" and math.max(0, math.floor(maxAllowed)) or 8
-    local keepRung = math.clamp(math.floor(tonumber(Config.KeepRung) or 0), 0, limit)
-    if keepRung == 1 then keepRung = 0 end
-
-    local autoPart2 = false
-    local smartLuckMode = false
-    if keepRung == 0 and Config.AutoKeepPart2Pedestals ~= false then
-        local p = plot or GetMyPlot()
-        local btns = buttons or Runtime.Cache.Buttons
-        local hasZ6 = Modules.PumpkinButtonsUtil and btns and Modules.PumpkinButtonsUtil.Owned(btns, "Zone6_Zone")
-        if hasZ6 and p and Runtime.Helpers.IsPlotPart2Active(p) then
-            keepRung = math.clamp(math.floor(tonumber(Config.Part2KeepMinRung) or 4), 2, limit)
-            autoPart2 = true
-            local done = (tycoonComplete ~= nil) and (tycoonComplete == true) or (Runtime.Stats.TycoonComplete == true)
-            if done and not DuckkEvent.Dag.WantRebirth(Runtime.Stats.Rebirths) and Config.PostCompleteSmartLuckLock ~= false then
-                smartLuckMode = true
-            end
-        end
-    end
-
-    local lockMin = (keepRung >= 2) and keepRung or 0
-    local minFarm = 1
-    if (unlockedCount or 0) > 1 then
-        minFarm = autoPart2 and math.clamp(math.floor(tonumber(Config.Part2MinFarmPedestals) or 1), 1, unlockedCount - 1)
-            or ((unlockedCount >= 5) and 2 or 1)
-    end
-    local maxKeepSlots = (lockMin >= 2 and (unlockedCount or 0) > 0) and math.max(0, unlockedCount - minFarm) or 0
-    return keepRung, lockMin, maxKeepSlots, autoPart2, smartLuckMode
-end
-
-function Runtime.Helpers.ComputeSmartLuckKeepSet(pedInfo, lockMin, maxKeepSlots)
-    local keepSet, keepList = {}, {}
-    if not pedInfo or type(pedInfo.occupied) ~= "table" or maxKeepSlots <= 0 then
-        return keepSet, keepList, 0, 100
-    end
-    local luckLadder, luckCap = Runtime.Helpers.GetPumpkinLuckConfig()
-    local pool = {}
-    for _, occ in ipairs(pedInfo.occupied) do
-        local r = tonumber(occ.rung) or 1
-        if r >= math.max(2, lockMin or 4) then
-            local lk = tonumber(luckLadder[math.clamp(r, 1, #luckLadder)]) or 0
-            if lk > 0 then
-                table.insert(pool, {
-                    index = occ.index,
-                    rung = r,
-                    luck = lk,
-                    earnScore = occ.earnScore or 0,
-                    locked = occ.locked == true,
-                })
-            end
-        end
-    end
-    table.sort(pool, function(a, b)
-        if a.luck ~= b.luck then return a.luck > b.luck end
-        if a.locked ~= b.locked then return a.locked end
-        if a.earnScore ~= b.earnScore then return a.earnScore > b.earnScore end
-        return a.index < b.index
-    end)
-    local sumLuck = 0
-    for _, item in ipairs(pool) do
-        if #keepList >= maxKeepSlots or sumLuck >= luckCap then break end
-        keepSet[item.index] = item
-        table.insert(keepList, item)
-        sumLuck = sumLuck + item.luck
-    end
-    return keepSet, keepList, sumLuck, luckCap
-end
-
-function DuckkEvent.Pedestals.IsProtectedFromFarm(pedInfo, maxKeepSlots, pedIdx, rung, lockMin, smartLuckMode)
-    if (lockMin or 0) < 2 or maxKeepSlots <= 0 then return false end
-    if smartLuckMode then
-        local keepSet = Runtime.Helpers.ComputeSmartLuckKeepSet(pedInfo, lockMin, maxKeepSlots)
-        return keepSet[pedIdx] ~= nil
-    end
-    local minEarn = Runtime.Helpers.GetRungBaseCps(lockMin)
-    local occ = pedInfo and pedInfo.byIndex and pedInfo.byIndex[pedIdx]
-    local score = (occ and occ.earnScore) or Runtime.Helpers.ComputePedestalEarnScore({ R = rung })
-    if score + 1e-9 < minEarn then return false end
-    if #pedInfo.lockedList < maxKeepSlots then return true end
-    return Config.AutoLockUpgradeSwap and #pedInfo.lockedList > 0 and score > (pedInfo.lockedList[1].earnScore + 1e-6)
-end
-
-function DuckkEvent.Pedestals.Step(plot, buttons, tycoonComplete)
-    if not plot or not Modules.MerchantTypes then return end
-    local now = os.clock()
-    if (now - (Runtime.Cache.LastKeepLockStepAt or 0)) < 0.5 then return end
-    Runtime.Cache.LastKeepLockStepAt = now
-
-    local pedInfo = AnalyzePedestals(plot)
-    if pedInfo.unlockedCount == 0 then
-        Runtime.Stats.LockedPedestals = 0
-        Runtime.Stats.MaxKeepSlots = 0
-        return
-    end
-
-    local maxBelow = tonumber(GetFlag("PumpkinTycoon_AutoBreakFreeBelow", 8)) or 8
-    local keepDesired, lockMin, maxKeepSlots, _, smartLuckMode =
-        GetKeepLockSettings(maxBelow, pedInfo.unlockedCount, plot, buttons, tycoonComplete)
-    local lockedList = table.clone(pedInfo.lockedList)
-    local sumLuck, luckCap = 0, 100
-
-    if smartLuckMode then
-        local keepSet, keepList, sLuck, lCap = Runtime.Helpers.ComputeSmartLuckKeepSet(pedInfo, lockMin, maxKeepSlots)
-        sumLuck, luckCap = sLuck, lCap
-        for _, item in ipairs(keepList) do
-            if not item.locked then
-                if pcall(plot.Invoke, plot, NET.SetLock, item.index, true) then
-                    Runtime.Helpers.InvalidatePlotSave(plot, VAR.Pedestals)
-                    table.insert(lockedList, { index = item.index, rung = item.rung, earnScore = item.earnScore, locked = true })
-                end
-                task.wait(0.03)
-            end
-        end
-        for i = #lockedList, 1, -1 do
-            if not keepSet[lockedList[i].index] then
-                if pcall(plot.Invoke, plot, NET.SetLock, lockedList[i].index, false) then
-                    Runtime.Helpers.InvalidatePlotSave(plot, VAR.Pedestals)
-                    table.remove(lockedList, i)
-                end
-                task.wait(0.03)
-            end
-        end
-        Runtime.Stats.MaxKeepSlots = math.max(#keepList, (sumLuck < luckCap) and maxKeepSlots or #keepList)
-    else
-        while #lockedList > maxKeepSlots do
-            local drop = table.remove(lockedList, 1)
-            pcall(plot.Invoke, plot, NET.SetLock, drop.index, false)
-            Runtime.Helpers.InvalidatePlotSave(plot, VAR.Pedestals)
-            task.wait(0.03)
-        end
-        if lockMin >= 2 and maxKeepSlots > 0 then
-            local minEarn = Runtime.Helpers.GetRungBaseCps(lockMin)
-            local cands = {}
-            for _, occ in ipairs(pedInfo.occupied) do
-                if not occ.locked and (occ.earnScore or 0) + 1e-9 >= minEarn then
-                    table.insert(cands, occ)
-                end
-            end
-            table.sort(cands, function(a, b)
-                if a.earnScore ~= b.earnScore then return a.earnScore > b.earnScore end
-                return a.rung > b.rung
+    if not bought and Runtime.Cache.LevelNeedsPad and Modules.MysteryButtonsUtil then
+        local okM, model = pcall(plot.GetModel, plot)
+        local spot = (okM and model and Modules.MysteryButtonsUtil.ResolvedSpot) and Modules.MysteryButtonsUtil.ResolvedSpot(model, nextLvl) or nil
+        if typeof(spot) == "CFrame" then
+            WithMachineSession(function()
+                MoveNear(spot.Position, 3)
+                task.wait(0.25)
+                local ok2, res2 = pcall(plot.Invoke, plot, NET.BuyLevel, nextLvl)
+                bought = (ok2 and res2 == true)
             end)
-            for _, cand in ipairs(cands) do
-                if #lockedList < maxKeepSlots then
-                    if pcall(plot.Invoke, plot, NET.SetLock, cand.index, true) then
-                        Runtime.Helpers.InvalidatePlotSave(plot, VAR.Pedestals)
-                        table.insert(lockedList, cand)
-                        table.sort(lockedList, function(a, b) return a.earnScore < b.earnScore end)
-                    end
-                    task.wait(0.03)
-                elseif Config.AutoLockUpgradeSwap and #lockedList > 0 and cand.earnScore > (lockedList[1].earnScore + 1e-6) then
-                    local weakest = table.remove(lockedList, 1)
-                    if pcall(plot.Invoke, plot, NET.SetLock, weakest.index, false) then
-                        Runtime.Helpers.InvalidatePlotSave(plot, VAR.Pedestals)
-                        task.wait(0.03)
-                        if pcall(plot.Invoke, plot, NET.SetLock, cand.index, true) then
-                            Runtime.Helpers.InvalidatePlotSave(plot, VAR.Pedestals)
-                            table.insert(lockedList, cand)
-                            table.sort(lockedList, function(a, b) return a.earnScore < b.earnScore end)
-                        end
-                    end
-                    task.wait(0.03)
-                end
-            end
-        end
-        Runtime.Stats.MaxKeepSlots = maxKeepSlots
-    end
-    Runtime.Stats.LockedPedestals = #lockedList
-
-    -- Sync Server Keep Policy (QW_Policy)
-    if (os.clock() - (Runtime.Cache.LastPolicyInvokeAt or 0)) >= 0.6 then
-        local targetPolicy = keepDesired
-        if keepDesired <= 0 or maxKeepSlots <= 0 then
-            targetPolicy = 0
-        elseif smartLuckMode and sumLuck >= luckCap then
-            targetPolicy = (#lockedList <= 1) and 0 or ((#lockedList == 2) and 8 or 7)
-        elseif #lockedList >= maxKeepSlots then
-            targetPolicy = 8
-        end
-        local rawAuto = Runtime.Helpers.GetPlotSave(plot, VAR.AutoBreak)
-        local curPolicy = (type(rawAuto) == "table" and tonumber(rawAuto.Below)) or tonumber(rawAuto) or 0
-        if curPolicy ~= targetPolicy then
-            Runtime.Cache.LastPolicyInvokeAt = os.clock()
-            if pcall(plot.Invoke, plot, NET.SetAutoBreak, targetPolicy) then
-                Runtime.Helpers.InvalidatePlotSave(plot, VAR.AutoBreak)
-            end
         end
     end
 
-    -- Stock AutoPlace & Merchant Band Buyer
-    local merchantOwned = Modules.PumpkinButtonsUtil and Modules.PumpkinButtonsUtil.Owned(buttons, Modules.MerchantTypes.BUTTON)
-    if not merchantOwned then return end
-
-    if Config.AutoPlaceStock then
-        if Runtime.Helpers.GetPlotSave(plot, "StockAutoPlace") == false and Runtime.Cache.LastAutoPlace ~= true then
-            Runtime.Cache.LastAutoPlace = true
-            pcall(plot.Invoke, plot, NET.SetAutoPlace, true)
-            Runtime.Helpers.InvalidatePlotSave(plot, "StockAutoPlace")
-        end
-        local stockList = Modules.MerchantTypes.CleanStock(Runtime.Helpers.GetPlotSave(plot, VAR.Stock))
-        if #stockList > 0 and #pedInfo.emptyIndices > 0 then
-            local counts = {}
-            for _, b in ipairs(stockList) do counts[b] = (counts[b] or 0) + 1 end
-            local bands = Modules.MerchantTypes.BANDS or {}
-            local cursor = 1
-            for idx = #bands, 1, -1 do
-                local bKey = bands[idx]
-                while (counts[bKey] or 0) > 0 and cursor <= #pedInfo.emptyIndices do
-                    local pedIdx = pedInfo.emptyIndices[cursor]
-                    cursor = cursor + 1
-                    counts[bKey] = counts[bKey] - 1
-                    if pcall(plot.Invoke, plot, NET.PlaceStock, pedIdx, bKey) then
-                        Runtime.Helpers.InvalidatePlotSave(plot, VAR.Stock)
-                        Runtime.Helpers.InvalidatePlotSave(plot, VAR.Pedestals)
-                    else
-                        break
-                    end
-                    task.wait(0.03)
-                end
-            end
-        end
+    if bought then
+        Runtime.Helpers.RecordCoinsSpent(nextPrice)
+        Runtime.Helpers.InvalidatePlotSave(plot, VAR.Level)
+        curLevel = nextLvl
+        Runtime.Stats.StoreLevel = curLevel
+        Log("INFO", "[DuckkEvent] Store Upgraded -> Level %d/%d (%s Store Coins)",
+            curLevel, maxLvl, Runtime.Helpers.FormatCommas(nextPrice))
+        nextLvl, nextPrice = DuckkEvent.Levels.GetNextOffer(curLevel)
     end
 
-    local autoVar = Modules.MerchantTypes.AUTO_VAR
-    if (Config.KeepServerAutoMerchantOff or (Config.RushButtonsFirst and not tycoonComplete))
-        and Runtime.Helpers.GetPlotSave(plot, autoVar) == true
-    then
-        pcall(plot.Invoke, plot, NET.SetAutoMerchant, false)
-        Runtime.Helpers.InvalidatePlotSave(plot, autoVar)
-    end
-
-    if not Config.AutoBuyMerchant or Runtime.Stats.FightingTurkeyBoss then return end
-    if (os.clock() - (Runtime.Cache.LastMerchantFailAt or 0)) < 15.0 then return end
-
-    local rushMode = (Config.RushButtonsFirst == true and not tycoonComplete)
-    if rushMode and not (Modules.PumpkinButtonsUtil and Modules.PumpkinButtonsUtil.Owned(buttons, "Zone6_Zone")) then
-        return
-    end
-
-    local coins = GetCurrency((PT and PT.COIN) or "PumpkinTycoonCoins")
-    local activateCoins = tonumber(Config.MerchantActivateCoins) or 100000000
-    local spareCoins = tonumber(Config.MerchantMinSpareCoins) or 50000000
-    local rushShare = math.clamp(tonumber(Config.MerchantRushMaxCoinShare) or 0.05, 0, 1)
-    if not rushMode and coins < activateCoins then return end
-
-    local merchantClean = Modules.MerchantTypes.Clean(Runtime.Helpers.GetPlotSave(plot, VAR.Merchant))
-    if not merchantClean or type(merchantClean.Items) ~= "table" then return end
-
-    local stockCount = #Modules.MerchantTypes.CleanStock(Runtime.Helpers.GetPlotSave(plot, VAR.Stock))
-    local maxSlots = LocalPlayer:GetAttribute(Modules.MerchantTypes.ATTR_SLOTS) or Modules.MerchantTypes.BaseSlots()
-    local bandConfigs = Modules.MerchantTypes.Config()
-
-    local function canBuyBand(price, bal)
-        if type(price) ~= "number" or price <= 0 then return false end
-        if rushMode then
-            local spendable = math.max(0, bal - (Runtime.Cache.ReserveEarlyEggCost or 0))
-            return spendable >= price and price <= (bal * rushShare)
-        end
-        return bal >= activateCoins and (bal - price) >= spareCoins
-    end
-
-    local wantVisit = false
-    for _, bKey in ipairs(Config.MerchantBandOrder or {}) do
-        if Config.AllowedMerchantBands[bKey] == true then
-            local avail = merchantClean.Items[bKey] or 0
-            local price = bandConfigs and bandConfigs[bKey] and bandConfigs[bKey].Price
-            if avail > 0 and stockCount < maxSlots and canBuyBand(price, coins) then
-                wantVisit = true
-                break
-            end
-        end
-    end
-    if not wantVisit then return end
-
-    WithMachinePad(plot, Modules.MerchantTypes.MACHINE, Modules.MerchantTypes.Range, function()
-        for _, bKey in ipairs(Config.MerchantBandOrder or {}) do
-            if Config.AllowedMerchantBands[bKey] == true then
-                local avail = merchantClean.Items[bKey] or 0
-                local price = bandConfigs and bandConfigs[bKey] and bandConfigs[bKey].Price
-                while IsRunning() and avail > 0 and stockCount < maxSlots and canBuyBand(price, coins) do
-                    local ok, res = pcall(plot.Invoke, plot, NET.BuyBand, bKey)
-                    if not ok or res ~= true then
-                        Runtime.Cache.LastMerchantFailAt = os.clock()
-                        return
-                    end
-                    Runtime.Cache.LastMerchantFailAt = 0
-                    Runtime.Helpers.InvalidatePlotSave(plot, VAR.Merchant)
-                    Runtime.Helpers.InvalidatePlotSave(plot, VAR.Stock)
-                    Runtime.Helpers.RecordCoinsSpent(price)
-                    avail = avail - 1
-                    stockCount = stockCount + 1
-                    coins = GetCurrency((PT and PT.COIN) or "PumpkinTycoonCoins")
-                    Log("INFO", "[DuckkEvent] Merchant bought %s (%s Coins)", tostring(bKey), tostring(price))
-                    task.wait(0.05)
-                end
-            end
-        end
-    end)
+    return curLevel, nextPrice
 end
 
--- ============================================================================
--- 8. DUCKK WEIGHTED MARGINAL-ROI TOKEN UPGRADER
--- ============================================================================
-local RUSH_UPGRADE_WEIGHTS = {
-    PumpkinCoins = 3.2,
-    PumpkinDamage = 2.8,
-    RespawnSpeed = 2.4,
-    SpawnLuck = 1.8,
-    ChaseOdds = 1.5,
-    EggLuck = 1.4,
-    StockSlots = 1.1,
-    MerchantLuck = 1.0,
+local UPGRADE_TRACKS = { "BoxDrops", "CustomerFlow", "BoothSlots", "PadSpeed", "CoinYield" }
+
+local RUSH_UPGRADE_WEIGHTS: { [string]: number } = {
+    BoxDrops = 3.8,
+    CoinYield = 3.2,
+    CustomerFlow = 3.0,
+    BoothSlots = 2.4,
+    PadSpeed = 2.2,
 }
 
-local ENDGAME_UPGRADE_WEIGHTS = {
-    EggLuck = 4.0,
-    ChaseOdds = 3.6,
-    SpawnLuck = 2.8,
-    RespawnSpeed = 2.4,
-    MerchantLuck = 1.6,
-    StockSlots = 1.4,
-    PumpkinDamage = 1.2,
-    PumpkinCoins = 1.0,
+local ENDGAME_UPGRADE_WEIGHTS: { [string]: number } = {
+    BoxDrops = 4.6,
+    CustomerFlow = 4.2,
+    BoothSlots = 2.8,
+    PadSpeed = 2.4,
+    CoinYield = 1.1,
 }
 
-local ALL_UPGRADE_TRACKS = {
-    "PumpkinCoins", "PumpkinDamage", "RespawnSpeed", "SpawnLuck",
-    "ChaseOdds", "EggLuck", "StockSlots", "MerchantLuck",
-}
+function DuckkEvent.Upgrades.GetTier(trackKey: string): number
+    if not Modules.EventUpgradeCmds or type(Modules.EventUpgradeCmds.GetTier) ~= "function" then
+        return 0
+    end
+    local upgId = (Modules.UpgradesTypes and Modules.UpgradesTypes.Id and Modules.UpgradesTypes.Id(trackKey))
+        or ("MysteryStore" .. trackKey)
+    local ok, t = callWithSavedIdentity(Modules.EventUpgradeCmds.GetTier, upgId)
+    return (ok and type(t) == "number") and math.max(0, math.floor(t)) or 0
+end
 
-function DuckkEvent.Tokens.NextTrackOffer(trackKey, weights)
-    local row = Modules.UpgradesTypes and Modules.UpgradesTypes.ROWS and Modules.UpgradesTypes.ROWS[trackKey]
-    if not row or not Modules.UpgradesTypes.Id then return nil end
+function DuckkEvent.Upgrades.NextTrackOffer(trackKey: string, weights: { [string]: number })
+    local upgTypes = Modules.UpgradesTypes
+    local row = upgTypes and upgTypes.ROWS and upgTypes.ROWS[trackKey]
+    if not row then return nil end
 
     local maxCaps = Config.UpgradeMaxTiers
     local capLimit = #row.Powers
     if type(maxCaps) == "table" then
-        local c = maxCaps[trackKey] or maxCaps["PumpkinTycoon" .. tostring(trackKey)]
+        local c = maxCaps[trackKey] or maxCaps["MysteryStore" .. trackKey]
         if type(c) == "number" then
             if c <= 0 then return nil end
             capLimit = math.min(capLimit, c)
         end
     end
 
-    local tier = 0
-    if Modules.EventUpgradeCmds and type(Modules.EventUpgradeCmds.GetTier) == "function" then
-        local ok, t = pcall(Modules.EventUpgradeCmds.GetTier, Modules.UpgradesTypes.Id(trackKey))
-        if ok and type(t) == "number" then tier = t end
-    end
+    local tier = DuckkEvent.Upgrades.GetTier(trackKey)
     if tier >= capLimit then return nil end
 
-    local baseCost = row.Costs[tier + 1]
-    if not baseCost then return nil end
-    local mult = 1
-    if Modules.PumpkinUpgradesUtil and type(Modules.PumpkinUpgradesUtil.CostMult) == "function" then
-        local okM, m = pcall(Modules.PumpkinUpgradesUtil.CostMult)
-        if okM and type(m) == "number" then mult = m end
-    end
-    local liveCost = math.max(1, math.ceil(baseCost * mult))
+    local liveCost = (upgTypes.Price and upgTypes.Price(trackKey, tier + 1)) or row.Costs[tier + 1]
+    if type(liveCost) ~= "number" or liveCost <= 0 then return nil end
+
     local w = (weights and weights[trackKey]) or 1.0
-    -- Tier 1 <= 50 gets an instant 5x bootstrap boost so base multipliers unlock immediately
-    if tier == 0 and baseCost <= 50 then
+    if liveCost <= 15000 then
         w = w * 5.0
     end
     return {
         track = trackKey,
+        upgId = (upgTypes.Id and upgTypes.Id(trackKey)) or ("MysteryStore" .. trackKey),
         nextTier = tier + 1,
         cost = liveCost,
         weightedCost = liveCost / w,
     }
 end
 
-function DuckkEvent.Tokens.Step(plot, buttons, tycoonComplete)
-    if not Config.AutoUpgrades or not plot or not Modules.UpgradesTypes or not Modules.PumpkinButtonsUtil then return end
+function DuckkEvent.Upgrades.ComputeDecorReserve(plot, curLevel: number, coins: number): number
+    if Config.DecorReserveCoins == false or curLevel < 4 then return 0 end
+    local _, _, tierTotals, _, decorPct = DuckkEvent.Decor.ScanOwned(plot)
+    local cap = (Modules.MysteryRarityUtil and Modules.MysteryRarityUtil.Cap and Modules.MysteryRarityUtil.Cap()) or 300
+    if decorPct >= cap or (tierTotals[5] or 0) >= 8 then
+        return 0
+    end
+
+    local refreshIn = 600
+    if Modules.MysteryMerchantUtil and type(Modules.MysteryMerchantUtil.RefreshIn) == "function" then
+        local okR, r = pcall(Modules.MysteryMerchantUtil.RefreshIn, Workspace:GetServerTimeNow())
+        if okR and type(r) == "number" then refreshIn = r end
+    end
+
+    -- Check if current merchant shelf right now has an affordable high-tier decor waiting to be bought
+    local liveOffers = DuckkEvent.Decor.GetLiveMerchantOffers(curLevel)
+    for _, off in ipairs(liveOffers) do
+        if off.stock > 0 and off.tier >= 3 and DuckkEvent.Decor.WantsTier(off.tier, tierTotals, curLevel) then
+            if coins >= off.price * 0.5 then
+                return off.price
+            end
+        end
+    end
+
+    if curLevel >= 5 then
+        local epicPlus = (tierTotals[3] or 0) + (tierTotals[4] or 0) + (tierTotals[5] or 0)
+        if epicPlus < 8 then
+            return 20000000
+        end
+        if refreshIn <= 180 then
+            if coins >= 350000000 then return 500000000 end
+            if (tierTotals[4] or 0) + (tierTotals[5] or 0) < 8 then return 150000000 end
+        end
+    elseif curLevel == 4 and refreshIn <= 120 then
+        return 20000000
+    end
+    return 0
+end
+
+function DuckkEvent.Upgrades.Step(plot, curLevel: number, nextLevelPrice: number?)
+    if not Config.AutoUpgrades or not plot or not Modules.UpgradesTypes or not Modules.EventUpgradeCmds then return end
     local now = os.clock()
-    if (now - (Runtime.Cache.LastUpgradesStepAt or 0)) < 1.5 then return end
+    if (now - (Runtime.Cache.LastUpgradesStepAt or 0)) < 1.0 then return end
     Runtime.Cache.LastUpgradesStepAt = now
 
-    local machineBtn = Modules.UpgradesTypes.BUTTON or "UpgradeMachine"
-    if not Modules.PumpkinButtonsUtil.Owned(buttons, machineBtn) then return end
-
-    local tokens = GetCurrency((PT and PT.TOKENS) or "PumpkinTokens")
-    Runtime.Stats.Tokens = tokens
-    if tokens <= 0 then return end
     if Runtime.Cache.AllUpgradesMaxed and (now - (Runtime.Cache.AllUpgradesMaxedAt or 0)) < 15.0 then return end
 
-    local weights = tycoonComplete and ENDGAME_UPGRADE_WEIGHTS or RUSH_UPGRADE_WEIGHTS
-    for _ = 1, 15 do
+    local maxLvl = DuckkEvent.Levels.GetMaxLevel()
+    local weights = (curLevel >= maxLvl) and ENDGAME_UPGRADE_WEIGHTS or RUSH_UPGRADE_WEIGHTS
+
+    for _ = 1, 8 do
         if not IsRunning() then break end
-        tokens = GetCurrency((PT and PT.TOKENS) or "PumpkinTokens")
-        Runtime.Stats.Tokens = tokens
-        if tokens <= 0 then break end
+        local coins = GetCurrency(COIN_ID)
+        Runtime.Stats.Coins = coins
+        if coins <= 0 then break end
 
         local offers = {}
-        for _, key in ipairs(ALL_UPGRADE_TRACKS) do
-            local off = DuckkEvent.Tokens.NextTrackOffer(key, weights)
+        for _, key in ipairs(UPGRADE_TRACKS) do
+            local off = DuckkEvent.Upgrades.NextTrackOffer(key, weights)
             if off then table.insert(offers, off) end
         end
         if #offers == 0 then
@@ -4915,15 +3692,23 @@ function DuckkEvent.Tokens.Step(plot, buttons, tycoonComplete)
             return a.cost < b.cost
         end)
 
-        -- Buy best ROI offer if affordable, or any secondary offer whose raw cost <= 35% of the blocked best ROI offer
+        local decorReserve = DuckkEvent.Upgrades.ComputeDecorReserve(plot, curLevel, coins)
+        local spendable = math.max(0, coins - decorReserve)
+
+        -- Hold coins for next Store Level when >= 55% there (except tiny <= min(15k, 8% of level price) upgrades)
+        if nextLevelPrice and curLevel < maxLvl and coins >= (nextLevelPrice * 0.55) then
+            local tinyFloor = math.min(15000, math.floor(nextLevelPrice * 0.08))
+            spendable = math.min(spendable, math.max(tinyFloor, coins - nextLevelPrice))
+        end
+
         local best = offers[1]
         local pick = nil
-        if tokens >= best.cost then
+        if spendable >= best.cost then
             pick = best
         else
             for i = 2, #offers do
                 local alt = offers[i]
-                if tokens >= alt.cost and alt.cost <= (best.cost * 0.35) then
+                if spendable >= alt.cost and (alt.cost <= 15000 or alt.cost <= (best.cost * 0.35)) then
                     pick = alt
                     break
                 end
@@ -4931,181 +3716,945 @@ function DuckkEvent.Tokens.Step(plot, buttons, tycoonComplete)
         end
         if not pick then break end
 
-        local ok, res = pcall(plot.Invoke, plot, NET.UpgradeBuy, pick.track)
-        if not ok or res == false then break end
-        Log("INFO", "[DuckkEvent] Token Upgrade [%s -> T%d] (%s Tokens)", pick.track, pick.nextTier, tostring(pick.cost))
-        task.wait(0.04)
+        local purchased = false
+        if not Runtime.Cache.UpgradeNeedsPad then
+            local okP, resP, errP = callWithSavedIdentity(Modules.EventUpgradeCmds.Purchase, pick.upgId)
+            if okP and resP == true then
+                purchased = true
+            elseif type(errP) == "string" and (string.find(string.lower(errP), "far") or string.find(string.lower(errP), "machine")) then
+                Runtime.Cache.UpgradeNeedsPad = true
+            end
+        end
+
+        if not purchased and Runtime.Cache.UpgradeNeedsPad then
+            WithPlotMachinePad(plot, (Modules.UpgradesTypes.MACHINE or "MysteryStoreUpgradeMachine"), function()
+                local ok2, res2 = callWithSavedIdentity(Modules.EventUpgradeCmds.Purchase, pick.upgId)
+                purchased = (ok2 and res2 == true)
+            end, "MysteryStoreUpgradeMachine")
+        end
+
+        if not purchased then break end
+        Runtime.Helpers.RecordCoinsSpent(pick.cost)
+        Log("INFO", "[DuckkEvent] Upgrade Register [%s -> T%d] (%s Store Coins)",
+            pick.track, pick.nextTier, Runtime.Helpers.FormatCommas(pick.cost))
+        task.wait(0.06)
     end
 end
 
 -- ============================================================================
--- 9. DUCKK BOOSTS, 2H BULK HOT COCOA, FLANNEL GIFTS & EVENT PASS
+-- 7. DECOR MERCHANT 10-MIN SNIPER & AUTO PLINTH OPTIMIZER (+300% CAP)
 -- ============================================================================
-local function GetBoostTimerSeconds(boostId)
+function DuckkEvent.Decor.GetTier(itemId: string): number
+    if Modules.DecorTypes and type(Modules.DecorTypes.Piece) == "function" then
+        local p = Modules.DecorTypes.Piece(itemId)
+        if type(p) == "table" and type(p.Tier) == "number" then return p.Tier end
+    end
+    if Modules.MysteryMerchantUtil and type(Modules.MysteryMerchantUtil.TierOf) == "function" then
+        local t = Modules.MysteryMerchantUtil.TierOf(itemId)
+        if type(t) == "number" then return t end
+    end
+    return 0
+end
+
+function DuckkEvent.Decor.ScanOwned(plot)
+    local curLevel = DuckkEvent.Levels.GetLevel(plot)
+    local plinthCount = (Modules.DecorTypes and Modules.DecorTypes.PlinthCount and Modules.DecorTypes.PlinthCount(curLevel))
+        or (3 + math.max(1, curLevel))
+
+    local placedMap: { [number]: string } = {}
+    local placedCount = 0
+    local tierTotals = { 0, 0, 0, 0, 0 }
+
+    local rawPlinths = plot and Runtime.Helpers.GetPlotSave(plot, VAR.Plinths)
+    if type(rawPlinths) == "table" then
+        for k, id in pairs(rawPlinths) do
+            local slotIdx = tonumber(k)
+            if slotIdx and slotIdx >= 1 and slotIdx <= plinthCount and type(id) == "string" then
+                local t = DuckkEvent.Decor.GetTier(id)
+                if t >= 1 then
+                    placedMap[slotIdx] = id
+                    placedCount = placedCount + 1
+                    tierTotals[t] = (tierTotals[t] or 0) + 1
+                end
+            end
+        end
+    end
+
+    local invList = {}
+    local invMisc = Runtime.Helpers.GetSaveInventory("Misc")
+    if type(invMisc) == "table" then
+        for uid, d in pairs(invMisc) do
+            if type(d) == "table" and type(d.id) == "string" and d._lk ~= true then
+                local t = DuckkEvent.Decor.GetTier(d.id)
+                if t >= 1 then
+                    local amt = math.max(1, math.floor(tonumber(d._am) or 1))
+                    tierTotals[t] = (tierTotals[t] or 0) + amt
+                    table.insert(invList, {
+                        uid = tostring(uid),
+                        id = d.id,
+                        tier = t,
+                        amt = amt,
+                    })
+                end
+            end
+        end
+    end
+    table.sort(invList, function(a, b)
+        if a.tier ~= b.tier then return a.tier > b.tier end
+        return a.id < b.id
+    end)
+
+    local decorPct = 0
+    if Modules.MysteryDecorUtil and type(Modules.MysteryDecorUtil.TierValues) == "function" then
+        local okV, vals = pcall(Modules.MysteryDecorUtil.TierValues)
+        if okV and type(vals) == "table" then
+            for _, id in pairs(placedMap) do
+                local t = DuckkEvent.Decor.GetTier(id)
+                decorPct = decorPct + (tonumber(vals[t]) or 0)
+            end
+        end
+    end
+
+    Runtime.Stats.DecorPlacedCount = placedCount
+    Runtime.Stats.DecorMaxPlinths = plinthCount
+    Runtime.Stats.DecorRarityPct = decorPct
+    return placedMap, invList, tierTotals, plinthCount, decorPct
+end
+
+function DuckkEvent.Decor.WantsTier(tier: number, tierTotals: { [number]: number }, curLevel: number): boolean
+    if tier < 1 then return false end
+    local maxPlinthsEver = 8
+    local countAtOrAbove = 0
+    for t = tier, 5 do
+        countAtOrAbove = countAtOrAbove + (tierTotals[t] or 0)
+    end
+    if countAtOrAbove >= maxPlinthsEver then
+        return false
+    end
+    -- Always want Mythical (5), Legendary (4), Epic (3) until 8 plinths are covered by >= that tier
+    if tier >= 3 then
+        return true
+    end
+    -- Rare (2) or Basic (1) only early if unlocked plinths are not even full yet
+    local curPlinths = 3 + math.max(1, curLevel)
+    local totalAll = 0
+    for t = 1, 5 do totalAll = totalAll + (tierTotals[t] or 0) end
+    return totalAll < curPlinths
+end
+
+function DuckkEvent.Decor.TryReadLiveSenvOffers()
+    local merchantId = (Modules.MysteryMerchantUtil and Modules.MysteryMerchantUtil.MERCHANT) or "MysteryStoreDecorMerchant"
+    local cachedTbl = Runtime.Cache.DecorMerchantSenvRef
+    if type(cachedTbl) == "table" and type(cachedTbl[merchantId]) == "table" then
+        return cachedTbl[merchantId]
+    end
+    if Runtime.Cache.DecorMerchantGcScanned then return nil end
+    Runtime.Cache.DecorMerchantGcScanned = true
+
+    local g = getfenv() :: any
+    if type(g.getgc) ~= "function" or type(g.getupvalues) ~= "function" then return nil end
+    local ps = LocalPlayer and LocalPlayer:FindFirstChild("PlayerScripts")
+    local msScript = ps and ps:FindFirstChild("Scripts")
+        and ps.Scripts:FindFirstChild("Game")
+        and ps.Scripts.Game:FindFirstChild("Machines")
+        and ps.Scripts.Game.Machines:FindFirstChild("Merchants")
+    if not msScript then return nil end
+
+    pcall(function()
+        for _, fn in ipairs(g.getgc(false)) do
+            if type(fn) == "function" then
+                local okE, fenv = pcall(getfenv, fn)
+                if okE and type(fenv) == "table" and fenv.script == msScript then
+                    local okU, uvs = pcall(g.getupvalues, fn)
+                    if okU and type(uvs) == "table" then
+                        for _, uv in pairs(uvs) do
+                            if type(uv) == "table" and type(uv[merchantId]) == "table" and uv[merchantId].Seed ~= nil then
+                                Runtime.Cache.DecorMerchantSenvRef = uv
+                                return
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end)
+    return Runtime.Cache.DecorMerchantSenvRef and Runtime.Cache.DecorMerchantSenvRef[merchantId] or nil
+end
+
+function DuckkEvent.Decor.GetLiveMerchantOffers(curLevel: number)
+    local mUtil = Modules.MysteryMerchantUtil
+    if not mUtil or not mUtil.Cycle then return {}, nil end
+    local nowSrv = Workspace:GetServerTimeNow()
+    local expectedSeed = mUtil.Cycle(nowSrv)
+
+    local rawState = Runtime.Cache.DecorMerchantOfferCache
+    if not rawState or rawState.Seed ~= expectedSeed then
+        local senvState = DuckkEvent.Decor.TryReadLiveSenvOffers()
+        if type(senvState) == "table" and senvState.Seed == expectedSeed then
+            rawState = senvState
+            Runtime.Cache.DecorMerchantOfferCache = senvState
+        elseif Modules.Network and type(Modules.Network.Invoke) == "function" and Runtime.Cache.DecorMerchantFetchedSeed ~= expectedSeed then
+            Runtime.Cache.DecorMerchantFetchedSeed = expectedSeed
+            local mName = mUtil.MERCHANT or "MysteryStoreDecorMerchant"
+            local okM, allOffers = pcall(Modules.Network.Invoke, "Merchant_GetOffers")
+            local mData = (okM and type(allOffers) == "table") and allOffers[mName] or nil
+            if type(mData) == "table" and type(mData.Offers) == "table" then
+                rawState = mData
+                Runtime.Cache.DecorMerchantOfferCache = mData
+            end
+        end
+    end
+
+    local discount = 1
+    if Modules.MasteryCmds and type(Modules.MasteryCmds.GetPerkPower) == "function" then
+        local okP, perk = callWithSavedIdentity(Modules.MasteryCmds.GetPerkPower, "Economy", "CheaperMerchants")
+        if okP and type(perk) == "number" and perk > 0 and perk < 100 then
+            discount = 1 - (perk / 100)
+        end
+    end
+
+    local list = {}
+    if type(rawState) == "table" and rawState.Seed == expectedSeed and type(rawState.Offers) == "table" then
+        for slotKey, off in pairs(rawState.Offers) do
+            local slotNum = tonumber(slotKey)
+            local itemD = type(off) == "table" and off.ItemData and off.ItemData.data
+            local priceD = type(off) == "table" and off.PriceData and off.PriceData.data
+            local stock = type(off) == "table" and (tonumber(off.Stock) or 0) or 0
+            local idStr = itemD and tostring(itemD.id or "") or ""
+            local tier = DuckkEvent.Decor.GetTier(idStr)
+            local rawPrice = (priceD and tonumber(priceD._am)) or (tier >= 1 and mUtil.Price and mUtil.Price(tier)) or 0
+            if slotNum and tier >= 1 and stock > 0 and rawPrice > 0 then
+                table.insert(list, {
+                    slot = slotNum,
+                    id = idStr,
+                    tier = tier,
+                    price = math.max(1, math.ceil(rawPrice * discount)),
+                    stock = stock,
+                    offerRef = off,
+                })
+            end
+        end
+    elseif mUtil.Shelf then
+        local okS, shelf = pcall(mUtil.Shelf, expectedSeed, curLevel)
+        if okS and type(shelf) == "table" then
+            for idx, entry in ipairs(shelf) do
+                if type(entry) == "table" and type(entry.id) == "string" and (tonumber(entry.tier) or 0) >= 1 then
+                    local rawPrice = tonumber(entry.price) or 0
+                    table.insert(list, {
+                        slot = idx,
+                        id = entry.id,
+                        tier = entry.tier,
+                        price = math.max(1, math.ceil(rawPrice * discount)),
+                        stock = 1,
+                        offerRef = nil,
+                    })
+                end
+            end
+        end
+    end
+
+    table.sort(list, function(a, b)
+        if a.tier ~= b.tier then return a.tier > b.tier end
+        return a.slot < b.slot
+    end)
+    return list, expectedSeed
+end
+
+function DuckkEvent.Decor.StepMerchant(plot, curLevel: number)
+    if not Config.AutoBuyDecorMerchant or not plot or not Modules.Network or not Modules.MysteryMerchantUtil then return end
+    local now = os.clock()
+    if (now - (Runtime.Cache.LastDecorBuyAt or 0)) < 2.5 or (now - (Runtime.Cache.LastDecorBuyFailAt or 0)) < 8.0 then
+        return
+    end
+    Runtime.Cache.LastDecorBuyAt = now
+
+    local _, _, tierTotals = DuckkEvent.Decor.ScanOwned(plot)
+    if (tierTotals[5] or 0) >= 8 then return end
+
+    local offers, seed = DuckkEvent.Decor.GetLiveMerchantOffers(curLevel)
+    if not seed or #offers == 0 then return end
+
+    local merchantId = Modules.MysteryMerchantUtil.MERCHANT or "MysteryStoreDecorMerchant"
+    Runtime.Cache.BoughtDecorSlots = Runtime.Cache.BoughtDecorSlots or {}
+    if Runtime.Cache.BoughtDecorSeed ~= seed then
+        Runtime.Cache.BoughtDecorSeed = seed
+        table.clear(Runtime.Cache.BoughtDecorSlots)
+    end
+
+    local coins = GetCurrency(COIN_ID)
+    for _, off in ipairs(offers) do
+        if not IsRunning() then break end
+        if not Runtime.Cache.BoughtDecorSlots[off.slot] and DuckkEvent.Decor.WantsTier(off.tier, tierTotals, curLevel) then
+            local allowBudget = (off.tier >= 3 and coins >= off.price)
+                or (off.tier < 3 and coins >= off.price and off.price <= (coins * 0.15))
+            if allowBudget then
+                local qtyToBuy = math.min(off.stock, 8)
+                for _ = 1, qtyToBuy do
+                    if not DuckkEvent.Decor.WantsTier(off.tier, tierTotals, curLevel) then break end
+                    coins = GetCurrency(COIN_ID)
+                    if coins < off.price then break end
+
+                    local okB, resB = pcall(Modules.Network.Invoke, "Merchant_RequestPurchase", merchantId, off.slot, false, seed)
+                    if okB and resB == true then
+                        Runtime.Helpers.RecordCoinsSpent(off.price)
+                        Runtime.Stats.DecorBought = (Runtime.Stats.DecorBought or 0) + 1
+                        tierTotals[off.tier] = (tierTotals[off.tier] or 0) + 1
+                        if off.offerRef and type(off.offerRef.Stock) == "number" then
+                            off.offerRef.Stock = math.max(0, off.offerRef.Stock - 1)
+                        end
+                        Log("INFO", "[DuckkEvent] Bought Decor [%s] (Tier %d, %s Coins)",
+                            off.id, off.tier, Runtime.Helpers.FormatCommas(off.price))
+                        task.wait(0.10)
+                    else
+                        Runtime.Cache.BoughtDecorSlots[off.slot] = true
+                        Runtime.Cache.LastDecorBuyFailAt = os.clock()
+                        break
+                    end
+                end
+            end
+        end
+    end
+end
+
+function DuckkEvent.Decor.StepPlinths(plot)
+    if not Config.AutoPlaceDecor or not plot then return end
+    local now = os.clock()
+    if (now - (Runtime.Cache.LastDecorPlaceAt or 0)) < 1.5 then return end
+    Runtime.Cache.LastDecorPlaceAt = now
+
+    local placedMap, invList, _, plinthCount = DuckkEvent.Decor.ScanOwned(plot)
+    if #invList == 0 then return end
+
+    -- 1. Fill any empty unlocked plinth first with highest-tier inventory Decor
+    local invIdx = 1
+    local function popBestInv()
+        while invIdx <= #invList do
+            local item = invList[invIdx]
+            if item.amt > 0 then
+                item.amt = item.amt - 1
+                return item
+            end
+            invIdx = invIdx + 1
+        end
+        return nil
+    end
+
+    local changed = false
+    for slot = 1, plinthCount do
+        if placedMap[slot] == nil then
+            local best = popBestInv()
+            if not best then break end
+            local okP, resP = pcall(plot.Invoke, plot, NET.PlaceDecor, slot, best.id)
+            if okP and resP == true then
+                placedMap[slot] = best.id
+                changed = true
+                Log("INFO", "[DuckkEvent] Placed Decor [%s] -> Plinth #%d", best.id, slot)
+                task.wait(0.08)
+            end
+        end
+    end
+
+    -- 2. Upgrade any occupied plinth that holds a strictly weaker Decor than our best remaining inventory Decor
+    while invIdx <= #invList do
+        local best = invList[invIdx]
+        if best.amt <= 0 then
+            invIdx = invIdx + 1
+        else
+            local weakestSlot, weakestTier = nil, 99
+            for slot = 1, plinthCount do
+                local curId = placedMap[slot]
+                if curId then
+                    local t = DuckkEvent.Decor.GetTier(curId)
+                    if t < weakestTier then
+                        weakestTier = t
+                        weakestSlot = slot
+                    end
+                end
+            end
+            if not weakestSlot or weakestTier >= best.tier then
+                break
+            end
+            best.amt = best.amt - 1
+            local okRem, resRem = pcall(plot.Invoke, plot, NET.PlaceDecor, weakestSlot, nil)
+            if okRem and resRem == true then
+                task.wait(0.06)
+                local okPut, resPut = pcall(plot.Invoke, plot, NET.PlaceDecor, weakestSlot, best.id)
+                if okPut and resPut == true then
+                    placedMap[weakestSlot] = best.id
+                    changed = true
+                    Log("INFO", "[DuckkEvent] Swapped Plinth #%d -> [%s] (T%d -> T%d)",
+                        weakestSlot, best.id, weakestTier, best.tier)
+                    task.wait(0.08)
+                end
+            else
+                break
+            end
+        end
+    end
+
+    if changed then
+        Runtime.Helpers.InvalidatePlotSave(plot, VAR.Plinths)
+        DuckkEvent.Decor.ScanOwned(plot)
+    end
+end
+
+-- ============================================================================
+-- 8. MAX-PROFIT BOX COMBINER, BOOTH LOCKS, ANTI-LEAK RECALL & JIT STOCK PAD
+-- ============================================================================
+function DuckkEvent.Boxes.GetBestStatPetAnchor()
+    local invPets = Runtime.Helpers.GetSaveInventory("Pet")
+    local bestUid: string? = nil
+    local bestDmg = 1
+    local bestId = "None"
+
+    if type(invPets) == "table" then
+        local petsDir = Modules.Directory and Modules.Directory.Pets
+        for uid, d in pairs(invPets) do
+            if type(d) == "table" and type(d.id) == "string" then
+                local baseDmg = ROSTER_SLOT_DAMAGE[d.id]
+                if baseDmg then
+                    local pd = SafeDirLookup(petsDir, d.id)
+                    if not Runtime.Helpers.GetChaseCategory(d.id, pd) then
+                        local mult = 1.0
+                        local ptVal = tonumber(d.pt) or 0
+                        if ptVal == 1 then
+                            mult = 1.5
+                        elseif ptVal == 2 then
+                            mult = 2.0
+                        end
+                        if d.sh == true then
+                            mult = mult * 1.75
+                        end
+                        local dmg = math.ceil(baseDmg * mult - 1e-6)
+                        if dmg > bestDmg then
+                            bestDmg = dmg
+                            bestUid = tostring(uid)
+                            bestId = d.id
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    Runtime.Stats.BestStatPetDmg = bestDmg
+    Runtime.Stats.BestStatPetId = bestId
+    return bestUid, bestDmg, bestId
+end
+
+function DuckkEvent.Boxes.GetBoxRung(boxId: string): number?
+    if type(boxId) ~= "string" then return nil end
+    if Modules.BoxesTypes and type(Modules.BoxesTypes.Index) == "function" then
+        local idx = Modules.BoxesTypes.Index(boxId)
+        if type(idx) == "number" then return idx end
+    end
+    local n = tonumber(string.match(boxId, "^MysteryStore Box (%d+)$"))
+    if n and n >= 1 and n <= 5 then return n end
+    return nil
+end
+
+function DuckkEvent.Boxes.ScanState(plot)
+    local invCounts = { 0, 0, 0, 0, 0 }
+    local invStacks: { [number]: { { uid: string, amt: number } } } = { {}, {}, {}, {}, {} }
+
+    local invLootbox = Runtime.Helpers.GetSaveInventory("Lootbox")
+    if type(invLootbox) == "table" then
+        for uid, d in pairs(invLootbox) do
+            if type(d) == "table" and type(d.id) == "string" then
+                local r = DuckkEvent.Boxes.GetBoxRung(d.id)
+                if r and r >= 1 and r <= 5 then
+                    local amt = math.max(1, math.floor(tonumber(d._am) or 1))
+                    invCounts[r] = invCounts[r] + amt
+                    table.insert(invStacks[r], { uid = tostring(uid), amt = amt })
+                end
+            end
+        end
+    end
+    for r = 1, 5 do
+        table.sort(invStacks[r], function(a, b) return a.amt > b.amt end)
+    end
+
+    local boothCounts = { 0, 0, 0, 0, 0 }
+    local boothEntries = {}
+    local totalBooth = 0
+    local rawBooth = plot and Runtime.Helpers.GetPlotSave(plot, VAR.Booth)
+    if type(rawBooth) == "table" then
+        for k, entry in pairs(rawBooth) do
+            local slotIdx = tonumber(k)
+            if slotIdx and type(entry) == "table" and type(entry.Id) == "string" then
+                local r = DuckkEvent.Boxes.GetBoxRung(entry.Id)
+                if r and r >= 1 and r <= 5 then
+                    boothCounts[r] = boothCounts[r] + 1
+                    totalBooth = totalBooth + 1
+                    table.insert(boothEntries, {
+                        slot = slotIdx,
+                        rung = r,
+                        id = entry.Id,
+                        uid = tostring(entry.Uid or ""),
+                    })
+                end
+            end
+        end
+    end
+
+    local boothBase = (Modules.UpgradesTypes and Modules.UpgradesTypes.BoothBase and Modules.UpgradesTypes.BoothBase()) or 6
+    local boothBonus = (Modules.MysteryUpgradesUtil and Modules.MysteryUpgradesUtil.Power and Modules.MysteryUpgradesUtil.Power(LocalPlayer, "BoothSlots")) or 0
+    local maxSlots = math.clamp(boothBase + math.floor(tonumber(boothBonus) or 0), boothBase, 12)
+
+    local statsTbl = plot and Runtime.Helpers.GetPlotSave(plot, VAR.Stats)
+    local sales = (type(statsTbl) == "table" and tonumber(statsTbl.Sales)) or 0
+
+    Runtime.Stats.BoxCounts = invCounts
+    Runtime.Stats.BoothBoxCounts = boothCounts
+    Runtime.Stats.BoothCount = totalBooth
+    Runtime.Stats.BoothMax = maxSlots
+    Runtime.Stats.TotalSales = sales
+
+    return invCounts, invStacks, boothCounts, boothEntries, totalBooth, maxSlots, sales
+end
+
+function DuckkEvent.Boxes.ResolveEffectiveStrategy(): string
+    local baseStrat = string.upper(tostring(Config.Strategy or "CELEBRITY_BOX5_FIRST"))
+    if baseStrat ~= "TITANIC_FIRST" and baseStrat ~= "MAX_HUGE" then
+        baseStrat = "CELEBRITY_BOX5_FIRST"
+    end
+
+    if Config.AutoPivotOnSoldOut == true and baseStrat ~= "MAX_HUGE" then
+        local gargSold = (Workspace:GetAttribute("MysteryStoreSoldOut_GargStore") == true)
+            or (LocalPlayer:GetAttribute("MysteryStoreLimit_GargStore") == true)
+        local titanicSold = (Workspace:GetAttribute("MysteryStoreSoldOut_TitanicStore") == true)
+            or (LocalPlayer:GetAttribute("MysteryStoreLimit_TitanicStore") == true)
+        local hugeSold = (Workspace:GetAttribute("MysteryStoreSoldOut_HugeStore") == true)
+            or (LocalPlayer:GetAttribute("MysteryStoreLimit_HugeStore") == true)
+        if gargSold and titanicSold and not hugeSold then
+            baseStrat = "MAX_HUGE"
+        end
+    end
+
+    Runtime.Stats.EffectiveStrategy = baseStrat
+    return baseStrat
+end
+
+function DuckkEvent.Booth.GetActiveDemand(plot)
+    ResolveEventCmdsSubmodules()
+    local wantedCounts = { 0, 0, 0, 0, 0 }
+    local basketCounts = { 0, 0, 0, 0, 0 }
+
+    -- 1. Active Celebrity Order basket (60s window)
+    if Config.AutoCelebrityOrder ~= false and Modules.MysteryOrderUtil and type(Modules.MysteryOrderUtil.State) == "function" then
+        local okO, ordState = pcall(Modules.MysteryOrderUtil.State)
+        if okO and type(ordState) == "table" and ordState.active == true then
+            local rawBasket = LocalPlayer:GetAttribute("MysteryStoreOrderBasket")
+            local decoded = (type(rawBasket) == "string" and Modules.MysteryOrderUtil.Decode)
+                and Modules.MysteryOrderUtil.Decode(rawBasket) or nil
+            if type(decoded) == "table" then
+                for _, r in ipairs(decoded) do
+                    if type(r) == "number" and r >= 1 and r <= 5 then
+                        basketCounts[r] = basketCounts[r] + 1
+                        wantedCounts[r] = wantedCounts[r] + 1
+                    end
+                end
+            end
+        end
+    end
+
+    -- 2. Incoming / waiting customers on our plot lane
+    local sched = Modules.MysteryScheduleUtil
+    if MS_Panel and type(MS_Panel.Incoming) == "function" then
+        local okI, incoming = pcall(MS_Panel.Incoming)
+        if okI and type(incoming) == "table" then
+            local laneWants = { 0, 0, 0, 0, 0 }
+            for _, cust in ipairs(incoming) do
+                if type(cust) == "table" and type(cust.Tier) == "number" then
+                    local r = (sched and sched.WantRung and sched.WantRung(cust.Tier, cust.Want))
+                        or (cust.Tier >= 3 and cust.Tier or nil)
+                    if type(r) == "number" and r >= 2 and r <= 5 then
+                        laneWants[r] = laneWants[r] + 1
+                    end
+                end
+            end
+            for r = 2, 5 do
+                if laneWants[r] > wantedCounts[r] then
+                    wantedCounts[r] = laneWants[r]
+                end
+            end
+        end
+    end
+
+    -- 3. Fallback Booth.WantedRungs(plot)
+    if plot and MS_Booth and type(MS_Booth.WantedRungs) == "function" then
+        local okW, map = pcall(MS_Booth.WantedRungs, plot)
+        if okW and type(map) == "table" then
+            for r, flagOn in pairs(map) do
+                local rn = tonumber(r)
+                if flagOn == true and rn and rn >= 2 and rn <= 5 and wantedCounts[rn] < 1 then
+                    wantedCounts[rn] = 1
+                end
+            end
+        end
+    end
+
+    return wantedCounts, basketCounts
+end
+
+function DuckkEvent.Boxes.GetRatio(rung: number): number
+    if Modules.MysteryCombineUtil and type(Modules.MysteryCombineUtil.Ratio) == "function" then
+        local ok, r = pcall(Modules.MysteryCombineUtil.Ratio, rung)
+        if ok and type(r) == "number" and r >= 2 then return math.floor(r) end
+    end
+    return 5
+end
+
+function DuckkEvent.Boxes.InvokeMerge(plot, uid: string, sets: number): boolean
+    if sets <= 0 then return false end
+    sets = math.min(sets, 1000)
+    if not Runtime.Cache.CombineNeedsPad then
+        local ok, res, why = pcall(plot.Invoke, plot, NET.CombineBoxes, uid, sets)
+        if ok and res == true then
+            return true
+        elseif type(why) == "string" and (string.find(string.lower(why), "far") or string.find(string.lower(why), "machine")) then
+            Runtime.Cache.CombineNeedsPad = true
+        else
+            return false
+        end
+    end
+    local merged = false
+    WithPlotMachinePad(plot, "MysteryStoreCombineMachine", function()
+        local ok2, res2 = pcall(plot.Invoke, plot, NET.CombineBoxes, uid, sets)
+        merged = (ok2 and res2 == true)
+    end, "MysteryStoreCombineMachine")
+    return merged
+end
+
+function DuckkEvent.Boxes.StepCombine(plot)
+    if not Config.AutoCombine or not plot then return end
+    local now = os.clock()
+    if (now - (Runtime.Cache.LastCombineStepAt or 0)) < 0.45 then return end
+    Runtime.Cache.LastCombineStepAt = now
+
+    local _, bestStatDmg = DuckkEvent.Boxes.GetBestStatPetAnchor()
+    local invCounts, invStacks, boothCounts, _, totalBooth, _, sales = DuckkEvent.Boxes.ScanState(plot)
+    local mode = DuckkEvent.Boxes.ResolveEffectiveStrategy()
+    local _, basketCounts = DuckkEvent.Booth.GetActiveDemand(plot)
+
+    local bootstrapHoldOne = (sales < 1 and totalBooth == 0 and bestStatDmg <= 1)
+
+    for r = 1, 4 do
+        if not IsRunning() then break end
+        if mode == "MAX_HUGE" and r >= 3 then
+            break
+        end
+
+        local ratio = DuckkEvent.Boxes.GetRatio(r)
+        local keepInRung = basketCounts[r] or 0
+        if r == 1 and bootstrapHoldOne then
+            keepInRung = math.max(keepInRung, 1)
+        elseif r == 4 then
+            local total5 = (invCounts[5] or 0) + (boothCounts[5] or 0)
+            if mode == "TITANIC_FIRST" then
+                local buf5 = math.max(1, math.floor(tonumber(Config.TitanicFirstBox5Buffer) or 2))
+                if total5 >= buf5 then
+                    break
+                end
+            else
+                -- CELEBRITY_BOX5_FIRST: fill Box 5 up to TargetBox5Buffer first, then keep Box4OverflowKeep for Big Spenders
+                local target5 = math.max(1, math.floor(tonumber(Config.TargetBox5Buffer) or 4))
+                if total5 >= target5 then
+                    local overflowKeep4 = math.max(0, math.floor(tonumber(Config.Box4OverflowKeep) or 2))
+                    keepInRung = math.max(keepInRung, math.max(0, overflowKeep4 - (boothCounts[4] or 0)))
+                end
+            end
+        end
+
+        local mergeableTotal = math.max(0, (invCounts[r] or 0) - keepInRung)
+        local maxSetsWanted = math.floor(mergeableTotal / ratio)
+        if r == 4 then
+            local total5 = (invCounts[5] or 0) + (boothCounts[5] or 0)
+            local target5 = (mode == "TITANIC_FIRST")
+                and math.max(1, math.floor(tonumber(Config.TitanicFirstBox5Buffer) or 2))
+                or math.max(1, math.floor(tonumber(Config.TargetBox5Buffer) or 4))
+            if total5 < target5 then
+                -- Even if we have more Box 4, cap initial rush or let surplus respect overflowKeep4
+                local deficit5 = target5 - total5
+                local overflowKeep4 = (mode == "TITANIC_FIRST") and 999999 or math.max(0, math.floor(tonumber(Config.Box4OverflowKeep) or 2))
+                local afterDeficitAvail4 = mergeableTotal - (deficit5 * ratio)
+                local extraSets = (afterDeficitAvail4 > overflowKeep4) and math.floor((afterDeficitAvail4 - overflowKeep4) / ratio) or 0
+                maxSetsWanted = math.min(maxSetsWanted, deficit5 + extraSets)
+            end
+        end
+
+        if maxSetsWanted >= 1 then
+            local mergedAny = false
+            for _, st in ipairs(invStacks[r]) do
+                if maxSetsWanted <= 0 then break end
+                local stSets = math.min(maxSetsWanted, math.floor(st.amt / ratio))
+                if stSets >= 1 then
+                    if DuckkEvent.Boxes.InvokeMerge(plot, st.uid, stSets) then
+                        maxSetsWanted = maxSetsWanted - stSets
+                        Runtime.Stats.BoxesCombined = (Runtime.Stats.BoxesCombined or 0) + stSets
+                        mergedAny = true
+                        Log("INFO", "[DuckkEvent] Combined %dx Box %d -> %dx Box %d (%s)",
+                            stSets * ratio, r, stSets, r + 1, mode)
+                        task.wait(0.06)
+                    else
+                        break
+                    end
+                end
+            end
+            if mergedAny then
+                invCounts, invStacks, boothCounts, _, totalBooth, _, sales = DuckkEvent.Boxes.ScanState(plot)
+            end
+        end
+    end
+end
+
+function DuckkEvent.Booth.ReadBoxLocks()
+    if MS_Cmds and type(MS_Cmds.Instance) == "function" then
+        local okI, inst = pcall(MS_Cmds.Instance)
+        if okI and inst and type(inst.GetSavedValue) == "function" then
+            local okV, locks = pcall(inst.GetSavedValue, inst, "BoxLocks")
+            if okV and type(locks) == "table" then return locks end
+        end
+    end
+    local saveData = Runtime.Helpers.GetSaveData()
+    local iv = saveData and saveData.InstanceVars and saveData.InstanceVars.MysteryStore
+    if type(iv) == "table" and type(iv.BoxLocks) == "table" then
+        return iv.BoxLocks
+    end
+    return {}
+end
+
+function DuckkEvent.Booth.IsBoxLocked(locksTbl, rung: number): boolean
+    if rung < 2 then return false end
+    if MS and type(MS.BoxLocked) == "function" then
+        local ok, res = pcall(MS.BoxLocked, locksTbl, rung)
+        if ok and type(res) == "boolean" then return res end
+    end
+    local v = type(locksTbl) == "table" and locksTbl[tostring(rung)] or nil
+    if v == nil then return rung >= 3 end
+    return v == true
+end
+
+function DuckkEvent.Booth.FindStockPad(plot): BasePart?
+    if not plot then return nil end
+    local okM, model = pcall(plot.GetModel, plot)
+    if not okM or not model then return nil end
+    local sp = model:FindFirstChild("StockPad")
+    if sp and sp:IsA("BasePart") then return sp end
+    return nil
+end
+
+function DuckkEvent.Booth.Step(plot)
+    if not plot then
+        Runtime.Cache.WantStandOnStockPad = false
+        return
+    end
+
+    local _, bestStatDmg = DuckkEvent.Boxes.GetBestStatPetAnchor()
+    local invCounts, _, boothCounts, boothEntries, totalBooth, maxSlots, sales = DuckkEvent.Boxes.ScanState(plot)
+    local mode = DuckkEvent.Boxes.ResolveEffectiveStrategy()
+    local wantedCounts, basketCounts = DuckkEvent.Booth.GetActiveDemand(plot)
+
+    local total5 = (invCounts[5] or 0) + (boothCounts[5] or 0)
+    local minBox5Before4 = math.max(0, math.floor(tonumber(Config.MinBox5BeforeBox4) or 1))
+    local allowBox4 = (mode ~= "CELEBRITY_BOX5_FIRST") or (total5 >= minBox5Before4) or ((basketCounts[4] or 0) > 0)
+
+    local desiredLocks: { [number]: boolean } = {
+        [2] = (basketCounts[2] or 0) <= 0,
+        [3] = (mode ~= "MAX_HUGE") and ((basketCounts[3] or 0) <= 0),
+        [4] = not allowBox4,
+        [5] = false,
+    }
+
+    -- 1. Sync BoxLocks (BX_Hold)
+    local now = os.clock()
+    local curLocks = DuckkEvent.Booth.ReadBoxLocks()
+    if (now - (Runtime.Cache.LastLockSyncAt or 0)) >= 0.8 then
+        for r = 2, 5 do
+            local wantLocked = desiredLocks[r]
+            local isLocked = DuckkEvent.Booth.IsBoxLocked(curLocks, r)
+            if isLocked ~= wantLocked then
+                Runtime.Cache.LastLockSyncAt = now
+                local okL, resL = pcall(plot.Invoke, plot, NET.LockBox, r, wantLocked)
+                if okL and resL == true then
+                    curLocks[tostring(r)] = wantLocked
+                    Log("INFO", "[DuckkEvent] Box %d %s (%s)", r, wantLocked and "LOCKED" or "UNLOCKED", mode)
+                    task.wait(0.08)
+                end
+            end
+        end
+    end
+
+    -- 2. Recall leaked Box 1 / unwanted Box 2-3 off Booth via BX_Recall so Bargain Hunters never burn boxes
+    local isBootstrap = (sales < 1 and bestStatDmg <= 1)
+    if Config.AutoUnstockLeak ~= false and not isBootstrap and #boothEntries > 0 and (now - (Runtime.Cache.LastRecallAt or 0)) >= 0.35 then
+        for _, bEntry in ipairs(boothEntries) do
+            local r = bEntry.rung
+            local unwanted = false
+            if r == 1 then
+                unwanted = (basketCounts[1] or 0) <= 0
+            elseif r == 2 then
+                unwanted = (basketCounts[2] or 0) <= 0
+            elseif r == 3 then
+                unwanted = (mode ~= "MAX_HUGE") and ((basketCounts[3] or 0) <= 0)
+            end
+            if unwanted then
+                Runtime.Cache.LastRecallAt = os.clock()
+                local okU, resU = pcall(plot.Invoke, plot, NET.UnstockBox, bEntry.slot)
+                if okU and resU == true then
+                    Runtime.Stats.BoxesRecalled = (Runtime.Stats.BoxesRecalled or 0) + 1
+                    Runtime.Helpers.InvalidatePlotSave(plot, VAR.Booth)
+                    Log("INFO", "[DuckkEvent] Recalled leaked Box %d from Booth slot #%d", r, bEntry.slot)
+                    break
+                end
+            end
+        end
+    end
+
+    -- 3. Decide whether character should step onto StockPad right now (Just-In-Time VIP Stocking)
+    local wantPad = false
+    if Config.AutoStockBooth ~= false then
+        if isBootstrap and totalBooth == 0 and (invCounts[1] or 0) > 0 then
+            wantPad = true
+        else
+            for r = 5, 2, -1 do
+                if not desiredLocks[r] and (invCounts[r] or 0) > 0 and (wantedCounts[r] or 0) > (boothCounts[r] or 0) then
+                    if totalBooth < maxSlots or (boothCounts[1] or 0) > 0 or (boothCounts[2] or 0) > 0 then
+                        wantPad = true
+                        break
+                    end
+                end
+            end
+        end
+    end
+
+    local padPart = wantPad and DuckkEvent.Booth.FindStockPad(plot) or nil
+    Runtime.Cache.WantStandOnStockPad = (wantPad and padPart ~= nil)
+    Runtime.Cache.StockPadTargetPos = padPart and (padPart.Position + Vector3.new(0, (padPart.Size.Y * 0.5) + 2.8, 0)) or nil
+    Runtime.Stats.StandingOnStockPad = Runtime.Cache.WantStandOnStockPad
+end
+
+-- ============================================================================
+-- 9. ECONOMIC BOOST FILTER, SQUISHY GIFT OPENER & FALL SEASON PASS
+-- ============================================================================
+local function GetBoostTimerSeconds(boostId: string): number
     if not Modules.BoostCmds or type(Modules.BoostCmds.GetTimer) ~= "function" then return 0 end
-    local ok, sec = pcall(Modules.BoostCmds.GetTimer, boostId)
+    local ok, sec = callWithSavedIdentity(Modules.BoostCmds.GetTimer, boostId)
     return (ok and type(sec) == "number") and sec or 0
 end
 
-function DuckkEvent.Boosts.IsBoostAllowed(itemName, tier)
+function DuckkEvent.Boosts.IsBoostAllowed(itemName: string, tier: number): boolean
     local cfg = Config.AllowedConsumableBoosts
-    if type(cfg) ~= "table" then return true end
+    if type(cfg) ~= "table" then return false end
     local rule = cfg[itemName]
-    if rule == nil then return true end
-    if type(rule) == "boolean" then return rule end
+    if rule == nil or rule == false then return false end
+    if rule == true then return true end
     if type(rule) == "table" then
         local t = math.floor(tonumber(tier) or 1)
         if type(rule[t]) == "boolean" then return rule[t] end
         if type(rule["Tier" .. tostring(t)]) == "boolean" then return rule["Tier" .. tostring(t)] end
-        return true
     end
-    return true
+    return false
 end
 
 function DuckkEvent.Boosts.StepConsumables(plot)
-    if not Config.AutoConsumeBoosts or not Modules.PumpkinBoostsUtil or not Modules.Network then return end
+    if not Config.AutoConsumeBoosts or not Modules.MysteryBoostsUtil or not Modules.Network then return end
     local now = os.clock()
-    if (now - (Runtime.Cache.LastBoostsStepAt or 0)) < 2.0 then return end
+    if (now - (Runtime.Cache.LastBoostsStepAt or 0)) < 3.0 then return end
     Runtime.Cache.LastBoostsStepAt = now
 
-    local maxTier = Runtime.Helpers.IsPlotPart2Active(plot) and 3 or 2
-    if Modules.PumpkinBoostsUtil.PlayerMaxTier then
-        local okT, t = pcall(Modules.PumpkinBoostsUtil.PlayerMaxTier, LocalPlayer)
-        if okT and type(t) == "number" and t >= 1 then maxTier = math.clamp(math.floor(t), 1, 3) end
+    if Config.BoostRequireSetup ~= false and plot then
+        local placedCnt = tonumber(Runtime.Stats.DecorPlacedCount) or 0
+        local box45 = (Runtime.Stats.BoxCounts[4] or 0) + (Runtime.Stats.BoxCounts[5] or 0)
+            + (Runtime.Stats.BoothBoxCounts[4] or 0) + (Runtime.Stats.BoothBoxCounts[5] or 0)
+        if placedCnt < 1 and (tonumber(Runtime.Stats.StoreLevel) or 1) < 3 and box45 < 1 then
+            return
+        end
     end
 
-    local itemsMap = Modules.PumpkinBoostsUtil.ITEMS or {}
+    local itemsMap = Modules.MysteryBoostsUtil.ITEMS or {
+        CustomerRarity = "Customer Rarity Boost",
+        BoxDrops = "Box Drops Boost",
+    }
     local inv = Runtime.Helpers.GetSaveInventory("Consumable")
     if not inv or next(inv) == nil then return end
 
     for axis, itemName in pairs(itemsMap) do
-        local activeTier = 0
-        for t = maxTier, 1, -1 do
-            local bId = Modules.PumpkinBoostsUtil.Id(axis, t)
-            if bId and GetBoostTimerSeconds(bId) > 15 then
-                activeTier = t
-                break
+        local activeRem = 0
+        for t = 2, 1, -1 do
+            local bId = Modules.MysteryBoostsUtil.Id and Modules.MysteryBoostsUtil.Id(axis, t)
+            if bId then
+                local sec = GetBoostTimerSeconds(bId)
+                if sec > activeRem then activeRem = sec end
             end
         end
-        local bestUid, bestTier, bestBoostId = nil, activeTier, nil
-        for uid, d in pairs(inv) do
-            if type(d) == "table" and tostring(d.id or d._id or "") == itemName then
-                local t = math.floor(tonumber(d.tn or d.tier or 1) or 1)
-                if t > bestTier and t <= maxTier and DuckkEvent.Boosts.IsBoostAllowed(itemName, t) then
-                    bestTier = t
-                    bestUid = tostring(uid)
-                    bestBoostId = Modules.PumpkinBoostsUtil.Id(axis, t)
+        if activeRem <= 15 then
+            local chosenUid, chosenTier, chosenBoostId = nil, 0, nil
+            for uid, d in pairs(inv) do
+                if type(d) == "table" and tostring(d.id or d._id or "") == itemName then
+                    local t = math.clamp(math.floor(tonumber(d.tn or d.tier or 1) or 1), 1, 2)
+                    if DuckkEvent.Boosts.IsBoostAllowed(itemName, t) and t > chosenTier then
+                        chosenTier = t
+                        chosenUid = tostring(uid)
+                        chosenBoostId = Modules.MysteryBoostsUtil.Id and Modules.MysteryBoostsUtil.Id(axis, t) or (itemName .. tostring(t))
+                    end
+                end
+            end
+            if chosenUid and chosenBoostId and (now - (Runtime.Cache.BoostConsumeCooldown[chosenBoostId] or 0)) >= 5.0 then
+                local okC, resC = pcall(Modules.Network.Invoke, "Consumables_Consume", chosenUid, 1)
+                if okC and resC ~= false then
+                    Runtime.Cache.BoostConsumeCooldown[chosenBoostId] = now
+                    Log("INFO", "[DuckkEvent] Activated Economic Boost [%s Tier %d]", itemName, chosenTier)
+                    task.wait(0.08)
                 end
             end
         end
-        if bestUid and bestBoostId and (now - (Runtime.Cache.BoostConsumeCooldown[bestBoostId] or 0)) >= 3.0 then
-            local okC, resC = pcall(Modules.Network.Invoke, "Consumables_Consume", bestUid, 1)
-            if okC and resC ~= false then
-                Runtime.Cache.BoostConsumeCooldown[bestBoostId] = now
-                Log("INFO", "[DuckkEvent] Activated %s Tier %d", itemName, bestTier)
-                task.wait(0.05)
-            end
-        end
     end
 end
 
-function DuckkEvent.Boosts.StepCocoa(plot, buttons, tycoonComplete)
-    if not Config.AutoCocoaStand or not plot or not Modules.PumpkinCocoaUtil or not Modules.PumpkinBoostsUtil then return end
-    if not Modules.PumpkinButtonsUtil or not Modules.PumpkinButtonsUtil.Owned(buttons, Modules.PumpkinCocoaUtil.BUTTON) then return end
+function DuckkEvent.Boosts.StepSquishyGifts()
+    if not Config.AutoOpenGifts then return end
     local now = os.clock()
-    if (now - (Runtime.Cache.LastCocoaCheckAt or 0)) < 2.0 or (now - (Runtime.Cache.LastCocoaFailAt or 0)) < 15.0 then return end
-    Runtime.Cache.LastCocoaCheckAt = now
+    if (now - (Runtime.Cache.LastGiftAttemptAt or 0)) < 1.2 then return end
 
-    if not tycoonComplete then
-        local sustainedOk = Runtime.Helpers.IsIncomeSustainedForCocoa(tonumber(Config.CocoaMinIncomePerSec) or 3500000)
-        if not sustainedOk then return end
-    end
-
-    local coins = GetCurrency((PT and PT.COIN) or "PumpkinTycoonCoins")
-    local activateCoins = tonumber(Config.CocoaActivateCoins) or 300000000
-    local spareCoins = tonumber(Config.CocoaMinSpareCoins) or 150000000
-    if coins < activateCoins then return end
-
-    local tier = Modules.PumpkinCocoaUtil.TIER or 1
-    local costPerMin = Modules.PumpkinCocoaUtil.CostPerMinute and Modules.PumpkinCocoaUtil.CostPerMinute(tier)
-    if type(costPerMin) ~= "number" or costPerMin <= 0 then return end
-
-    local maintainSec = tycoonComplete and (coins >= 1e12 and 1800 or 600) or 120
-    local batchMin = tycoonComplete and (coins >= 1e12 and 120 or 30) or 2
-    local tankSec = (Modules.PumpkinCocoaUtil.TankSeconds and Modules.PumpkinCocoaUtil.TankSeconds()) or (720 * 60)
-    local axes = tycoonComplete and { "Coins", "Damage", "IslandLuck" } or { "Coins" }
-
-    local orders = {}
-    local simCoins = coins
-    for _, axis in ipairs(axes) do
-        local boostId = Modules.PumpkinBoostsUtil.Id(axis, tier)
-        local rem = GetBoostTimerSeconds(boostId)
-        local totalAxis = Runtime.Helpers.GetAxisBoostSeconds and Runtime.Helpers.GetAxisBoostSeconds(axis) or rem
-        if math.max(rem, totalAxis) < maintainSec then
-            local maxRoom = math.floor(math.max(0, tankSec - rem) / 60)
-            local canBuy = math.floor(math.max(0, simCoins - spareCoins) / costPerMin)
-            local mins = math.min(batchMin, maxRoom, canBuy)
-            if mins >= 1 then
-                table.insert(orders, { boostId = boostId, mins = mins })
-                simCoins = simCoins - (mins * costPerMin)
-            end
-        end
-    end
-    if #orders == 0 then return end
-
-    WithMachinePad(plot, Modules.PumpkinCocoaUtil.MACHINE, Modules.PumpkinCocoaUtil.Range, function()
-        for _, ord in ipairs(orders) do
-            if not IsRunning() then break end
-            local ok, res = pcall(plot.Invoke, plot, NET.CocoaBuyTime, ord.boostId, ord.mins)
-            if ok and res == true then
-                Runtime.Cache.LastCocoaFailAt = 0
-                Runtime.Helpers.RecordCoinsSpent(ord.mins * costPerMin)
-                Log("INFO", "[DuckkEvent] Refilled Hot Cocoa [%s +%dm]", tostring(ord.boostId), ord.mins)
-                task.wait(0.05)
-            else
-                Runtime.Cache.LastCocoaFailAt = os.clock()
-                break
-            end
-        end
-    end)
-end
-
-function DuckkEvent.Boosts.StepFlannelGifts()
-    if not Config.AutoOpenGifts or not Modules.Network then return end
-    if Workspace:GetAttribute("PumpkinTycoonGiftOpener") ~= true then return end
-    local now = os.clock()
-    if (now - (Runtime.Cache.LastGiftAttemptAt or 0)) < 0.30 then return end
-
-    local boxes = Runtime.Helpers.GetSaveInventory("Lootbox")
-    if not boxes or next(boxes) == nil then return end
-    local giftName, giftUid, giftAmt = Runtime.Helpers.ScanFlannelGiftBag(boxes)
+    local giftName, giftUid, giftAmt = Runtime.Helpers.ScanSquishyGiftBag()
     if not giftUid or giftAmt < 1 then return end
 
-    local count = math.clamp(math.min(giftAmt, Config.GiftBatchAmount or 8), 1, 8)
-    local positions = nil
-    if Modules.LootboxLocation and Modules.LootboxLocation.ComputePositions and Modules.LootboxTypes then
-        local okP, list = pcall(Modules.LootboxLocation.ComputePositions, Modules.LootboxTypes.PlacementConfig, count, {})
-        if okP and type(list) == "table" and #list == count then positions = list end
-    end
-    if not positions then
-        local _, hrp = GetCharacter()
-        if not hrp then return end
-        positions = {}
-        for i = 1, count do
-            local ang = (math.pi * 2 * i) / count
-            positions[i] = hrp.Position + Vector3.new(math.cos(ang) * 10, -3, math.sin(ang) * 10)
+    Runtime.Cache.LastGiftAttemptAt = now
+    local openQty = math.clamp(math.min(giftAmt, tonumber(Config.GiftBatchAmount) or 8), 1, 8)
+
+    local opened = false
+    if Modules.Signal and type(Modules.Signal.Invoke) == "function" then
+        local okS, resS = callWithSavedIdentity(Modules.Signal.Invoke, "Lootbox_RequestOpen", giftName, openQty)
+        if okS and resS == true then
+            opened = true
+            if Modules.PresentCmds and type(Modules.PresentCmds.Current) == "function" then
+                task.delay(0.75, function()
+                    if not IsRunning() then return end
+                    callWithSavedIdentity(function()
+                        if Modules.PresentCmds.OpenCurrent then
+                            Modules.PresentCmds.OpenCurrent()
+                        end
+                        local cur = Modules.PresentCmds.Current()
+                        if type(cur) == "table" then
+                            for k, p in pairs(cur) do
+                                if type(p) == "table" then p._destroyed = true end
+                                cur[k] = nil
+                            end
+                        end
+                    end)
+                end)
+            end
         end
     end
 
-    local netsAttr = (Modules.PumpkinGiftUtil and Modules.PumpkinGiftUtil.NETS_ATTRIBUTE) or "PumpkinTycoonGiftNets"
-    local sentNets = (LocalPlayer:GetAttribute(netsAttr) == true)
-    if Modules.PumpkinGiftUtil then Modules.PumpkinGiftUtil.cardShown = sentNets end
+    if not opened then
+        opened = OpenLootboxBatchSafe(giftUid, giftName, openQty)
+    end
 
-    Runtime.Cache.LastGiftAttemptAt = now
-    local ok, res = pcall(Modules.Network.Invoke, NET.GiftOpen, giftUid, count, positions, sentNets)
-    if ok and res == true then
-        Runtime.Stats.GiftsOpened = (Runtime.Stats.GiftsOpened or 0) + count
-        Log("INFO", "[DuckkEvent] Opened %dx %s", count, giftName)
+    if opened then
+        Runtime.Stats.GiftsOpened = (Runtime.Stats.GiftsOpened or 0) + openQty
+        Log("INFO", "[DuckkEvent] Opened %dx %s (Huge Wax Narwhal & Tradable Boosts)", openQty, giftName)
     else
         Runtime.Cache.LastGiftAttemptAt = now + 2.5
     end
@@ -5130,631 +4679,63 @@ function DuckkEvent.Boosts.StepEventPass()
     local owned = type(state.Owned) == "table" and state.Owned or {}
     local unlocks = type(state.TierUnlock) == "table" and state.TierUnlock or {}
 
-    for tIdx, cards in ipairs(weekSet.Tiers) do
-        if unlocks[tIdx] ~= nil and spent >= unlocks[tIdx] then
-            for _, card in ipairs(cards) do
-                local soon = Modules.EventPassUtil.ComingSoon and Modules.EventPassUtil.ComingSoon(card)
-                if not soon and card.Key and not owned[card.Key] and type(card.Cost) == "number" and stars >= card.Cost then
-                    local bOk, bRes = pcall(Modules.Network.Invoke, Modules.EventPassTypes.NET.Buy, passId, card.Key)
-                    if bOk and bRes == true then
-                        stars = stars - card.Cost
-                        spent = spent + card.Cost
-                        owned[card.Key] = true
-                        Log("INFO", "[DuckkEvent] Claimed EventPass [%s]", tostring(card.Key))
-                        task.wait(0.08)
-                    end
-                end
-            end
-        end
-    end
-end
+    -- Iterate from highest unlocked tier downward so Tier 4 Huge Dumpling Bear is claimed immediately once unlocked
+    for pass = 1, 2 do
+        local tierStart = (pass == 1) and #weekSet.Tiers or 1
+        local tierEnd = (pass == 1) and 1 or #weekSet.Tiers
+        local tierStep = (pass == 1) and -1 or 1
 
--- ============================================================================
--- 10. DUCKK TURKEY BOSS INTERCEPTOR & WILD / NET STORE SNIPER
--- ============================================================================
-function Runtime.Helpers.GetNetCount(netId)
-    if type(netId) ~= "string" or netId == "" then return 0 end
-    if Modules.MiscItem then
-        local ok, cnt = pcall(function() return Modules.MiscItem(netId):CountExact() end)
-        if ok and type(cnt) == "number" then return math.max(0, math.floor(cnt)) end
-    end
-    local invMisc = Runtime.Helpers.GetSaveInventory("Misc")
-    if not invMisc then return 0 end
-    local sum = 0
-    for _, item in pairs(invMisc) do
-        if type(item) == "table" and item.id == netId then
-            sum = sum + math.max(1, math.floor(tonumber(item._am) or 1))
-        end
-    end
-    return sum
-end
-
-function DuckkEvent.Wild.SelectNet(isHuge, isPostTurkeySighting)
-    local order = Modules.WildTypes and Modules.WildTypes.NET_ORDER
-    local normalName = (type(order) == "table" and order[1]) or "Pet Net"
-    local ultraName = (type(order) == "table" and order[2]) or "Ultra Pet Net"
-    local nCnt = Runtime.Helpers.GetNetCount(normalName)
-    local uCnt = Runtime.Helpers.GetNetCount(ultraName)
-
-    local preferUltra = (Config.HuntUltraOnHuge ~= false)
-    if isPostTurkeySighting and Config.UseUltraForHugeAfterTurkey ~= nil then
-        preferUltra = (Config.UseUltraForHugeAfterTurkey == true)
-    end
-
-    if isHuge then
-        if preferUltra then
-            if uCnt > 0 then return ultraName, nCnt, uCnt end
-            if nCnt > 0 then return normalName, nCnt, uCnt end
-        else
-            if nCnt > 0 then return normalName, nCnt, uCnt end
-            if uCnt > 0 then return ultraName, nCnt, uCnt end
-        end
-        return nil, nCnt, uCnt
-    end
-
-    if nCnt > 0 then return normalName, nCnt, uCnt end
-    return nil, nCnt, uCnt
-end
-
-function Runtime.Helpers.EnsureSightingHook()
-    if Runtime.Cache.SightingHookBound or not Modules.Network or type(Modules.Network.Fired) ~= "function" then return end
-    local remoteName = (Modules.PumpkinSightingUtil and Modules.PumpkinSightingUtil.REMOTE) or "PumpkinTycoon: PV_Seen"
-    local ok, sig = pcall(Modules.Network.Fired, remoteName)
-    if not ok or not sig then return end
-    Runtime.Cache.SightingHookBound = true
-    BindConn(sig, function(payload)
-        if not IsRunning() or type(payload) ~= "table" or type(payload.id) ~= "string" then return end
-        if payload.closed == true then
-            if Runtime.Cache.ActiveSighting and Runtime.Cache.ActiveSighting.id == payload.id then
-                Runtime.Cache.ActiveSighting = nil
-            end
-            return
-        end
-        if payload.thrown ~= true and type(payload.entry) == "table" then
-            Runtime.Cache.ActiveSighting = {
-                id = payload.id,
-                slot = tostring(payload.slot or "HugeTurkey"),
-                entry = payload.entry,
-                expiresAt = tonumber(payload.expiresAt) or (workspace:GetServerTimeNow() + 180),
-                spot = type(payload.spot) == "table" and Vector3.new(payload.spot[1] or 0, payload.spot[2] or 0, payload.spot[3] or 0) or nil,
-                thrown = false,
-            }
-            Log("INFO", "[DuckkEvent] Post-Turkey Sighting Spawned: [%s]!", tostring(payload.entry.P))
-        end
-    end)
-end
-
-function DuckkEvent.Wild.StepSighting(plot)
-    if Config.AutoCatchSighting == false or not plot then return false end
-    local s = Runtime.Cache.ActiveSighting
-    if type(s) ~= "table" or s.thrown == true then return false end
-    if not Runtime.Helpers.IsPlotPart2Active(plot) then return false end
-
-    local nowSrv = workspace:GetServerTimeNow()
-    if s.expiresAt and nowSrv >= s.expiresAt then
-        Runtime.Cache.ActiveSighting = nil
-        return false
-    end
-    if Modules.ChaseTypes and type(Modules.ChaseTypes.SoldOutAttribute) == "function" then
-        local attr = Modules.ChaseTypes.SoldOutAttribute(s.slot)
-        if attr and Workspace:GetAttribute(attr) == true then
-            Runtime.Cache.ActiveSighting = nil
-            return false
-        end
-    end
-
-    local throwCd = (Modules.PumpkinWildUtil and Modules.PumpkinWildUtil.ThrowSeconds and Modules.PumpkinWildUtil.ThrowSeconds()) or 3
-    if (nowSrv - (Runtime.Cache.LastWildThrowAt or 0)) < (throwCd + 0.1) then return false end
-
-    local netName = DuckkEvent.Wild.SelectNet(true, true)
-    if not netName then return false end
-
-    local ok, res, _, payload = false, false, nil, nil
-    local _, hrp = GetCharacter()
-    if typeof(s.spot) == "Vector3" and hrp and (hrp.Position - s.spot).Magnitude > 36 then
-        WithMachineSession(function()
-            MoveNear(s.spot, 8)
-            task.wait(0.32)
-            ok, res, _, payload = pcall(plot.Invoke, plot, NET.CatchSighting, s.id, netName)
-        end)
-    else
-        ok, res, _, payload = pcall(plot.Invoke, plot, NET.CatchSighting, s.id, netName)
-    end
-
-    if ok and res and type(payload) == "table" then
-        Runtime.Cache.LastWildThrowAt = workspace:GetServerTimeNow()
-        Runtime.Stats.WildThrows = (Runtime.Stats.WildThrows or 0) + 1
-        s.thrown = true
-        Runtime.Cache.ActiveSighting = nil
-        if payload.caught == true then
-            if type(payload.uid) == "string" and Modules.Network and Modules.Network.Fire then
-                pcall(Modules.Network.Fire, "SM_Unmask", { payload.uid })
-            end
-            Runtime.Stats.SightingsCaught = (Runtime.Stats.SightingsCaught or 0) + 1
-            Runtime.Stats.WildCaught = (Runtime.Stats.WildCaught or 0) + 1
-            Runtime.Stats.WildHugesCaught = (Runtime.Stats.WildHugesCaught or 0) + 1
-            Log("INFO", "[DuckkEvent] CAUGHT SIGHTING [%s] with %s!", tostring(payload.pet or s.slot), netName)
-        end
-        return true
-    end
-    return false
-end
-
-function DuckkEvent.Wild.StepNetStore(plot, buttons, tycoonComplete)
-    if Config.AutoBuyNetStore == false or not plot or not Runtime.Helpers.IsPlotPart2Active(plot) then return end
-    local storeUtil = Modules.PumpkinStoreUtil
-    local storeBtn = (storeUtil and storeUtil.BUTTON) or "PetNetStore"
-    if not Modules.PumpkinButtonsUtil or not Modules.PumpkinButtonsUtil.Owned(buttons, storeBtn) then return end
-
-    local now = os.clock()
-    if (now - (Runtime.Cache.LastNetStoreStepAt or 0)) < 3.5 or (now - (Runtime.Cache.LastNetStoreFailAt or 0)) < 6.0 then return end
-    Runtime.Cache.LastNetStoreStepAt = now
-
-    -- Disable server AutoBuyNets so Rush budget is never drained
-    if Config.KeepServerAutoNetsOff ~= false and (now - (Runtime.Cache.LastNetStoreAutoSyncAt or 0)) >= 15.0 then
-        if storeUtil and type(storeUtil.AutoOn) == "function" then
-            local aVar = storeUtil.AUTO_VAR or "NetStoreAuto"
-            local pVar = storeUtil.PUMPKIN_AUTO_VAR or "MerchantAuto"
-            local okA, onA = pcall(storeUtil.AutoOn, Runtime.Helpers.GetPlotSave(plot, aVar), Runtime.Helpers.GetPlotSave(plot, pVar))
-            if okA and onA == true then
-                Runtime.Cache.LastNetStoreAutoSyncAt = now
-                if pcall(plot.Invoke, plot, NET.SetAutoNets, false) then
-                    Runtime.Helpers.InvalidatePlotSave(plot, aVar)
-                end
-            end
-        end
-    end
-
-    local shelf = Runtime.Cache.NetStoreShelfCache
-    local storeFeat = PT_Cmds and type(PT_Cmds.Feature) == "function" and select(2, pcall(PT_Cmds.Feature, "Store")) or nil
-    if storeFeat and type(storeFeat.Shelf) == "function" then
-        local okS, fShelf = pcall(storeFeat.Shelf)
-        if okS and type(fShelf) == "table" and fShelf.seed ~= nil and type(fShelf.offers) == "table" and #fShelf.offers > 0 then
-            if not shelf or shelf.seed ~= fShelf.seed then
-                shelf = fShelf
-                Runtime.Cache.NetStoreShelfCache = shelf
-            end
-        end
-    end
-
-    if (not shelf or Runtime.Cache.ForceNetStoreShelfFetch) and (now - (Runtime.Cache.LastNetStoreShelfFetchAt or 0)) >= 2.5 then
-        Runtime.Cache.LastNetStoreShelfFetchAt = now
-        local okCall, okRes, _, data = pcall(plot.Invoke, plot, NET.NetShelf)
-        if okCall and okRes and type(data) == "table" and type(data.Offers) == "table" then
-            local parsed = {}
-            for slotKey, off in pairs(data.Offers) do
-                local itemD = type(off) == "table" and off.ItemData and off.ItemData.data
-                local priceD = type(off) == "table" and off.PriceData and off.PriceData.data
-                table.insert(parsed, {
-                    slot = tonumber(slotKey) or 0,
-                    item = itemD and tostring(itemD.id or "") or "",
-                    price = priceD and tonumber(priceD._am) or 0,
-                    left = tonumber(off.Stock) or 0,
-                })
-            end
-            table.sort(parsed, function(a, b) return a.slot < b.slot end)
-            shelf = { seed = data.Seed, offers = parsed }
-            Runtime.Cache.NetStoreShelfCache = shelf
-            Runtime.Cache.ForceNetStoreShelfFetch = false
-        end
-    end
-    if type(shelf) ~= "table" or shelf.seed == nil or type(shelf.offers) ~= "table" then return end
-
-    local ultraId = (storeUtil and storeUtil.ULTRA_NET) or "Ultra Pet Net"
-    local merchantId = (storeUtil and storeUtil.MERCHANT) or "PetNetStore"
-    local discount = 1
-    if Modules.MasteryCmds and type(Modules.MasteryCmds.GetPerkPower) == "function" then
-        local okP, perk = pcall(Modules.MasteryCmds.GetPerkPower, "Economy", "CheaperMerchants")
-        if okP and type(perk) == "number" and perk > 0 and perk < 100 then discount = 1 - (perk / 100) end
-    end
-
-    local sorted = {}
-    for _, o in ipairs(shelf.offers) do
-        if type(o) == "table" and (tonumber(o.left) or 0) > 0 and (tonumber(o.price) or 0) > 0 then
-            table.insert(sorted, o)
-        end
-    end
-    if #sorted == 0 then return end
-    table.sort(sorted, function(a, b)
-        if (a.item == ultraId) ~= (b.item == ultraId) then return a.item == ultraId end
-        return a.price < b.price
-    end)
-
-    local coins = GetCurrency((PT and PT.COIN) or "PumpkinTycoonCoins")
-    local rushMode = (Config.RushButtonsFirst == true and not tycoonComplete)
-    local rushShare = math.clamp(tonumber(Config.NetStoreMaxRushCoinShare) or 0.05, 0, 1)
-    local plan, simCoins, countPlanned = {}, coins, 0
-
-    for _, o in ipairs(sorted) do
-        local isUltra = (o.item == ultraId)
-        local cost = math.max(1, math.ceil(o.price * discount))
-        local left = math.floor(tonumber(o.left) or 0)
-        local qty = 0
-        while left > 0 and countPlanned < 12 do
-            local okBuy = isUltra and (simCoins >= cost)
-                or ((not rushMode) and (simCoins >= cost))
-                or (rushMode and simCoins >= cost and cost <= (simCoins * rushShare))
-            if not okBuy then break end
-            simCoins = simCoins - cost
-            left = left - 1
-            qty = qty + 1
-            countPlanned = countPlanned + 1
-        end
-        if qty > 0 then table.insert(plan, { offer = o, cost = cost, qty = qty }) end
-    end
-    if #plan == 0 then return end
-
-    local function runBuy()
-        for _, req in ipairs(plan) do
-            for _ = 1, req.qty do
-                if not IsRunning() then return end
-                local okB, resB = pcall(Modules.Network.Invoke, "Merchant_RequestPurchase", merchantId, req.offer.slot, false, shelf.seed)
-                if okB and resB == true then
-                    req.offer.left = math.max(0, (tonumber(req.offer.left) or 1) - 1)
-                    Runtime.Helpers.RecordCoinsSpent(req.cost)
-                    Runtime.Stats.NetsBought = (Runtime.Stats.NetsBought or 0) + 1
-                    Log("INFO", "[DuckkEvent] Bought %s (slot %d)", tostring(req.offer.item), req.offer.slot)
-                    task.wait(0.08)
-                else
-                    Runtime.Cache.LastNetStoreFailAt = os.clock()
-                    Runtime.Cache.ForceNetStoreShelfFetch = true
-                    return
-                end
-            end
-        end
-    end
-
-    local merEntry = SafeDirLookup(Modules.Directory and Modules.Directory.Merchants, merchantId)
-    if type(merEntry) == "table" and merEntry.IgnoreMachineDistance == true and os.clock() >= (Runtime.Cache.NetStoreForcePadUntil or 0) then
-        runBuy()
-    else
-        WithMachinePad(plot, merchantId, 20, runBuy, { closeModal = true })
-    end
-end
-
-function DuckkEvent.Wild.GetSpeciesMeta(zone, petId)
-    if type(petId) ~= "string" then return false, 0 end
-    local map = Runtime.Cache.WildSpeciesMap
-    if not map then
-        map = {}
-        local wt = Modules.WildTypes
-        if wt and type(wt.Species) == "function" then
-            for z = 1, 8 do
-                local ok, list = pcall(wt.Species, z)
-                if ok and type(list) == "table" then
-                    map[z] = {}
-                    for _, sp in ipairs(list) do
-                        if type(sp) == "table" and type(sp.PetId) == "string" then
-                            map[z][sp.PetId] = { huge = (sp.Huge == true), tier = sp.Huge and 4 or (tonumber(sp.Tier) or 0) }
-                        end
-                    end
-                end
-            end
-        end
-        Runtime.Cache.WildSpeciesMap = map
-    end
-    local rec = (map[zone] and map[zone][petId])
-    if rec then return rec.huge, rec.tier end
-    local pd = SafeDirLookup(Modules.Directory and Modules.Directory.Pets, petId)
-    local isHuge = Runtime.Helpers.GetChaseCategory(petId, pd) ~= nil
-    return isHuge, isHuge and 4 or 0
-end
-
-function DuckkEvent.Wild.StepHunt(plot, buttons, tycoonComplete)
-    if Config.AutoHuntWild == false or not plot or not Runtime.Helpers.IsPlotPart2Active(plot) then
-        Runtime.Cache.WildRerollActive = false
-        return
-    end
-    local wildUtil = Modules.PumpkinWildUtil
-    if not wildUtil then return end
-
-    local now = os.clock()
-    if (now - (Runtime.Cache.LastWildStepAt or 0)) < 0.30 or (now - (Runtime.Cache.LastWildFailAt or 0)) < 3.0 then return end
-    Runtime.Cache.LastWildStepAt = now
-
-    -- Keep built-in 80-stud server AutoHunt OFF so it never wastes nets or triggers cooldown
-    if (now - (Runtime.Cache.LastHuntAutoSyncAt or 0)) >= 15.0 then
-        local huntSave = Runtime.Helpers.GetPlotSave(plot, VAR.Hunt)
-        if type(huntSave) == "table" and huntSave.On == true then
-            Runtime.Cache.LastHuntAutoSyncAt = now
-            if pcall(plot.Invoke, plot, NET.SetHunt, { On = false, Min = 4, Variant = false, UltraOnHuge = true }) then
-                Runtime.Helpers.InvalidatePlotSave(plot, VAR.Hunt)
-            end
-        end
-    end
-
-    local nowSrv = workspace:GetServerTimeNow()
-    local throwCd = (type(wildUtil.ThrowSeconds) == "function" and wildUtil.ThrowSeconds()) or 3
-    if (nowSrv - (Runtime.Cache.LastWildThrowAt or 0)) < (throwCd + 0.1) then return end
-
-    local entries = type(wildUtil.Entries) == "function" and wildUtil.Entries(Runtime.Helpers.GetPlotSave(plot, VAR.Wild)) or nil
-    if type(entries) ~= "table" or next(entries) == nil then
-        Runtime.Cache.WildRerollActive = false
-        return
-    end
-
-    local minTier = math.clamp(math.floor(tonumber(Config.HuntMinTier) or 4), 0, 4)
-    local varOnly = (Config.HuntVariantsOnly == true)
-    local rerollZone = math.clamp(math.floor(tonumber(Config.HuntRerollZone) or 1), 1, 8)
-    local keepNets = math.max(0, math.floor(tonumber(Config.HuntRerollKeepNets) or 15))
-    local normalNetName = "Pet Net"
-    local normalCnt = Runtime.Helpers.GetNetCount(normalNetName)
-    local canReroll = (Config.HuntRerollWild == true) and tycoonComplete and (normalCnt > keepNets)
-    Runtime.Cache.WildRerollActive = canReroll
-
-    local perZone = type(wildUtil.PerZone) == "function" and wildUtil.PerZone() or nil
-    local wildFeat = PT_Cmds and type(PT_Cmds.Feature) == "function" and select(2, pcall(PT_Cmds.Feature, "Wild")) or nil
-    Runtime.Cache.WildSlotCooldown = Runtime.Cache.WildSlotCooldown or {}
-    local slotCds = Runtime.Cache.WildSlotCooldown
-
-    local bestTarget, bestReroll = nil, nil
-    for slotKey, entry in pairs(entries) do
-        local slotNum = tonumber(slotKey)
-        if slotNum and type(entry) == "table" and type(entry.P) == "string" then
-            local z, idx = wildUtil.Split(slotNum)
-            local zMeta = z and PT and PT.ZONES and PT.ZONES[z]
-            local zOwned = zMeta and Modules.PumpkinButtonsUtil and Modules.PumpkinButtonsUtil.Owned(buttons, zMeta.Section .. "_Zone")
-            if zOwned and entry.Z == z and (entry.I == nil or entry.I == idx) and wildUtil.Served(slotNum, perZone) then
-                local eKey = tostring(slotNum) .. "|" .. entry.P .. "|" .. tostring(entry.C or 0)
-                if not slotCds[eKey] or now >= slotCds[eKey] then
-                    local isHuge, tier = DuckkEvent.Wild.GetSpeciesMeta(z, entry.P)
-                    local isVar = (entry.G == true or entry.R == true or entry.S == true)
-                    local want = isHuge or (minTier < 4 and tier >= minTier and (not varOnly or isVar))
-                    if want then
-                        local netName = DuckkEvent.Wild.SelectNet(isHuge, false)
-                        if netName then
-                            local chance = (type(wildUtil.PlayerChance) == "function" and wildUtil.PlayerChance(entry, netName, LocalPlayer)) or (tonumber(entry.C) or 0)
-                            if not bestTarget
-                                or (isHuge ~= bestTarget.isHuge and isHuge)
-                                or (isHuge == bestTarget.isHuge and tier > bestTarget.tier)
-                                or (isHuge == bestTarget.isHuge and tier == bestTarget.tier and chance > bestTarget.chance)
-                            then
-                                bestTarget = { slot = slotNum, zone = z, entry = entry, key = eKey, isHuge = isHuge, tier = tier, net = netName, chance = chance, reroll = false }
+        for tIdx = tierStart, tierEnd, tierStep do
+            local cards = weekSet.Tiers[tIdx]
+            if type(cards) == "table" and unlocks[tIdx] ~= nil and spent >= unlocks[tIdx] then
+                for _, card in ipairs(cards) do
+                    local soon = Modules.EventPassUtil.ComingSoon and Modules.EventPassUtil.ComingSoon(card)
+                    local soldOut = Modules.EventPassUtil.SoldOut and Modules.EventPassUtil.SoldOut(card)
+                    if not soon and not soldOut and card.Key and not owned[card.Key] and type(card.Cost) == "number" and stars >= card.Cost then
+                        local isChaseCard = false
+                        if type(card.Item) == "function" then
+                            local okIt, itemObj = pcall(card.Item)
+                            local idStr = (okIt and itemObj and type(itemObj.GetId) == "function") and itemObj:GetId() or ""
+                            if string.sub(tostring(idStr), 1, 5) == "Huge " or string.sub(tostring(idStr), 1, 8) == "Titanic " then
+                                isChaseCard = true
                             end
                         end
-                    elseif canReroll and z == rerollZone and not isHuge then
-                        local chance = tonumber(entry.C) or 0
-                        if not bestReroll or chance < bestReroll.chance then
-                            bestReroll = { slot = slotNum, zone = z, entry = entry, key = eKey, isHuge = false, tier = tier, net = normalNetName, chance = chance, reroll = true }
-                        end
-                    end
-                end
-            end
-        end
-    end
-
-    local chosen = bestTarget or bestReroll
-    if not chosen then return end
-
-    local catchPos = nil
-    if wildFeat then
-        if type(wildFeat.Physical) == "function" and not chosen.reroll then
-            local okP, phys = pcall(wildFeat.Physical, chosen.slot)
-            if okP and type(phys) == "table" then
-                catchPos = (phys.SpawnArea and phys.SpawnArea:IsA("BasePart") and (phys.SpawnArea.Position + Vector3.new(0, 3, 0)))
-                    or (typeof(phys.At) == "Vector3" and (phys.At + Vector3.new(0, 3, 0))) or nil
-            end
-        end
-        if not catchPos and type(wildFeat.Areas) == "function" then
-            local okA, areas = pcall(wildFeat.Areas, chosen.zone)
-            if okA and type(areas) == "table" and areas[1] and areas[1]:IsA("BasePart") then
-                catchPos = areas[1].Position + Vector3.new(0, 3, 0)
-            end
-        end
-    end
-
-    local ok, res, _, payload = false, false, nil, nil
-    local _, hrp = GetCharacter()
-    if typeof(catchPos) == "Vector3" and hrp and HorizontalDist(hrp.Position, catchPos) > 35 then
-        WithMachineSession(function()
-            pcall(function() hrp.AssemblyLinearVelocity = Vector3.zero end)
-            hrp.CFrame = CFrame.new(catchPos)
-            Runtime.Cache.LastTeleportAt = os.clock()
-            task.wait(0.32)
-            ok, res, _, payload = pcall(plot.Invoke, plot, NET.CatchWild, chosen.slot, chosen.net)
-        end)
-    else
-        ok, res, _, payload = pcall(plot.Invoke, plot, NET.CatchWild, chosen.slot, chosen.net)
-    end
-
-    if ok and res and type(payload) == "table" then
-        Runtime.Cache.LastWildThrowAt = workspace:GetServerTimeNow()
-        Runtime.Stats.WildThrows = (Runtime.Stats.WildThrows or 0) + 1
-        Runtime.Helpers.InvalidatePlotSave(plot, VAR.Wild)
-        slotCds[chosen.key] = now + (payload.outcome == "soldout" and 30.0 or 4.0)
-        if payload.caught == true then
-            if type(payload.uid) == "string" and Modules.Network and Modules.Network.Fire then
-                pcall(Modules.Network.Fire, "SM_Unmask", { payload.uid })
-            end
-            if not chosen.reroll then
-                Runtime.Stats.WildCaught = (Runtime.Stats.WildCaught or 0) + 1
-                if chosen.isHuge then Runtime.Stats.WildHugesCaught = (Runtime.Stats.WildHugesCaught or 0) + 1 end
-                Log("INFO", "[DuckkEvent] Caught Wild [%s] (Z%d, %s)", tostring(chosen.entry.P), chosen.zone, chosen.net)
-            end
-        end
-        if wildFeat and type(wildFeat.Respawn) == "function" then
-            pcall(wildFeat.Respawn, chosen.slot)
-        end
-    else
-        Runtime.Cache.LastWildFailAt = os.clock()
-    end
-end
-
--- Turkey Boss Arena Interceptor
-function Runtime.Helpers.GetTurkeyReach()
-    local util = Modules.PumpkinTurkeyUtil
-    if util and type(util.Dial) == "function" then
-        local ok, r = pcall(util.Dial, "PumpkinTycoon_TurkeyReach")
-        if ok and type(r) == "number" and r >= 20 then return r end
-    end
-    return 150
-end
-
-function DuckkEvent.Turkey.GetSharedModel()
-    local things = Workspace:FindFirstChild("__THINGS")
-    local instFolder = things and things:FindFirstChild("Instances") and things.Instances:FindFirstChild(INSTANCE_ID)
-    local sharedName = (Modules.PumpkinIslandCmds and Modules.PumpkinIslandCmds.SHARED_NAME) or "PumpkinTycoonShared"
-    return instFolder and instFolder:FindFirstChild(sharedName) or nil
-end
-
-function DuckkEvent.Turkey.FindBreakable()
-    if not Modules.BreakableFrontend or not Modules.BreakableFrontend.AllByInstanceAndClass then return nil, nil, nil end
-    local ok, chests = pcall(Modules.BreakableFrontend.AllByInstanceAndClass, "Chest")
-    if not ok or type(chests) ~= "table" then return nil, nil, nil end
-    for uid, data in pairs(chests) do
-        local attrs = data and data.clientAttributes
-        if type(attrs) == "table" and attrs.PumpkinTurkey == true and data.model and data.model.Parent then
-            return tostring(uid), data, data.model
-        end
-    end
-    return nil, nil, nil
-end
-
-function DuckkEvent.Turkey.LeaveArena(plot, reason)
-    if (tonumber(Runtime.Stats.TurkeyBossShare) or 0) >= 0.01 and reason == nil then
-        Runtime.Stats.TurkeyBossKills = (Runtime.Stats.TurkeyBossKills or 0) + 1
-    end
-    Runtime.Stats.FightingTurkeyBoss = false
-    Runtime.Stats.TurkeyBossShare = 0
-    Runtime.Stats.TurkeyBossHealth = 0
-    Runtime.Stats.TurkeyBossMaxHealth = 0
-    Runtime.Cache.TurkeyBossEngagedAt = 0
-    activeFarmTarget = nil
-    Runtime.Cache.ActiveTargetCopy.model = nil
-    Runtime.Cache.TapTargets = nil
-
-    local retPos = Runtime.Cache.TurkeyBossReturnPos
-    Runtime.Cache.TurkeyBossReturnPos = nil
-    if not IsMoveLocked() then
-        local _, hrp = GetCharacter()
-        if hrp and typeof(retPos) == "Vector3" then
-            pcall(function() hrp.AssemblyLinearVelocity = Vector3.zero end)
-            hrp.CFrame = CFrame.new(retPos + Vector3.new(0, 2.5, 0))
-        elseif plot and type(plot.LocalTeleport) == "function" then
-            pcall(plot.LocalTeleport, plot)
-        end
-    end
-end
-
-function Runtime.Helpers.StepTurkeyBossTarget(plot)
-    if Config.AutoTurkeyBoss == false or not plot or not IsInEventInstance() or not Runtime.Helpers.IsPlotPart2Active(plot) then
-        if Runtime.Stats.FightingTurkeyBoss then DuckkEvent.Turkey.LeaveArena(plot, "disabled") end
-        return false
-    end
-
-    local shared = DuckkEvent.Turkey.GetSharedModel()
-    local alive = shared ~= nil and shared:GetAttribute("TurkeyAlive") == true
-    local endsAt = shared and tonumber(shared:GetAttribute("TurkeyEndsAt")) or 0
-    local hp = shared and tonumber(shared:GetAttribute("TurkeyHealth")) or 0
-    local maxHp = shared and tonumber(shared:GetAttribute("TurkeyMaxHealth")) or 0
-    local uid, data, model = DuckkEvent.Turkey.FindBreakable()
-    local nowSrv = workspace:GetServerTimeNow()
-
-    if not model and not (alive and (endsAt <= 0 or nowSrv < endsAt + 2)) then
-        if Runtime.Stats.FightingTurkeyBoss then DuckkEvent.Turkey.LeaveArena(plot, nil) end
-        return false
-    end
-
-    if hp <= 0 and type(data) == "table" then hp = tonumber(data.health) or 0 end
-    if maxHp <= 0 and type(data) == "table" then maxHp = tonumber(data.maxHealth) or 0 end
-    local myShare = tonumber(LocalPlayer:GetAttribute("PumpkinTurkeyShare")) or 0
-
-    -- Viability check: probe solo for 22s; if solo DPS cannot finish before timer, wait on home island until server joins
-    if Config.TurkeyBossSmartKillCheck ~= false and hp > 0 and maxHp > 0 and endsAt > 0 then
-        local secLeft = math.max(1, endsAt - nowSrv)
-        local rawTop = shared and shared:GetAttribute("TurkeyTop") or ""
-        local otherDps, otherCount, myDps = 0, 0, 0
-        if type(rawTop) == "string" and rawTop ~= "" and hp < (maxHp * 0.999) then
-            local okJ, rows = pcall(HttpService.JSONDecode, HttpService, rawTop)
-            if okJ and type(rows) == "table" then
-                for _, r in ipairs(rows) do
-                    if type(r) == "table" and type(r[1]) == "string" then
-                        if r[1] == LocalPlayer.Name then
-                            myDps = tonumber(r[3]) or 0
-                        else
-                            local d = tonumber(r[3]) or 0
-                            if d > 0 or (tonumber(r[2]) or 0) > 0 then
-                                otherCount = otherCount + 1
-                                otherDps = otherDps + d
+                        if (pass == 1 and isChaseCard) or (pass == 2) then
+                            local bOk, bRes = pcall(Modules.Network.Invoke, Modules.EventPassTypes.NET.Buy, passId, card.Key)
+                            if bOk and bRes == true then
+                                stars = stars - card.Cost
+                                spent = spent + card.Cost
+                                owned[card.Key] = true
+                                Runtime.Stats.PassClaimed = (Runtime.Stats.PassClaimed or 0) + 1
+                                Log("INFO", "[DuckkEvent] Claimed %s Pass [%s]", passId, tostring(card.Key))
+                                task.wait(0.10)
                             end
                         end
                     end
                 end
             end
         end
-        local teamDps = otherDps + math.max(myDps, (maxHp * 0.65) / 900)
-        local engagedAt = tonumber(Runtime.Cache.TurkeyBossEngagedAt) or 0
-        if otherCount == 0 and (teamDps * secLeft) < (hp * 0.90) then
-            if Runtime.Stats.FightingTurkeyBoss and engagedAt > 0 and (os.clock() - engagedAt) >= 22.0 then
-                Runtime.Cache.TurkeyBossProbedWindow = endsAt
-                DuckkEvent.Turkey.LeaveArena(plot, "solo_unkillable")
-                return false
-            elseif not Runtime.Stats.FightingTurkeyBoss and Runtime.Cache.TurkeyBossProbedWindow == endsAt then
-                return false
-            end
-        end
     end
-
-    local center = (model and model:GetPivot().Position) or Vector3.new(7930, 1998.3, 8000)
-    local standPos = Vector3.new(center.X + 18, center.Y + 3.2, center.Z)
-
-    if not Runtime.Stats.FightingTurkeyBoss then
-        local _, hrpPrev = GetCharacter()
-        if hrpPrev and HorizontalDist(hrpPrev.Position, standPos) > 400 then
-            Runtime.Cache.TurkeyBossReturnPos = hrpPrev.Position
-        end
-        Runtime.Stats.FightingTurkeyBoss = true
-        Runtime.Stats.TurkeyBossFights = (Runtime.Stats.TurkeyBossFights or 0) + 1
-        Runtime.Cache.TurkeyBossEngagedAt = os.clock()
-        Log("INFO", "[DuckkEvent] Intercepting Maple Turkey Boss (HP=%s)!", tostring(math.floor(hp)))
-    end
-
-    Runtime.Stats.TurkeyBossShare = myShare
-    Runtime.Stats.TurkeyBossHealth = hp
-    Runtime.Stats.TurkeyBossMaxHealth = maxHp
-
-    local _, hrp = GetCharacter()
-    if Config.AutoTeleportToTarget and not IsMoveLocked() and hrp then
-        if HorizontalDist(hrp.Position, center) > 35 or math.abs(hrp.Position.Y - standPos.Y) > 15 then
-            pcall(function() hrp.AssemblyLinearVelocity = Vector3.zero end)
-            hrp.CFrame = CFrame.new(standPos)
-        end
-    end
-
-    if model and uid then
-        local tCopy = Runtime.Cache.ActiveTargetCopy
-        tCopy.uid = uid
-        tCopy.model = model
-        tCopy.pos = center
-        tCopy.isBonus = true
-        tCopy.isPedestal = false
-        tCopy.isTurkeyBoss = true
-        tCopy.zone = 0
-        tCopy.rung = 8
-        tCopy.dist = hrp and HorizontalDist(hrp.Position, center) or 18
-        tCopy.score = 10000000
-        activeFarmTarget = tCopy
-        local tapPool = Runtime.Cache.TargetsBufA
-        table.clear(tapPool)
-        tapPool[1] = tCopy
-        Runtime.Cache.TapTargets = tapPool
-        Runtime.Stats.ActiveTargetUid = uid
-        Runtime.Stats.ActiveTargetDesc = string.format("TurkeyBoss (%.1f%%)", myShare * 100)
-        DuckkEvent.Combat.FocusAllPets(model)
-    end
-    return true
 end
 
 -- ============================================================================
--- 11. DUCKK SPREAD BREAKABLE FARMER, OVERLAP ZONE 8 HATCHER & PET FUSION
+-- 10. MULTI-PET 1-1 SPREAD BREAKABLE FARMER, 15HZ TAP & 0MS ORBS
 -- ============================================================================
+function DuckkEvent.Combat.EquipBest()
+    if not Config.AutoEquipBestPets or not Modules.PetCmds or type(Modules.PetCmds.EquipBest) ~= "function" then return end
+    local now = os.clock()
+    if (now - (Runtime.Cache.LastEquipBestAt or 0)) < 2.5 then return end
+    Runtime.Cache.LastEquipBestAt = now
+    callWithSavedIdentity(Modules.PetCmds.EquipBest)
+end
+
 function DuckkEvent.Combat.GetPets()
     if not Config.AutoPetFocus or not Modules.PlayerPet or not Modules.PlayerPet.GetByPlayer then return nil end
     local ok, pets = pcall(Modules.PlayerPet.GetByPlayer, LocalPlayer)
     if not ok or type(pets) ~= "table" then return nil end
     local list = {}
     for _, pet in pairs(pets) do
-        if pet and (pet.AIHold == nil or pet.AIHold == "PumpkinAutoBreak" or pet.AIHold == "PumpkinKaitun") then
+        if pet and not pet.destroyed and (pet.AIHold == nil or pet.AIHold == PET_HOLD_TAG or pet.AIHold == "PumpkinKaitun") then
             table.insert(list, pet)
         end
     end
@@ -5769,13 +4750,15 @@ function DuckkEvent.Combat.DirectPet(pet, model)
         pcall(pet.SetAnchored, pet, false)
         pcall(pet.SetTarget, pet, model)
     end
-    pet.AIHold = "PumpkinKaitun"
+    pet.AIHold = PET_HOLD_TAG
 end
 
 function DuckkEvent.Combat.FocusAllPets(model)
     local pets = DuckkEvent.Combat.GetPets()
     if not pets then return end
-    for _, p in ipairs(pets) do DuckkEvent.Combat.DirectPet(p, model) end
+    for _, p in ipairs(pets) do
+        DuckkEvent.Combat.DirectPet(p, model)
+    end
 end
 
 function DuckkEvent.Combat.SpreadPetsAcrossZone(zoneTargets)
@@ -5789,20 +4772,52 @@ function DuckkEvent.Combat.SpreadPetsAcrossZone(zoneTargets)
     end
 end
 
-function DuckkEvent.Combat.BelongsToMyPlot(model, attrs, islandBox, plotId, plotSuffix)
-    if type(attrs) == "table" and attrs.Plot ~= nil then return attrs.Plot == plotId end
-    local owner = model:GetAttribute("OwnerUsername")
-    if owner ~= nil then return owner == LocalPlayer.Name end
-    local areaId = model:GetAttribute("AreaID")
-    if type(areaId) == "string" and plotSuffix then
-        if string.sub(areaId, -#plotSuffix) == plotSuffix then return true end
-        if string.find(areaId, "_Zone_", 1, true) then return false end
+function DuckkEvent.Combat.GetBreakZoneBounds(plot)
+    local okM, model = pcall(plot.GetModel, plot)
+    if not okM or not model then return nil end
+    local ba = model:FindFirstChild("BreakArea")
+    local bz = ba and ba:FindFirstChild("BREAK_ZONES")
+    local part = bz and bz:FindFirstChildWhichIsA("BasePart")
+    if part then
+        return part.CFrame, part.Size
     end
-    return IsOnMyIsland(model, islandBox)
+    return nil
+end
+
+function DuckkEvent.Combat.BelongsToMyStore(model: Instance, attrs: any, plotId: any, areaTag: string, bzCf: CFrame?, bzSize: Vector3?): boolean
+    if type(attrs) == "table" and attrs.Plot ~= nil then
+        return tostring(attrs.Plot) == tostring(plotId)
+    end
+    local areaId = model:GetAttribute("AreaID")
+    if type(areaId) == "string" then
+        if areaId == areaTag or string.sub(areaId, -(#"_" .. #tostring(plotId))) == ("_" .. tostring(plotId)) then
+            return true
+        end
+        if string.find(areaId, "MysteryStoreZone_", 1, true) then
+            return false
+        end
+    end
+    if bzCf and bzSize and model:IsA("Model") then
+        local rel = bzCf:PointToObjectSpace(model:GetPivot().Position)
+        return math.abs(rel.X) <= (bzSize.X * 0.5 + 8) and math.abs(rel.Z) <= (bzSize.Z * 0.5 + 8)
+    end
+    return false
+end
+
+function DuckkEvent.Combat.ScoreBreakable(breakableId: string, isChest: boolean, dist: number): number
+    local lower = string.lower(breakableId)
+    local tierBonus = 1000
+    if isChest or string.find(lower, "vault", 1, true) or string.find(lower, "safe", 1, true) or string.find(lower, "chest", 1, true) then
+        tierBonus = 8000
+    elseif string.find(lower, "large", 1, true) or string.find(lower, "crate", 1, true) then
+        tierBonus = 4000
+    elseif string.find(lower, "medium", 1, true) then
+        tierBonus = 2500
+    end
+    return tierBonus - (dist * 0.35)
 end
 
 function DuckkEvent.Combat.StepFarmTargeter(plot)
-    if plot and Runtime.Helpers.StepTurkeyBossTarget(plot) then return end
     if not Config.AutoFarm or not plot or not Modules.BreakableFrontend then
         activeFarmTarget = nil
         Runtime.Stats.ActiveTargetDesc = "Idle"
@@ -5810,115 +4825,95 @@ function DuckkEvent.Combat.StepFarmTargeter(plot)
         return
     end
 
-    local pedInfo = AnalyzePedestals(plot)
-    local islandBox = GetIslandBox(plot)
     local plotId = plot:GetId()
-    local suffix = plotId and ("_" .. tostring(plotId)) or nil
-    local buttons = Runtime.Cache.Buttons
-    local _, lockMin, maxKeepSlots, _, smartLuckMode =
-        GetKeepLockSettings(nil, pedInfo.unlockedCount, plot, buttons, Runtime.Stats.TycoonComplete)
-    local lockedSet = {}
-    for _, l in ipairs(pedInfo.lockedList) do lockedSet[l.index] = true end
-
+    local areaTag = "MysteryStoreZone_" .. tostring(plotId)
+    local bzCf, bzSize = DuckkEvent.Combat.GetBreakZoneBounds(plot)
     local _, hrp = GetCharacter()
     local myPos = hrp and hrp.Position
+
     local targets = Runtime.Cache.TargetsBufA
     table.clear(targets)
 
     for _, cls in ipairs({ "Chest", "Normal" }) do
         local ok, map = pcall(Modules.BreakableFrontend.AllByInstanceAndClass, cls)
         if ok and type(map) == "table" then
+            local isChest = (cls == "Chest")
             for uid, data in pairs(map) do
                 local m = data and data.model
                 local attrs = data and data.clientAttributes
-                if m and m.Parent and DuckkEvent.Combat.BelongsToMyPlot(m, attrs, islandBox, plotId, suffix) then
-                    local isBonus = type(attrs) == "table" and ((attrs.OrchardChest ~= nil) or (attrs.HayPile == true)) or false
-                    local pedIdx = type(attrs) == "table" and attrs.PumpkinPedestal or nil
-                    local rung = type(attrs) == "table" and (tonumber(attrs.PumpkinRung) or 1) or 1
-
-                    local allow = false
-                    if isBonus and Config.FarmOrchardAndHay then
-                        allow = true
-                    elseif type(pedIdx) == "number" then
-                        if not lockedSet[pedIdx] and not DuckkEvent.Pedestals.IsProtectedFromFarm(pedInfo, maxKeepSlots, pedIdx, rung, lockMin, smartLuckMode) then
-                            allow = true
-                        end
-                    else
-                        allow = true
-                    end
-
-                    if allow then
-                        local pos = m:GetPivot().Position
-                        local dist = myPos and HorizontalDist(myPos, pos) or 0
-                        local zn = tonumber(data.zoneNumber) or tonumber(attrs and attrs.ZoneNumber) or tonumber(m:GetAttribute("ZoneNumber")) or 1
-                        local score = isBonus and (1e6 - dist * 0.25)
-                            or ((type(pedIdx) == "number") and (50000 + rung * 500 - dist * 0.25) or (5000 + zn * 2000 - dist * 0.25))
-                        table.insert(targets, {
-                            uid = tostring(uid),
-                            model = m,
-                            pos = pos,
-                            isBonus = isBonus,
-                            isPedestal = (type(pedIdx) == "number"),
-                            isTurkeyBoss = false,
-                            zone = zn,
-                            rung = rung,
-                            dist = dist,
-                            score = score,
-                        })
-                    end
+                if m and m.Parent and m:IsA("Model") and DuckkEvent.Combat.BelongsToMyStore(m, attrs, plotId, areaTag, bzCf, bzSize) then
+                    local pos = m:GetPivot().Position
+                    local dist = myPos and HorizontalDist(myPos, pos) or 0
+                    local bId = tostring((data and (data.breakableId or data.id)) or m:GetAttribute("BreakableID") or cls)
+                    local score = DuckkEvent.Combat.ScoreBreakable(bId, isChest, dist)
+                    table.insert(targets, {
+                        uid = tostring(uid),
+                        model = m,
+                        pos = pos,
+                        id = bId,
+                        isChest = isChest,
+                        dist = dist,
+                        score = score,
+                    })
                 end
             end
         end
     end
 
     Runtime.Cache.TapTargets = targets
+
+    -- Handle StockPad JIT positioning vs BreakZone positioning
+    if Config.AutoTeleportToTarget and not IsMoveLocked() and hrp then
+        if Runtime.Cache.WantStandOnStockPad and typeof(Runtime.Cache.StockPadTargetPos) == "Vector3" then
+            local spPos = Runtime.Cache.StockPadTargetPos
+            if HorizontalDist(hrp.Position, spPos) > 3.2 or math.abs(hrp.Position.Y - spPos.Y) > 6 then
+                pcall(function()
+                    hrp.AssemblyLinearVelocity = Vector3.zero
+                    hrp.AssemblyAngularVelocity = Vector3.zero
+                end)
+                hrp.CFrame = CFrame.new(spPos)
+            end
+        elseif #targets > 0 then
+            table.sort(targets, function(a, b) return a.score > b.score end)
+            local chosenMove = targets[1]
+            if chosenMove.dist > 15 then
+                MoveNear(chosenMove.pos, 13)
+            end
+        elseif bzCf then
+            local center = bzCf.Position + Vector3.new(0, 3.2, 0)
+            if HorizontalDist(hrp.Position, center) > 35 then
+                MoveNear(center, 10)
+            end
+        end
+    end
+
     if #targets == 0 then
         activeFarmTarget = nil
-        Runtime.Stats.ActiveTargetDesc = "Waiting spawn"
+        Runtime.Stats.ActiveTargetDesc = Runtime.Cache.WantStandOnStockPad and "StockPad (VIP)" or "Waiting Breakables"
         return
     end
-    table.sort(targets, function(a, b) return a.score > b.score end)
 
+    table.sort(targets, function(a, b) return a.score > b.score end)
     local chosen = targets[1]
     activeFarmTarget = chosen
     Runtime.Stats.ActiveTargetUid = chosen.uid
-    Runtime.Stats.ActiveTargetDesc = chosen.isBonus and "BonusChest"
-        or (chosen.isPedestal and ("Pedestal-R" .. tostring(chosen.rung)) or ("Zone-" .. tostring(chosen.zone)))
+    Runtime.Stats.ActiveTargetDesc = Runtime.Cache.WantStandOnStockPad
+        and ("StockPad + " .. chosen.id)
+        or chosen.id
 
-    if Config.AutoTeleportToTarget and not IsMoveLocked() and not Runtime.Cache.WildRerollActive then
-        local standPos = Runtime.Stats.IsHatching and Runtime.Cache.ActiveHatchStandPos or nil
-        if standPos and hrp then
-            if HorizontalDist(hrp.Position, standPos) > 5 or math.abs(hrp.Position.Y - standPos.Y) > 8 then
-                pcall(function() hrp.AssemblyLinearVelocity = Vector3.zero end)
-                hrp.CFrame = CFrame.new(standPos)
-            end
-        elseif not Runtime.Stats.IsHatching and chosen.dist > 14 then
-            MoveNear(chosen.pos, 13)
-        end
+    if Config.AutoSpreadZoneBreakables ~= false and #targets > 1 then
+        DuckkEvent.Combat.SpreadPetsAcrossZone(targets)
+    else
+        DuckkEvent.Combat.FocusAllPets(chosen.model)
     end
-
-    if not chosen.isBonus and not chosen.isPedestal and Config.AutoSpreadZoneBreakables ~= false then
-        local zPool = {}
-        for _, t in ipairs(targets) do
-            if not t.isBonus and not t.isPedestal and t.zone == chosen.zone then
-                table.insert(zPool, t)
-            end
-        end
-        if #zPool > 0 then
-            DuckkEvent.Combat.SpreadPetsAcrossZone(zPool)
-            return
-        end
-    end
-    DuckkEvent.Combat.FocusAllPets(chosen.model)
 end
 
 local function StepRapidTap()
     if not Config.AutoTap or not Modules.Network or not Modules.Network.UnreliableFire then return end
     local _, hrp = GetCharacter()
     if not hrp then return end
-    local reach = (activeFarmTarget and activeFarmTarget.isTurkeyBoss) and Runtime.Helpers.GetTurkeyReach() or 18
     if activeFarmTarget and activeFarmTarget.model and activeFarmTarget.model.Parent then
-        if HorizontalDist(hrp.Position, activeFarmTarget.model:GetPivot().Position) <= reach then
+        if HorizontalDist(hrp.Position, activeFarmTarget.model:GetPivot().Position) <= 20 then
             pcall(Modules.Network.UnreliableFire, "Breakables_PlayerDealDamage", activeFarmTarget.uid)
             return
         end
@@ -5926,7 +4921,7 @@ local function StepRapidTap()
     local pool = Runtime.Cache.TapTargets
     if type(pool) == "table" then
         for _, e in ipairs(pool) do
-            if e.model and e.model.Parent and HorizontalDist(hrp.Position, e.model:GetPivot().Position) <= 18 then
+            if e.model and e.model.Parent and HorizontalDist(hrp.Position, e.model:GetPivot().Position) <= 20 then
                 pcall(Modules.Network.UnreliableFire, "Breakables_PlayerDealDamage", e.uid)
                 return
             end
@@ -5990,233 +4985,12 @@ local function SweepDrops()
     if #batch > 0 then FireOrbsCollect(batch) end
 end
 
--- Pet Power, Egg Hatcher & Gold/Rainbow Fusion
-function DuckkEvent.Hatch.GetPetDamage(data, pd)
-    if type(data) ~= "table" or type(data.id) ~= "string" then return 0, false end
-    local cat = Runtime.Helpers.GetChaseCategory(data.id, pd)
-    if cat then return (cat == "Gargantuan" and 4.0 or (cat == "Titanic" and 2.0 or 1.1)), true end
-    local inst = Modules.PetItem and type(Modules.PetItem.From) == "function" and select(2, pcall(Modules.PetItem.From, Modules.PetItem, data)) or nil
-    if inst and Modules.PumpkinDamageUtil and type(Modules.PumpkinDamageUtil.PetHit) == "function" then
-        local okH, dmg = pcall(Modules.PumpkinDamageUtil.PetHit, inst, 0, nil, true)
-        if okH and type(dmg) == "number" and dmg > 0 then return dmg, false end
-    end
-    return (pd and tonumber(pd.power)) or 1, false
-end
-
-function DuckkEvent.Hatch.GetTeamSnapshot()
-    local maxEquip = Runtime.Helpers.GetMaxEquippedPets()
-    local invPets = Runtime.Helpers.GetSaveInventory("Pet")
-    local petsDir = Modules.Directory and Modules.Directory.Pets
-    local powers = {}
-    if type(invPets) == "table" then
-        for _, d in pairs(invPets) do
-            if type(d) == "table" and type(d.id) == "string" then
-                local pd = SafeDirLookup(petsDir, d.id)
-                local pw, isEx = DuckkEvent.Hatch.GetPetDamage(d, pd)
-                local amt = math.min(maxEquip, math.max(1, math.floor(tonumber(d._am) or 1)))
-                for _ = 1, amt do
-                    table.insert(powers, isEx and 1e18 or pw)
-                end
-            end
-        end
-    end
-    table.sort(powers, function(a, b) return a > b end)
-    local best = powers[1] or 0
-    local weakest = (#powers >= maxEquip) and powers[maxEquip] or 0
-    return { maxEquip = maxEquip, owned = #powers, best = best, weakest = weakest }
-end
-
-function DuckkEvent.Hatch.EquipBest()
-    if not Config.AutoEquipBestPets or not Modules.PetCmds then return end
-    local now = os.clock()
-    if (now - (Runtime.Cache.LastEquipBestAt or 0)) < 1.0 then return end
-    Runtime.Cache.LastEquipBestAt = now
-    if Modules.PetCmds.EquipBest then pcall(Modules.PetCmds.EquipBest) end
-end
-
-local EGG_FALLBACK_COST = {
-    ["Cocoa Cabin Egg"] = 200, ["Apple Orchard Egg"] = 1000, ["Hayride Hill Egg"] = 4000,
-    ["Cider Mill Egg"] = 8000, ["Golden Grove Egg"] = 16000, ["Pine Woods Egg"] = 128000,
-    ["Maple Creek Egg"] = 1024000, ["Golden Ridge Egg"] = 8192000,
-}
-
-function DuckkEvent.Hatch.GetEggCost(eggName)
-    local isP2 = (eggName == "Pine Woods Egg" or eggName == "Maple Creek Egg" or eggName == "Golden Ridge Egg")
-    local m1 = tonumber(GetFlag("PumpkinTycoon_EggCostMult", 1)) or 1
-    local m2 = isP2 and (tonumber(GetFlag("PumpkinTycoon_EggCostMultP2", 1)) or 1) or 1
-    local dirEggs = Modules.Directory and Modules.Directory.Eggs
-    local info = dirEggs and SafeDirLookup(dirEggs, eggName)
-    local base = (info and (info.overrideCost or info.cost)) or EGG_FALLBACK_COST[eggName] or 16000
-    return math.max(1, math.round(base * math.max(0.01, m1 * m2)))
-end
-
-function DuckkEvent.Hatch.FindIslandEgg(plot, buttons, preferHighestUnlocked)
-    if not plot or not Modules.CustomEggsCmds or not Modules.CustomEggsCmds.All then return nil, nil, nil, nil end
-    local ok, allEggs = pcall(Modules.CustomEggsCmds.All)
-    if not ok or type(allEggs) ~= "table" then return nil, nil, nil, nil end
-
-    local islandBox = GetIslandBox(plot)
-    local ownedNames = {}
-    local order = {}
-    if not preferHighestUnlocked and type(Config.TargetEggName) == "string" then
-        table.insert(order, Config.TargetEggName)
-    end
-    if PT and type(PT.ZONES) == "table" then
-        local maxZ = GetZoneCount(plot)
-        for i = math.min(#PT.ZONES, maxZ), 1, -1 do
-            local z = PT.ZONES[i]
-            if z and z.Egg and Modules.PumpkinButtonsUtil and Modules.PumpkinButtonsUtil.Owned(buttons, z.Section .. "_Egg") then
-                ownedNames[z.Egg] = true
-                table.insert(order, z.Egg)
-            end
-        end
-    end
-
-    for _, name in ipairs(order) do
-        if ownedNames[name] then
-            for uid, egg in pairs(allEggs) do
-                if type(egg) == "table" and egg._id == name and egg._destroyed ~= true then
-                    local pos = egg._position or (egg._model and egg._model:GetPivot().Position)
-                    if pos and (not islandBox or not PT.OnIsland or PT.OnIsland(islandBox.cf, islandBox.size, pos)) then
-                        return tostring(egg._uid or uid), name, pos, tonumber(egg._maxEggCount)
-                    end
-                end
-            end
-        end
-    end
-    return nil, nil, nil, nil
-end
-
-function DuckkEvent.Hatch.EvaluateBootstrap(plot, buttons)
-    Runtime.Cache.ReserveEarlyEggCost = 0
-    if not Config.AutoHatch or not Config.AutoEarlyHatchForDamage or not plot then return false end
-    local eggUid, eggName, eggPos, eggMax = DuckkEvent.Hatch.FindIslandEgg(plot, buttons, true)
-    if not eggUid or not eggPos then return false end
-
-    local cost = DuckkEvent.Hatch.GetEggCost(eggName)
-    local snap = DuckkEvent.Hatch.GetTeamSnapshot()
-    local hatched = Runtime.Cache.EarlyHatchedByEgg[eggName] or 0
-
-    if snap.owned < snap.maxEquip and hatched < snap.maxEquip then
-        Runtime.Cache.ReserveEarlyEggCost = cost
-        return true, eggUid, eggName, eggPos, eggMax, cost, (snap.maxEquip - hatched)
-    end
-
-    local dirEggs = Modules.Directory and Modules.Directory.Eggs
-    local info = dirEggs and SafeDirLookup(dirEggs, eggName)
-    local commonId = info and type(info.pets) == "table" and info.pets[1] and info.pets[1][1] or nil
-    local commonDmg = commonId and select(1, DuckkEvent.Hatch.GetPetDamage({ id = commonId }, SafeDirLookup(Modules.Directory and Modules.Directory.Pets, commonId))) or 0
-    local rainbowReady = Modules.PumpkinButtonsUtil and Modules.PumpkinButtonsUtil.Owned(buttons, "RainbowMachine") == true
-    local targetMult = rainbowReady and 3.8 or 1.8
-
-    if commonDmg > 0 and snap.weakest < (commonDmg * targetMult) and hatched < 450 then
-        local coins = GetCurrency((PT and PT.COIN) or "PumpkinTycoonCoins")
-        if coins >= (cost * 15) then
-            Runtime.Cache.ReserveEarlyEggCost = cost
-            return true, eggUid, eggName, eggPos, eggMax, cost, (450 - hatched)
-        end
-    end
-    return false
-end
-
-local GOLDEN_RIDGE_OVERLAP_OFFSET = Vector3.new(16.17, -4.13, 5.76)
-
-local function StepHatch(plot, buttons, tycoonComplete)
-    local function halt()
-        Runtime.Cache.HatchInFlight = false
-        Runtime.Stats.IsHatching = false
-        Runtime.Cache.ActiveHatchEggPos = nil
-        Runtime.Cache.ActiveHatchStandPos = nil
-    end
-
-    if not Config.AutoHatch or not plot or Runtime.Stats.FightingTurkeyBoss or Runtime.Cache.WildRerollActive then
-        halt()
-        return
-    end
-    if IsMoveLocked() or (Runtime.Cache.HatchYieldUntil or 0) > os.clock() then
-        halt()
-        return
-    end
-
-    local zoneHatchOn = Runtime.Helpers.IsEarlyZoneHatchActive(plot, buttons)
-    local isEarly, eggUid, eggName, eggPos, eggMax, eggCost, capRem = false, nil, nil, nil, nil, 0, nil
-
-    if Config.RushButtonsFirst and not tycoonComplete and not zoneHatchOn then
-        local okBoot
-        okBoot, eggUid, eggName, eggPos, eggMax, eggCost, capRem = DuckkEvent.Hatch.EvaluateBootstrap(plot, buttons)
-        if not okBoot then halt() return end
-        isEarly = true
-    else
-        eggUid, eggName, eggPos, eggMax = DuckkEvent.Hatch.FindIslandEgg(plot, buttons, false)
-        if not eggUid or not eggPos then halt() return end
-        eggCost = DuckkEvent.Hatch.GetEggCost(eggName)
-    end
-
-    local coins = GetCurrency((PT and PT.COIN) or "PumpkinTycoonCoins")
-    if zoneHatchOn and not tycoonComplete and Config.AutoBuyButtons ~= false then
-        local nextBtn = Runtime.Helpers.GetNextBuyableButtonMinPrice(plot, buttons, tycoonComplete)
-        if nextBtn and coins >= nextBtn then
-            Runtime.Cache.ButtonBuyRequestedAt = os.clock()
-            task.wait(0.12)
-            return
-        end
-    end
-    if coins < eggCost then halt() return end
-
-    local maxHatch = (Modules.EggCmds and Modules.EggCmds.GetMaxHatch and select(2, pcall(Modules.EggCmds.GetMaxHatch))) or 1
-    if type(eggMax) == "number" and eggMax >= 1 then maxHatch = math.min(maxHatch, eggMax) end
-    if isEarly and type(capRem) == "number" then maxHatch = math.min(maxHatch, math.max(1, capRem)) end
-    local batch = math.clamp(math.floor(coins / eggCost), 1, maxHatch)
-
-    if Config.HatchDisableAnimation then
-        if Workspace:GetAttribute("GlobalInstantHatch") ~= true then
-            pcall(Workspace.SetAttribute, Workspace, "GlobalInstantHatch", true)
-        end
-        if type(Modules.Variables) == "table" then
-            Modules.Variables.OpeningEgg = 0
-            Modules.Variables.MessageOpen = false
-        end
-    end
-
-    local standPos = nil
-    if eggName == "Golden Ridge Egg" then
-        local okCf, plotCf = pcall(plot.GetCFrame, plot)
-        if okCf and typeof(plotCf) == "CFrame" then
-            standPos = eggPos + plotCf:VectorToWorldSpace(GOLDEN_RIDGE_OVERLAP_OFFSET)
-        end
-    end
-
-    Runtime.Cache.ActiveHatchEggPos = eggPos
-    Runtime.Cache.ActiveHatchStandPos = standPos
-    Runtime.Stats.IsHatching = true
-    Runtime.Cache.HatchInFlight = true
-
-    local _, hrp = GetCharacter()
-    if hrp then
-        local targetPos = standPos or eggPos
-        if HorizontalDist(hrp.Position, targetPos) > (standPos and 5 or 26) then
-            pcall(function() hrp.AssemblyLinearVelocity = Vector3.zero end)
-            hrp.CFrame = CFrame.new(standPos or (eggPos + Vector3.new(0, 2.5, 4)))
-            task.wait(0.20)
-        end
-    end
-
-    local ok, res = pcall(Modules.Network.Invoke, "CustomEggs_Hatch", eggUid, batch)
-    Runtime.Cache.HatchInFlight = false
-    if ok and res == true then
-        Runtime.Helpers.RecordCoinsSpent(batch * eggCost)
-        Runtime.Stats.EggsHatched = (Runtime.Stats.EggsHatched or 0) + batch
-        if isEarly then
-            Runtime.Cache.EarlyHatchedByEgg[eggName] = (Runtime.Cache.EarlyHatchedByEgg[eggName] or 0) + batch
-            DuckkEvent.Hatch.EquipBest()
-        end
-    end
-end
-
--- Gold & Rainbow Pet Fusion (with Daycare / Equipped / Locked / Shiny protection)
+-- ============================================================================
+-- 11. DAYCARE UID HELPER & STAT PET CRAFT PROTECTION GUARD
+-- ============================================================================
 function Craft.CollectDaycareUIDs(cmdModule, daycareUids)
     if not cmdModule or type(cmdModule.GetActive) ~= "function" then return end
-    local ok, active = pcall(cmdModule.GetActive)
+    local ok, active = callWithSavedIdentity(cmdModule.GetActive)
     if not ok or type(active) ~= "table" then return end
     for slotKey, entry in pairs(active) do
         if type(slotKey) == "string" and slotKey ~= "" then daycareUids[slotKey] = true end
@@ -6230,28 +5004,16 @@ function Craft.CollectDaycareUIDs(cmdModule, daycareUids)
     end
 end
 
-function DuckkEvent.Fusion.GetEventPetWhitelist()
-    if Runtime.Cache.CraftEventPetSet then return Runtime.Cache.CraftEventPetSet end
-    local set = {}
-    if Modules.PumpkinDamageUtil and type(Modules.PumpkinDamageUtil.EventPets) == "function" then
-        local ok, ev = pcall(Modules.PumpkinDamageUtil.EventPets, true)
-        if ok and type(ev) == "table" then
-            for id in pairs(ev) do if type(id) == "string" then set[id] = true end end
-        end
-    end
-    if next(set) ~= nil then Runtime.Cache.CraftEventPetSet = set end
-    return set
-end
-
-function DuckkEvent.Fusion.Step(plot, buttons)
-    if not plot or not Modules.Network then return end
+function DuckkEvent.Fusion.Step()
+    -- Disabled by default in Update 104: fusing 10x Crystal Dumpling Monkey (28.6M) -> Gold (19.9M) loses 30%-51% RAP!
+    if Config.ProtectStatPetsFromCraft ~= false then return end
+    if not Config.AutoMakeGold and not Config.AutoMakeRainbow then return end
     local now = os.clock()
-    local interval = Runtime.Stats.TycoonComplete and 25.0 or 6.0
-    if (now - (Runtime.Cache.LastCraftCheckAt or 0)) < interval then return end
+    if (now - (Runtime.Cache.LastCraftCheckAt or 0)) < 15.0 then return end
     Runtime.Cache.LastCraftCheckAt = now
 
     local invPets = Runtime.Helpers.GetSaveInventory("Pet")
-    if not invPets then return end
+    if not invPets or not Modules.Network then return end
 
     local daycare = {}
     Craft.CollectDaycareUIDs(Modules.DaycareCmds, daycare)
@@ -6259,7 +5021,7 @@ function DuckkEvent.Fusion.Step(plot, buttons)
 
     local equipped = {}
     if Modules.PetCmds and type(Modules.PetCmds.GetEquipped) == "function" then
-        local okEq, eqList = pcall(Modules.PetCmds.GetEquipped)
+        local okEq, eqList = callWithSavedIdentity(Modules.PetCmds.GetEquipped)
         if okEq and type(eqList) == "table" then
             for _, eq in pairs(eqList) do
                 local u = type(eq) == "table" and (eq.uid or eq._uid) or (type(eq) == "string" and eq or nil)
@@ -6268,144 +5030,101 @@ function DuckkEvent.Fusion.Step(plot, buttons)
         end
     end
 
-    local whitelist = DuckkEvent.Fusion.GetEventPetWhitelist()
+    local anchorUid = select(1, DuckkEvent.Boxes.GetBestStatPetAnchor())
     local petsDir = Modules.Directory and Modules.Directory.Pets
-    local minBatch = Runtime.Stats.TycoonComplete and 5 or 1
-
     local machines = {
-        { on = Config.AutoMakeGold, btn = "GoldMachine", remote = "GoldMachine_Activate", ptMatch = 0, stat = "GoldCrafted", perk = "GoldReduction" },
-        { on = Config.AutoMakeRainbow, btn = "RainbowMachine", remote = "RainbowMachine_Activate", ptMatch = 1, stat = "RainbowCrafted", perk = "RainbowReduction" },
+        { on = Config.AutoMakeGold, remote = "GoldMachine_Activate", ptMatch = 0, stat = "GoldCrafted" },
+        { on = Config.AutoMakeRainbow, remote = "RainbowMachine_Activate", ptMatch = 1, stat = "RainbowCrafted" },
     }
 
     for _, m in ipairs(machines) do
-        if m.on ~= false and Modules.PumpkinButtonsUtil and Modules.PumpkinButtonsUtil.Owned(buttons, m.btn) then
-            local cost = 10
-            if Modules.MasteryCmds and type(Modules.MasteryCmds.HasPerk) == "function" then
-                local okH, has = pcall(Modules.MasteryCmds.HasPerk, "Pets", m.perk)
-                if okH and has and Modules.MasteryCmds.GetPerkPower then
-                    local okP, p = pcall(Modules.MasteryCmds.GetPerkPower, "Pets", m.perk)
-                    if okP and type(p) == "number" then cost = math.max(1, 10 - math.floor(p)) end
-                end
-            end
-
-            invPets = Runtime.Helpers.GetSaveInventory("Pet") or invPets
-            local plans = {}
+        if m.on == true then
             for uid, d in pairs(invPets) do
                 local uStr = tostring(uid)
                 local ptVal = tonumber(d.pt) or 0
                 if type(d) == "table" and type(d.id) == "string"
                     and ptVal == m.ptMatch
                     and not daycare[uStr]
+                    and uStr ~= anchorUid
+                    and not BOX5_VALUABLE_STAT_PETS[d.id]
                     and d._lk ~= true and d.sh ~= true
-                    and (next(whitelist) == nil or whitelist[d.id] == true)
+                    and ROSTER_SLOT_DAMAGE[d.id] ~= nil
                 then
                     local pd = SafeDirLookup(petsDir, d.id)
                     if not Runtime.Helpers.GetChaseCategory(d.id, pd) then
                         local avail = math.max(1, math.floor(tonumber(d._am) or 1)) - (equipped[uStr] or 0)
-                        local crafts = math.floor(avail / cost)
-                        if crafts >= minBatch then
-                            table.insert(plans, { uid = uid, id = d.id, crafts = math.min(crafts, 25) })
+                        local crafts = math.floor(avail / 10)
+                        if crafts >= 1 then
+                            local batch = math.min(crafts, 25)
+                            local okC, resC, _, shinyCnt = pcall(Modules.Network.Invoke, m.remote, uid, batch)
+                            if okC and resC == true then
+                                Runtime.Stats[m.stat] = (Runtime.Stats[m.stat] or 0) + batch
+                                Runtime.Stats.ShinyCrafted = (Runtime.Stats.ShinyCrafted or 0) + (tonumber(shinyCnt) or 0)
+                                task.wait(0.08)
+                            end
                         end
                     end
                 end
-            end
-
-            if #plans > 0 then
-                WithMachinePad(plot, m.btn, 80, function()
-                    for _, pl in ipairs(plans) do
-                        if not IsRunning() then break end
-                        ExtendMachineSession(5.0)
-                        local okC, resC, _, shinyCnt = pcall(Modules.Network.Invoke, m.remote, pl.uid, pl.crafts)
-                        if okC and resC == true then
-                            Runtime.Stats[m.stat] = (Runtime.Stats[m.stat] or 0) + pl.crafts
-                            Runtime.Stats.ShinyCrafted = (Runtime.Stats.ShinyCrafted or 0) + (tonumber(shinyCnt) or 0)
-                            Log("INFO", "[DuckkEvent] Fused %dx [%s] at %s", pl.crafts, pl.id, m.btn)
-                            task.wait(0.08)
-                        else
-                            break
-                        end
-                    end
-                end, { standOnPad = true, closeModal = true })
-                DuckkEvent.Hatch.EquipBest()
             end
         end
     end
 end
 
+
 -- ============================================================================
--- 12B. KAITUN BLACK DASHBOARD UI
+-- 12B. KAITUN NATIVE DASHBOARD UI (PLAYERGUI, DISPLAYORDER 999999, UPDATE 104)
 -- ============================================================================
 local UI = {
-    COMPACT_SUFFIXES = {
-        { 1e39, "Dd" }, { 1e36, "Ud" }, { 1e33, "Dc" }, { 1e30, "No" },
-        { 1e27, "Oc" }, { 1e24, "Sp" }, { 1e21, "Sx" }, { 1e18, "Qi" },
-        { 1e15, "Qa" }, { 1e12, "T" },  { 1e9,  "B" },  { 1e6,  "M" },  { 1e3, "K" },
-    },
-    KEEP_RUNG_SHORT = {
-        [2] = "Rare", [3] = "Epic", [4] = "Leg", [5] = "Myth", [6] = "Exotic", [7] = "Divine", [8] = "Secret",
+    COMPACT_UNITS = {
+        { 1e15, "Qa" },
+        { 1e12, "T" },
+        { 1e9,  "B" },
+        { 1e6,  "M" },
+        { 1e3,  "K" },
     },
     BOOST_IDS_FALLBACK = {
-        Coins = { "PumpkinTycoonCoins1", "PumpkinTycoonCoins2", "PumpkinTycoonCoins3" },
-        Damage = { "PumpkinTycoonDamage1", "PumpkinTycoonDamage2", "PumpkinTycoonDamage3" },
-        IslandLuck = { "PumpkinTycoonIslandLuck1", "PumpkinTycoonIslandLuck2", "PumpkinTycoonIslandLuck3" },
+        CustomerRarity = { "MysteryStoreCustomerRarity1", "MysteryStoreCustomerRarity2" },
+        BoxDrops       = { "MysteryStoreBoxDrops1", "MysteryStoreBoxDrops2" },
     },
 }
 
-function UI.FormatTime(seconds)
-    seconds = math.max(0, tonumber(seconds) or 0)
-    return string.format("%02d:%02d:%02d", math.floor(seconds / 3600), math.floor((seconds % 3600) / 60), math.floor(seconds % 60))
+function UI.FormatTime(seconds: number): string
+    local total = math.max(0, math.floor(tonumber(seconds) or 0))
+    local h = math.floor(total / 3600)
+    local m = math.floor((total % 3600) / 60)
+    local s = total % 60
+    return string.format("%02d:%02d:%02d", h, m, s)
 end
 
-function UI.FormatCompactNumber(n)
-    n = tonumber(n) or 0
+function UI.FormatCompactNumber(val: any): string
+    local n = tonumber(val) or 0
     if n ~= n or n == math.huge or n == -math.huge then return "0" end
-    local sign = ""
-    if n < 0 then
-        sign = "-"
-        n = -n
-    end
-    if n < 1000 then return sign .. tostring(math.floor(n)) end
-    for idx, entry in ipairs(UI.COMPACT_SUFFIXES) do
-        if n >= entry[1] then
-            local rounded = math.floor((n / entry[1]) * 100 + 0.5) / 100
-            if rounded >= 1000 and idx > 1 then
-                entry = UI.COMPACT_SUFFIXES[idx - 1]
-                rounded = math.floor((n / entry[1]) * 100 + 0.5) / 100
-            end
-            local text = string.format("%.2f", rounded):gsub("%.00$", ""):gsub("(%.[1-9])0$", "%1")
-            return sign .. text .. entry[2]
+    local sign = n < 0 and "-" or ""
+    n = math.abs(n)
+    for _, entry in ipairs(UI.COMPACT_UNITS) do
+        local threshold = entry[1] :: number
+        local suffix = entry[2] :: string
+        if n >= threshold then
+            local scaled = n / threshold
+            local fmt = (scaled >= 100 and "%.0f") or (scaled >= 10 and "%.1f") or "%.2f"
+            local text = string.format(fmt, scaled):gsub("%.0+$", ""):gsub("(%.%d-)0+$", "%1")
+            return sign .. text .. suffix
         end
     end
     return sign .. tostring(math.floor(n))
 end
 
-function UI.FormatIslandLuck(val)
-    val = tonumber(val) or 0
-    if val ~= val or val == math.huge or val == -math.huge or val < 0 then val = 0 end
-    local rounded = math.floor(val + 0.5)
-    if rounded >= 1e6 then return "+" .. UI.FormatCompactNumber(rounded) .. "%" end
-    return "+" .. Runtime.Helpers.FormatCommas(rounded) .. "%"
-end
-
-function UI.FormatShortTimer(sec)
-    sec = tonumber(sec) or 0
-    if sec ~= sec or sec <= 0 or sec == math.huge then return "Off" end
-    local s = math.max(1, math.floor(sec))
+function UI.FormatShortTimer(sec: any): string
+    local v = tonumber(sec) or 0
+    if v ~= v or v <= 0 or v == math.huge then return "Off" end
+    local s = math.max(1, math.floor(v))
     if s < 60 then return string.format("%ds", s) end
     if s < 3600 then return string.format("%dm%02ds", math.floor(s / 60), s % 60) end
     return string.format("%dh%02dm", math.floor(s / 3600), math.floor((s % 3600) / 60))
 end
 
-function UI.FormatKeepLabel(keepRung)
-    if type(keepRung) == "string" and keepRung ~= "" then return keepRung end
-    local r = math.floor(tonumber(keepRung) or 0)
-    if r <= 0 or r == 1 then return "Off" end
-    local shortName = UI.KEEP_RUNG_SHORT[r]
-    return shortName and string.format("%s (%d+)", shortName, r) or string.format("R%d+", r)
-end
-
-function Runtime.Helpers.GetAxisBoostSeconds(axis)
-    local ids = (Modules.PumpkinBoostsUtil and Modules.PumpkinBoostsUtil.IDS and Modules.PumpkinBoostsUtil.IDS[axis])
+function Runtime.Helpers.GetAxisBoostSeconds(axis: string): number
+    local ids = (Modules.MysteryBoostsUtil and Modules.MysteryBoostsUtil.IDS and Modules.MysteryBoostsUtil.IDS[axis])
         or UI.BOOST_IDS_FALLBACK[axis]
     if type(ids) ~= "table" then return 0 end
     local pausedSum, activeMax = 0, 0
@@ -6414,8 +5133,8 @@ function Runtime.Helpers.GetAxisBoostSeconds(axis)
         local sec = boostId and GetBoostTimerSeconds(boostId) or 0
         if sec > 0 then
             local isPaused = false
-            if Modules.BoostCmds and Modules.BoostCmds.IsTierPaused then
-                local okP, paused = pcall(Modules.BoostCmds.IsTierPaused, boostId)
+            if Modules.BoostCmds and type(Modules.BoostCmds.IsTierPaused) == "function" then
+                local okP, paused = callWithSavedIdentity(Modules.BoostCmds.IsTierPaused, boostId)
                 isPaused = okP and paused == true
             end
             if isPaused then
@@ -6428,35 +5147,14 @@ function Runtime.Helpers.GetAxisBoostSeconds(axis)
     return pausedSum + activeMax
 end
 
-function UI.ReadPedestalLockCounts(plot)
-    if not plot then return 0, 0 end
-    local raw = Runtime.Helpers.GetPlotSave(plot, VAR.Pedestals)
-    if type(raw) ~= "table" then return tonumber(Runtime.Stats.LockedPedestals) or 0, tonumber(Runtime.Stats.MaxKeepSlots) or 0 end
-    local maxPed = (PT and PT.MAX_PEDESTALS) or 8
-    local unlocked, locked = 0, 0
-    for i = 1, maxPed do
-        local entry = raw[i]
-        if type(entry) == "table" and entry.Unlocked == true then
-            unlocked = unlocked + 1
-            if type(entry.Standing) == "table" and entry.Locked == true then
-                locked = locked + 1
-            end
-        end
+function UI.ReadTopSellersStatus(): string
+    local now = os.clock()
+    if Runtime.Cache.TopSellersText and (now - (Runtime.Cache.TopSellersReadAt or 0)) < 12.0 then
+        return Runtime.Cache.TopSellersText
     end
-    local effKeep, lockMin, maxKeep, _, smartLuckMode =
-        GetKeepLockSettings(nil, unlocked, plot, Runtime.Cache.Buttons, Runtime.Stats.TycoonComplete)
-    if smartLuckMode then
-        local _, keepList, sumLuck, luckCap = Runtime.Helpers.ComputeSmartLuckKeepSet(AnalyzePedestals(plot), lockMin, maxKeep)
-        maxKeep = math.max(#keepList, (sumLuck < luckCap) and maxKeep or #keepList)
-        effKeep = "Luck100"
-    end
-    Runtime.Stats.LockedPedestals = locked
-    Runtime.Stats.MaxKeepSlots = maxKeep
-    return locked, maxKeep, effKeep
-end
+    Runtime.Cache.TopSellersReadAt = now
 
-function UI.ReadCatchesTopStatus()
-    local boardId = (Modules.PumpkinContestsUtil and Modules.PumpkinContestsUtil.BOARD_ID) or "PumpkinTycoonCatches"
+    local boardId = (Modules.MysteryBoardUtil and Modules.MysteryBoardUtil.BOARD_ID) or "MysteryStoreSales"
     local lbCmds = Modules.LeaderboardCmds
     if not lbCmds and Library then
         local clientFolder = Library:FindFirstChild("Client")
@@ -6470,9 +5168,10 @@ function UI.ReadCatchesTopStatus()
         end
     end
 
-    local rank, score = nil, 0
+    local rank: number? = nil
+    local score = 0
     if lbCmds and type(lbCmds.Get) == "function" then
-        local okGet, state = pcall(lbCmds.Get, boardId)
+        local okGet, state = callWithSavedIdentity(lbCmds.Get, boardId)
         local myData = (okGet and type(state) == "table" and type(state.LocalPlayer) == "table") and state.LocalPlayer or nil
         if myData then
             local r = tonumber(myData.GlobalRank)
@@ -6486,41 +5185,60 @@ function UI.ReadCatchesTopStatus()
         end
     end
 
-    Runtime.Stats.CatchesRank = rank
-    Runtime.Stats.CatchesScore = score
+    Runtime.Stats.SalesRank = rank
+    Runtime.Stats.SalesScore = score
 
-    local tierMax = nil
+    local modeStr = tostring(Runtime.Stats.EffectiveStrategy or Config.Strategy or "CELEBRITY_BOX5_FIRST")
+    local text: string
     if rank then
-        local okDir, groups = pcall(function()
-            local contestsDir = Modules.Directory and Modules.Directory.LeaderboardContests
-            local entry = SafeDirLookup(contestsDir, boardId)
-            return type(entry) == "table" and entry.SelectGroups or nil
-        end)
-        if okDir and type(groups) == "table" then
-            for i = #groups, 1, -1 do
-                local cutoff = tonumber(groups[i])
-                if cutoff and rank <= cutoff then
-                    tierMax = math.floor(cutoff)
-                end
-            end
-        end
+        text = string.format("Top Sellers: #%s (%s pts)  |  Mode: %s",
+            Runtime.Helpers.FormatCommas(rank),
+            Runtime.Helpers.FormatCommas(score),
+            modeStr)
+    else
+        text = string.format("Top Sellers: Unranked (%s pts)  |  Mode: %s",
+            Runtime.Helpers.FormatCommas(score),
+            modeStr)
     end
-
-    if rank then
-        local rankStr = "#" .. Runtime.Helpers.FormatCommas(rank)
-        local scoreStr = Runtime.Helpers.FormatCommas(score)
-        if tierMax then
-            return string.format("Catches Top: %s (%s pts)  |  Tier: Top %s",
-                rankStr, scoreStr, Runtime.Helpers.FormatCommas(tierMax))
-        end
-        return string.format("Catches Top: %s (%s pts)", rankStr, scoreStr)
-    end
-    return string.format("Catches Top: Unranked (%s pts)", Runtime.Helpers.FormatCommas(score))
+    Runtime.Cache.TopSellersText = text
+    return text
 end
 
-function UI.FindDashboardParent()
+local function makeDraggable(dragHandle: GuiObject, targetFrame: GuiObject)
+    local dragging = false
+    local dragStart: Vector3? = nil
+    local startPos: UDim2? = nil
+
+    BindConn(dragHandle.InputBegan, function(input: InputObject)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            dragStart = input.Position
+            startPos = targetFrame.Position
+        end
+    end)
+
+    BindConn(UserInputService.InputChanged, function(input: InputObject)
+        if dragging and dragStart and startPos and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+            local delta = input.Position - dragStart
+            targetFrame.Position = UDim2.new(
+                startPos.X.Scale,
+                startPos.X.Offset + delta.X,
+                startPos.Y.Scale,
+                startPos.Y.Offset + delta.Y
+            )
+        end
+    end)
+
+    BindConn(UserInputService.InputEnded, function(input: InputObject)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = false
+        end
+    end)
+end
+
+function UI.FindDashboardParent(): PlayerGui?
     local pg = LocalPlayer and (LocalPlayer:FindFirstChild("PlayerGui") or LocalPlayer:WaitForChild("PlayerGui", 5))
-    if pg then
+    if pg and pg:IsA("PlayerGui") then
         DestroyExistingKaitunGui(pg)
         return pg
     end
@@ -6534,12 +5252,13 @@ local function InitKaitunDashboard()
         local parent = UI.FindDashboardParent()
         if not parent or not IsRunning() then return end
 
-        local C_GOLD   = Color3.fromRGB(255, 170, 0)
-        local C_DIM    = Color3.fromRGB(200, 205, 220)
+        local C_GOLD   = Color3.fromRGB(255, 175, 25)
+        local C_DIM    = Color3.fromRGB(200, 208, 224)
         local C_WHITE  = Color3.new(1, 1, 1)
-        local C_GREEN  = Color3.fromRGB(80, 220, 120)
-        local C_PURPLE = Color3.fromRGB(180, 150, 255)
+        local C_GREEN  = Color3.fromRGB(80, 225, 130)
+        local C_PURPLE = Color3.fromRGB(185, 150, 255)
         local C_CYAN   = Color3.fromRGB(90, 215, 255)
+        local C_PINK   = Color3.fromRGB(255, 115, 185)
 
         local sg = Instance.new("ScreenGui")
         sg.Name = KAITUN_GUI_NAME
@@ -6556,7 +5275,7 @@ local function InitKaitunDashboard()
         local bg = Instance.new("Frame")
         bg.Name = "BlackOverlay"
         bg.Size = UDim2.new(1, 0, 1, 0)
-        bg.BackgroundColor3 = Color3.new(0, 0, 0)
+        bg.BackgroundColor3 = Color3.fromRGB(6, 7, 10)
         bg.BackgroundTransparency = 0
         bg.BorderSizePixel = 0
         bg.ZIndex = 999
@@ -6564,88 +5283,178 @@ local function InitKaitunDashboard()
 
         local container = Instance.new("Frame")
         container.Name = "ContentContainer"
-        container.Size = UDim2.new(1, 0, 0, 440)
+        container.Size = UDim2.new(0, 760, 0, 460)
         container.AnchorPoint = Vector2.new(0.5, 0.5)
         container.Position = UDim2.new(0.5, 0, 0.5, 0)
-        container.BackgroundTransparency = 1
+        container.BackgroundColor3 = Color3.fromRGB(12, 14, 20)
+        container.BackgroundTransparency = 0.15
         container.BorderSizePixel = 0
         container.ZIndex = 1000
         container.Parent = sg
 
-        local function MkText(name, parentObj, text, size, color, bold, yPos, h)
+        local cardCorner = Instance.new("UICorner")
+        cardCorner.CornerRadius = UDim.new(0, 12)
+        cardCorner.Parent = container
+
+        local cardStroke = Instance.new("UIStroke")
+        cardStroke.Color = Color3.fromRGB(45, 52, 72)
+        cardStroke.Thickness = 1
+        cardStroke.Parent = container
+
+        makeDraggable(container, container)
+
+        local function MkText(name: string, parentObj: Instance, text: string, size: number, color: Color3, bold: boolean, yPos: number, h: number?)
             local l = Instance.new("TextLabel")
             l.Name = name
-            l.Size = UDim2.new(1, 0, 0, h or (size + 6))
-            l.Position = UDim2.new(0, 0, 0, yPos)
+            l.Size = UDim2.new(1, -24, 0, h or (size + 6))
+            l.Position = UDim2.new(0, 12, 0, yPos)
             l.BackgroundTransparency = 1
             l.Text = text
             l.Font = bold and Enum.Font.GothamBold or Enum.Font.Gotham
             l.TextSize = size
-            l.TextColor3 = color or C_WHITE
+            l.TextColor3 = color
             l.TextXAlignment = Enum.TextXAlignment.Center
             l.TextYAlignment = Enum.TextYAlignment.Center
-            l.ZIndex = 1000
+            l.ZIndex = 1001
             l.Parent = parentObj
             return l
         end
 
-        local function MkSep(parentObj, yPos)
+        local function MkSep(parentObj: Instance, yPos: number)
             local s = Instance.new("Frame")
-            s.Size = UDim2.new(0, 420, 0, 2)
-            s.Position = UDim2.new(0.5, -210, 0, yPos)
+            s.Size = UDim2.new(0, 480, 0, 2)
+            s.Position = UDim2.new(0.5, -240, 0, yPos)
             s.BackgroundColor3 = C_GOLD
-            s.BackgroundTransparency = 0.4
+            s.BackgroundTransparency = 0.45
             s.BorderSizePixel = 0
-            s.ZIndex = 1000
+            s.ZIndex = 1001
             s.Parent = parentObj
             return s
         end
 
-        MkText("lblName", container, LocalPlayer and LocalPlayer.Name or "Player", 44, C_GOLD, true, 10, 50)
-        MkSep(container, 75)
-        local lblTime      = MkText("lblTime", container, "Session Time: 00:00:00", 24, C_WHITE, true, 90, 32)
-        local lblCoins     = MkText("lblCoins", container, "Patch Coins: 0  |  Tokens: 0", 22, C_GOLD, true, 130, 32)
-        local lblGifts     = MkText("lblGifts", container, "Flannel Gifts: 0 (Bag: 0)  |  Island Luck: +0%", 22, C_GREEN, true, 170, 30)
-        local lblEggsCraft = MkText("lblEggsCraft", container, "Eggs: 0 (None)  |  Craft: G 0 / R 0", 18, C_DIM, false, 208, 28)
-        local lblTycoon    = MkText("lblTycoon", container, "Tycoon: 0/0 (Wait)  |  Keep: Off (Lock 0/0)", 18, C_DIM, false, 240, 28)
-        local lblBoosts    = MkText("lblBoosts", container, "Boosts: Coin Off | Dmg Off | Luck Off", 17, C_PURPLE, false, 272, 27)
-        local lblCatches   = MkText("lblCatches", container, "Catches Top: Unranked (0 pts)", 18, C_CYAN, true, 302, 27)
-        local lblStatus    = MkText("lblStatus", container, "Status: Initializing  |  Target: None", 18, C_DIM, false, 332, 28)
-        MkSep(container, 370)
-        MkText("lblRunning", container, "Running: Duckk Kaitun — Turkey Hunt & Pumpkin Tycoon", 22, C_WHITE, true, 385, 34)
+        MkText("lblName", container, LocalPlayer and LocalPlayer.Name or "Player", 40, C_GOLD, true, 12, 46)
+        MkSep(container, 66)
+        local lblTime     = MkText("lblTime", container, "Session Time: 00:00:00", 22, C_WHITE, true, 80, 28)
+        local lblCoins    = MkText("lblCoins", container, "Store Coins: 0 (+0/s)  |  Level: 1/5  |  Sales: 0", 20, C_GOLD, true, 116, 28)
+        local lblBoxes    = MkText("lblBoxes", container, "Boxes Inv [B1:0 B2:0 B3:0 B4:0 B5:0]  |  Booth: 0/6", 19, C_PINK, true, 152, 28)
+        local lblGifts    = MkText("lblGifts", container, "Squishy Gifts: 0 (Bag: 0)  |  Decor: 0/4 (+0% Rarity)", 19, C_GREEN, true, 188, 28)
+        local lblUpgrades = MkText("lblUpgrades", container, "Upgrades: Drops T0 | Flow T0 | Booth T0 | Pad T0 | Coin T0", 17, C_DIM, false, 224, 26)
+        local lblBoosts   = MkText("lblBoosts", container, "Boosts: CustRarity Off | BoxDrops Off | Apple 0x  |  Anchor: 1", 17, C_PURPLE, false, 256, 26)
+        local lblBoard    = MkText("lblBoard", container, "Top Sellers: Unranked (0 pts)  |  Mode: CELEBRITY_BOX5_FIRST", 17, C_CYAN, true, 288, 26)
+        local lblStatus   = MkText("lblStatus", container, "Status: Initializing  |  Target: None", 17, C_DIM, false, 320, 26)
+        MkSep(container, 358)
+        MkText("lblRunning", container, "Running: Duckk Kaitun — U104 Squishy Trading! [RightCtrl]", 20, C_WHITE, true, 374, 30)
+        local lblSub = MkText("lblSub", container, "Merged: 0  |  Recalled: 0  |  Decor Bought: 0  |  Pass: 0", 15, C_DIM, false, 410, 24)
 
-        local toggleBtn = Instance.new("TextButton")
-        toggleBtn.Name = "ToggleBtn"
-        toggleBtn.Size = UDim2.new(0, 36, 0, 36)
-        toggleBtn.Position = UDim2.new(1, -48, 0, 10)
-        toggleBtn.BackgroundColor3 = Color3.fromRGB(30, 25, 50)
-        toggleBtn.BorderSizePixel = 0
-        toggleBtn.Text = "-"
-        toggleBtn.TextSize = 22
-        toggleBtn.Font = Enum.Font.GothamBold
-        toggleBtn.TextColor3 = C_WHITE
-        toggleBtn.ZIndex = 1001
-        toggleBtn.Parent = sg
+        -- Floating pill button (always visible & draggable when minimized)
+        local floatBar = Instance.new("Frame")
+        floatBar.Name = "ControlBar"
+        floatBar.Size = UDim2.new(0, 134, 0, 36)
+        floatBar.Position = UDim2.new(1, -148, 0, 12)
+        floatBar.BackgroundColor3 = Color3.fromRGB(22, 25, 38)
+        floatBar.BorderSizePixel = 0
+        floatBar.ZIndex = 1005
+        floatBar.Parent = sg
 
-        local btnCorner = Instance.new("UICorner")
-        btnCorner.CornerRadius = UDim.new(0, 6)
-        btnCorner.Parent = toggleBtn
+        local barCorner = Instance.new("UICorner")
+        barCorner.CornerRadius = UDim.new(0, 8)
+        barCorner.Parent = floatBar
 
-        local isHidden = false
+        local barStroke = Instance.new("UIStroke")
+        barStroke.Color = Color3.fromRGB(65, 75, 105)
+        barStroke.Thickness = 1
+        barStroke.Parent = floatBar
+
+        makeDraggable(floatBar, floatBar)
+
+        local dragTag = Instance.new("TextLabel")
+        dragTag.Name = "Tag"
+        dragTag.Size = UDim2.new(0, 54, 1, 0)
+        dragTag.Position = UDim2.new(0, 8, 0, 0)
+        dragTag.BackgroundTransparency = 1
+        dragTag.Text = "DUCKK"
+        dragTag.Font = Enum.Font.GothamBold
+        dragTag.TextSize = 13
+        dragTag.TextColor3 = C_GOLD
+        dragTag.TextXAlignment = Enum.TextXAlignment.Left
+        dragTag.ZIndex = 1006
+        dragTag.Parent = floatBar
+
+        local minBtn = Instance.new("TextButton")
+        minBtn.Name = "MinimizeBtn"
+        minBtn.Size = UDim2.new(0, 32, 0, 28)
+        minBtn.Position = UDim2.new(1, -70, 0, 4)
+        minBtn.BackgroundColor3 = Color3.fromRGB(38, 44, 66)
+        minBtn.BorderSizePixel = 0
+        minBtn.Text = "[-]"
+        minBtn.TextSize = 14
+        minBtn.Font = Enum.Font.GothamBold
+        minBtn.TextColor3 = C_WHITE
+        minBtn.ZIndex = 1006
+        minBtn.Parent = floatBar
+
+        local minCorner = Instance.new("UICorner")
+        minCorner.CornerRadius = UDim.new(0, 6)
+        minCorner.Parent = minBtn
+
+        local closeBtn = Instance.new("TextButton")
+        closeBtn.Name = "CloseBtn"
+        closeBtn.Size = UDim2.new(0, 32, 0, 28)
+        closeBtn.Position = UDim2.new(1, -34, 0, 4)
+        closeBtn.BackgroundColor3 = Color3.fromRGB(95, 32, 42)
+        closeBtn.BorderSizePixel = 0
+        closeBtn.Text = "[x]"
+        closeBtn.TextSize = 14
+        closeBtn.Font = Enum.Font.GothamBold
+        closeBtn.TextColor3 = C_WHITE
+        closeBtn.ZIndex = 1006
+        closeBtn.Parent = floatBar
+
+        local closeCorner = Instance.new("UICorner")
+        closeCorner.CornerRadius = UDim.new(0, 6)
+        closeCorner.Parent = closeBtn
+
+        local isMinimized = false
+        local isClosed = false
         container.Visible = true
         bg.Visible = true
         Set3dRenderingSafe(false)
 
-        BindConn(toggleBtn.MouseButton1Click, function()
-            isHidden = not isHidden
-            container.Visible = not isHidden
-            bg.Visible = not isHidden
-            toggleBtn.Text = isHidden and "+" or "-"
-            Set3dRenderingSafe(isHidden)
+        local function ApplyUiVisibility()
+            local showFull = (not isMinimized) and (not isClosed)
+            container.Visible = showFull
+            bg.Visible = showFull
+            floatBar.Visible = not isClosed
+            minBtn.Text = isMinimized and "[+]" or "[-]"
+            Set3dRenderingSafe(not showFull)
+        end
+
+        BindConn(minBtn.MouseButton1Click, function()
+            isClosed = false
+            isMinimized = not isMinimized
+            ApplyUiVisibility()
         end)
 
-        local prevTexts = {}
-        local function SetTextIfChanged(lbl, newText)
+        BindConn(closeBtn.MouseButton1Click, function()
+            isClosed = true
+            ApplyUiVisibility()
+        end)
+
+        BindConn(UserInputService.InputBegan, function(input: InputObject, gameProcessed: boolean)
+            if gameProcessed then return end
+            if input.KeyCode == Enum.KeyCode.RightControl then
+                if isClosed then
+                    isClosed = false
+                    isMinimized = false
+                else
+                    isMinimized = not isMinimized
+                end
+                ApplyUiVisibility()
+            end
+        end)
+
+        local prevTexts: { [TextLabel]: string } = {}
+        local function SetTextIfChanged(lbl: TextLabel, newText: string)
             if prevTexts[lbl] ~= newText then
                 prevTexts[lbl] = newText
                 lbl.Text = newText
@@ -6656,97 +5465,74 @@ local function InitKaitunDashboard()
             local elapsed = os.time() - (tonumber(Runtime.Stats.StartTime) or os.time())
             SetTextIfChanged(lblTime, "Session Time: " .. UI.FormatTime(elapsed))
 
-            local coins = GetCurrency((PT and PT.COIN) or "PumpkinTycoonCoins")
-            local tokens = GetCurrency((PT and PT.TOKENS) or "PumpkinTokens")
+            local coins = GetCurrency(COIN_ID)
             Runtime.Stats.Coins = coins
-            Runtime.Stats.Tokens = tokens
             local cps = Runtime.Helpers.UpdateCoinRateSampler(coins)
-            SetTextIfChanged(lblCoins, string.format("Patch Coins: %s (+%s/s)  |  Tokens: %s",
+            local lvl = tonumber(Runtime.Stats.StoreLevel) or 1
+            local maxLvl = tonumber(Runtime.Stats.MaxStoreLevel) or 5
+            local sales = tonumber(Runtime.Stats.TotalSales) or 0
+            SetTextIfChanged(lblCoins, string.format("Store Coins: %s (+%s/s)  |  Level: %d/%d  |  Sales: %s",
                 UI.FormatCompactNumber(coins),
                 UI.FormatCompactNumber(cps),
-                UI.FormatCompactNumber(tokens)))
+                lvl,
+                maxLvl,
+                Runtime.Helpers.FormatCommas(sales)))
+
+            local bc = Runtime.Stats.BoxCounts or { 0, 0, 0, 0, 0 }
+            local bth = Runtime.Stats.BoothBoxCounts or { 0, 0, 0, 0, 0 }
+            SetTextIfChanged(lblBoxes, string.format(
+                "Boxes Inv [B1:%d B2:%d B3:%d B4:%d B5:%d]  |  Booth: %d/%d (B4:%d B5:%d)",
+                bc[1] or 0, bc[2] or 0, bc[3] or 0, bc[4] or 0, bc[5] or 0,
+                tonumber(Runtime.Stats.BoothCount) or 0,
+                tonumber(Runtime.Stats.BoothMax) or 6,
+                bth[4] or 0, bth[5] or 0
+            ))
 
             local openedGifts = tonumber(Runtime.Stats.GiftsOpened) or 0
-            local _, _, _, bagGifts = Runtime.Helpers.ScanFlannelGiftBag()
-            local luckAttr = (Modules.PumpkinEarnUtil and Modules.PumpkinEarnUtil.ATTR_ISLAND_LUCK) or "PumpkinTycoonIslandLuck"
-            local rawLuck = tonumber(LocalPlayer and LocalPlayer:GetAttribute(luckAttr))
-            local luckVal = (type(rawLuck) == "number" and rawLuck == rawLuck and rawLuck < math.huge)
-                and math.max(0, rawLuck)
-                or (tonumber(Runtime.Stats.IslandLuck) or 0)
-            Runtime.Stats.IslandLuck = luckVal
-            if (tonumber(Runtime.Stats.ButtonsTotal) or 0) > 68 then
-                SetTextIfChanged(lblGifts, string.format("Gifts: %s (Bag: %s)  |  Luck: %s  |  Nets: %d/%d  |  Hunt: %d (Huge: %d)",
-                    UI.FormatCompactNumber(openedGifts),
-                    UI.FormatCompactNumber(bagGifts),
-                    UI.FormatIslandLuck(luckVal),
-                    Runtime.Helpers.GetNetCount("Pet Net"),
-                    Runtime.Helpers.GetNetCount("Ultra Pet Net"),
-                    tonumber(Runtime.Stats.WildCaught) or 0,
-                    tonumber(Runtime.Stats.WildHugesCaught) or 0))
-            else
-                SetTextIfChanged(lblGifts, string.format("Flannel Gifts: %s (Bag: %s)  |  Island Luck: %s",
-                    UI.FormatCompactNumber(openedGifts),
-                    UI.FormatCompactNumber(bagGifts),
-                    UI.FormatIslandLuck(luckVal)))
-            end
+            local _, _, _, bagGifts = Runtime.Helpers.ScanSquishyGiftBag()
+            local decorPlaced = tonumber(Runtime.Stats.DecorPlacedCount) or 0
+            local decorMax = tonumber(Runtime.Stats.DecorMaxPlinths) or 4
+            local decorPct = tonumber(Runtime.Stats.DecorRarityPct) or 0
+            SetTextIfChanged(lblGifts, string.format(
+                "Squishy Gifts: %s (Bag: %s)  |  Decor: %d/%d (+%.1f%% Rarity)",
+                UI.FormatCompactNumber(openedGifts),
+                UI.FormatCompactNumber(bagGifts),
+                decorPlaced,
+                decorMax,
+                decorPct
+            ))
 
-            local targetEggLabel = (Config.AutoHatch == false) and "Off" or tostring(Config.TargetEggName or "None")
-            if targetEggLabel == "" then targetEggLabel = "None" end
-            local shinyCrafted = tonumber(Runtime.Stats.ShinyCrafted) or 0
-            local craftText = string.format("G %s / R %s",
-                UI.FormatCompactNumber(tonumber(Runtime.Stats.GoldCrafted) or 0),
-                UI.FormatCompactNumber(tonumber(Runtime.Stats.RainbowCrafted) or 0))
-            if shinyCrafted > 0 then
-                craftText = craftText .. " / S " .. UI.FormatCompactNumber(shinyCrafted)
-            end
-            SetTextIfChanged(lblEggsCraft, string.format("Eggs: %s (%s)  |  Craft: %s",
-                UI.FormatCompactNumber(tonumber(Runtime.Stats.EggsHatched) or 0),
-                targetEggLabel,
-                craftText))
+            SetTextIfChanged(lblUpgrades, string.format(
+                "Upgrades: Drops T%d | Flow T%d | Booth T%d | Pad T%d | Coin T%d",
+                DuckkEvent.Upgrades.GetTier("BoxDrops"),
+                DuckkEvent.Upgrades.GetTier("CustomerFlow"),
+                DuckkEvent.Upgrades.GetTier("BoothSlots"),
+                DuckkEvent.Upgrades.GetTier("PadSpeed"),
+                DuckkEvent.Upgrades.GetTier("CoinYield")
+            ))
 
-            local inEvent = IsInEventInstance()
-            local plot = inEvent and GetMyPlot() or nil
-            if plot and (tonumber(Runtime.Stats.ButtonsTotal) or 0) == 0 then
-                GetProgressState(plot)
-            end
-            local done = tonumber(Runtime.Stats.ButtonsDone) or 0
-            local total = tonumber(Runtime.Stats.ButtonsTotal) or 0
-            local tycoonStatus
-            if total <= 0 then
-                tycoonStatus = inEvent and "Loading" or "Wait"
-            elseif Runtime.Stats.TycoonComplete == true then
-                tycoonStatus = Runtime.Stats.CompletedClaimed and "Done" or "Claim"
-            else
-                tycoonStatus = string.format("%d%%", math.clamp(math.floor((done / total) * 100 + 0.5), 0, 99))
-            end
-            local curReb = tonumber(Runtime.Stats.Rebirths) or 0
-            local tgtReb = math.floor(tonumber(Config.TargetRebirths) or 0)
-            local rebLabel = (tgtReb > 0) and string.format("%d/%d", curReb, tgtReb) or tostring(curReb)
-            local lockedPed, maxKeepPed, effKeepRung = UI.ReadPedestalLockCounts(plot)
-            SetTextIfChanged(lblTycoon, string.format("Tycoon: %d/%d (%s)  |  Reb: %s  |  Keep: %s (Lock %d/%d)",
-                done, total, tycoonStatus, rebLabel,
-                UI.FormatKeepLabel(effKeepRung ~= nil and effKeepRung or Config.KeepRung),
-                lockedPed, maxKeepPed))
+            SetTextIfChanged(lblBoosts, string.format(
+                "Boosts: CustRarity %s | BoxDrops %s | Apple %dx  |  Anchor: %s",
+                UI.FormatShortTimer(Runtime.Helpers.GetAxisBoostSeconds("CustomerRarity")),
+                UI.FormatShortTimer(Runtime.Helpers.GetAxisBoostSeconds("BoxDrops")),
+                Runtime.Helpers.GetActiveFruitCount("Apple"),
+                UI.FormatCompactNumber(tonumber(Runtime.Stats.BestStatPetDmg) or 1)
+            ))
 
-            SetTextIfChanged(lblBoosts, string.format("Boosts: Coin %s | Dmg %s | Luck %s | Apple %dx",
-                UI.FormatShortTimer(Runtime.Helpers.GetAxisBoostSeconds("Coins")),
-                UI.FormatShortTimer(Runtime.Helpers.GetAxisBoostSeconds("Damage")),
-                UI.FormatShortTimer(Runtime.Helpers.GetAxisBoostSeconds("IslandLuck")),
-                Runtime.Helpers.GetActiveFruitCount("Apple")))
+            SetTextIfChanged(lblBoard, UI.ReadTopSellersStatus())
 
-            SetTextIfChanged(lblCatches, UI.ReadCatchesTopStatus())
-
-            local targetDesc = tostring(Runtime.Stats.ActiveTargetDesc or "None")
-            if Runtime.Stats.FightingTurkeyBoss then
-                local bossHp = tonumber(Runtime.Stats.TurkeyBossHealth) or 0
-                if bossHp > 0 then
-                    targetDesc = string.format("TurkeyBoss (HP %s | %.1f%%)",
-                        UI.FormatCompactNumber(bossHp),
-                        (tonumber(Runtime.Stats.TurkeyBossShare) or 0) * 100)
-                end
-            end
             SetTextIfChanged(lblStatus, string.format("Status: %s  |  Target: %s",
-                tostring(Runtime.Stats.Phase or "Initializing"), targetDesc))
+                tostring(Runtime.Stats.Phase or "Initializing"),
+                tostring(Runtime.Stats.ActiveTargetDesc or "None")))
+
+            SetTextIfChanged(lblSub, string.format(
+                "Merged: %s  |  Recalled: %s  |  Decor Bought: %d  |  Pass: %d  |  Mail: %d",
+                UI.FormatCompactNumber(tonumber(Runtime.Stats.BoxesCombined) or 0),
+                UI.FormatCompactNumber(tonumber(Runtime.Stats.BoxesRecalled) or 0),
+                tonumber(Runtime.Stats.DecorBought) or 0,
+                tonumber(Runtime.Stats.PassClaimed) or 0,
+                tonumber(Runtime.Stats.MailSentCount) or 0
+            ))
         end
 
         pcall(RefreshLabels)
@@ -6767,7 +5553,7 @@ local function InitKaitunDashboard()
             end
         end)
 
-        Log("INFO", "Kaitun Dashboard UI initialized (3D rendering disabled).")
+        Log("INFO", "Kaitun Dashboard UI initialized in PlayerGui (3D rendering disabled, RightControl toggle).")
     end)
 
     if not okInit then
@@ -6781,7 +5567,7 @@ end
 -- ============================================================================
 Runtime.Webhook = Runtime.Webhook or {}
 
-function Runtime.Webhook.NormalizeUrl(raw)
+function Runtime.Webhook.NormalizeUrl(raw: any): (string?, string?)
     local cleaned = type(raw) == "string" and (raw:match("^%s*(.-)%s*$") or "") or ""
     if cleaned == "" then return nil, "empty" end
     local base = (cleaned:match("^(.-)%?.*$") or cleaned):gsub("/+$", "")
@@ -6794,11 +5580,12 @@ function Runtime.Webhook.NormalizeUrl(raw)
     return nil, "invalid_format"
 end
 
-function Runtime.Webhook.GetHttpSender()
-    if type(request) == "function" then return request end
-    if type(http_request) == "function" then return http_request end
-    if type(syn) == "table" and type(syn.request) == "function" then return syn.request end
-    if type(http) == "table" and type(http.request) == "function" then return http.request end
+function Runtime.Webhook.GetHttpSender(): any
+    local g = (type(getgenv) == "function" and getgenv()) or (getfenv() :: any)
+    if type(g.request) == "function" then return g.request end
+    if type(g.http_request) == "function" then return g.http_request end
+    if type(g.syn) == "table" and type(g.syn.request) == "function" then return g.syn.request end
+    if type(g.http) == "table" and type(g.http.request) == "function" then return g.http.request end
     return nil
 end
 
@@ -6814,26 +5601,25 @@ function Runtime.Helpers.EnsureItemsUpdateHook()
                 Runtime.Cache.WebhookInvDirty = true
                 Runtime.Cache.GiftBagDirty = true
                 Runtime.Cache.MailInvDirty = true
-                Runtime.Cache.TeamPowerSnapshotAt = 0
             end
         end)
     end
 end
 
-function Runtime.Webhook.ReadSnapshot(forceRefresh)
+function Runtime.Webhook.ReadSnapshot(forceRefresh: boolean?)
     if not (Modules.Save and Modules.InventoryCmds and Modules.Directory) then return nil, nil end
     local invPets = Runtime.Helpers.GetSaveInventory("Pet")
     if not invPets then return nil, nil end
-    local okCont, container = pcall(Modules.InventoryCmds.Container)
+    local okCont, container = callWithSavedIdentity(Modules.InventoryCmds.Container)
     if not okCont or not container then return nil, nil end
 
     local now = os.clock()
-    local activitySig = tostring(Runtime.Stats.EggsHatched or 0)
+    local activitySig = tostring(Runtime.Stats.TotalSales or 0)
+        .. "|" .. tostring(Runtime.Stats.BoxesCombined or 0)
+        .. "|" .. tostring(Runtime.Stats.GiftsOpened or 0)
+        .. "|" .. tostring(Runtime.Stats.PassClaimed or 0)
         .. "|" .. tostring(Runtime.Stats.GoldCrafted or 0)
         .. "|" .. tostring(Runtime.Stats.RainbowCrafted or 0)
-        .. "|" .. tostring(Runtime.Stats.GiftsOpened or 0)
-        .. "|" .. tostring(Runtime.Stats.WildCaught or 0)
-        .. "|" .. tostring(Runtime.Stats.SightingsCaught or 0)
     if Runtime.Cache.WebhookLastActivitySig ~= activitySig then
         Runtime.Cache.WebhookLastActivitySig = activitySig
         Runtime.Cache.WebhookInvDirty = true
@@ -6877,18 +5663,20 @@ function Runtime.Webhook.ReadSnapshot(forceRefresh)
     return snapshot, container
 end
 
-function Runtime.Webhook.ResolveThumbnail(icon)
+function Runtime.Webhook.ResolveThumbnail(icon: any): string?
     local assetId = type(icon) == "string" and icon:match("(%d+)$") or nil
     if not assetId then return nil end
     local cached = Runtime.Cache.WebhookThumbnails[assetId]
     if cached then return cached end
     local ok, imageUrl = pcall(function()
-        local raw = game:HttpGet(
+        local raw = (game :: any):HttpGet(
             "https://thumbnails.roblox.com/v1/assets?assetIds=" .. assetId .. "&size=150x150&format=Png&isCircular=false"
         )
         local decoded = HttpService:JSONDecode(raw)
         local row = decoded and decoded.data and decoded.data[1]
-        if row and row.state == "Completed" and type(row.imageUrl) == "string" and row.imageUrl:match("^https://") then return row.imageUrl end
+        if row and row.state == "Completed" and type(row.imageUrl) == "string" and row.imageUrl:match("^https://") then
+            return row.imageUrl
+        end
         return nil
     end)
     if ok and imageUrl then
@@ -6898,33 +5686,34 @@ function Runtime.Webhook.ResolveThumbnail(icon)
     return "https://biggamesapi.io/image/" .. assetId
 end
 
-local WEBHOOK_CATEGORY_COLOR = {
+local WEBHOOK_CATEGORY_COLOR: { [string]: number } = {
     Huge = 16769288,
     Titanic = 16729344,
     Gargantuan = 11731199,
 }
 
-function Runtime.Webhook.BuildDropPayload(record, gained)
+function Runtime.Webhook.BuildDropPayload(record, gained: number)
     local item = Modules.PetItem(record.id):SetType(tonumber(record.petType) or 0):SetShiny(record.shiny == true)
     local petName = tostring(item:GetName() or record.id)
     local okEx, existVal = false, nil
     if Modules.GlobalExistCmds and type(Modules.GlobalExistCmds.Get) == "function" then
-        okEx, existVal = pcall(Modules.GlobalExistCmds.Get, item)
+        okEx, existVal = callWithSavedIdentity(Modules.GlobalExistCmds.Get, item)
     end
     local okRap, rapVal = false, nil
     if Modules.RAPCmds and type(Modules.RAPCmds.Get) == "function" then
-        okRap, rapVal = pcall(Modules.RAPCmds.Get, item)
+        okRap, rapVal = callWithSavedIdentity(Modules.RAPCmds.Get, item)
     end
 
     local amountLine = (type(gained) == "number" and gained > 1) and string.format("**Amount: +%d**\n", gained) or ""
-    local embed = {
-        title = string.upper(tostring(record.category)) .. " DROP",
+    local embed: { [string]: any } = {
+        title = string.upper(tostring(record.category)) .. " DROP (SQUISHY TRADING!)",
         description = string.format(
-            "**Name Pet: %s**\n%s**Exist: %s**\n**Rap: %s**\n**Account:**\n||%s||",
+            "**Name Pet: %s**\n%s**Exist: %s**\n**Rap: %s**\n**Sales: %s**\n**Account:**\n||%s||",
             petName,
             amountLine,
             Runtime.Helpers.FormatCommas(okEx and existVal or nil, "No data"),
             Runtime.Helpers.FormatCommas(okRap and rapVal or nil, "No data"),
+            Runtime.Helpers.FormatCommas(tonumber(Runtime.Stats.TotalSales) or 0),
             LocalPlayer and LocalPlayer.Name or "Unknown"
         ),
         color = WEBHOOK_CATEGORY_COLOR[record.category] or 16769288,
@@ -6943,7 +5732,7 @@ function Runtime.Webhook.BuildDropPayload(record, gained)
     return { embeds = { embed }, allowed_mentions = { parse = {} } }
 end
 
-function Runtime.Webhook.PostJson(url, payload)
+function Runtime.Webhook.PostJson(url: string, payload: any): (boolean, string?)
     local sender = Runtime.Webhook.GetHttpSender()
     if type(sender) ~= "function" then return false, "Executor does not support HTTP requests" end
     local encoded = HttpService:JSONEncode(payload)
@@ -6974,10 +5763,9 @@ function Runtime.Webhook.PostJson(url, payload)
     return false, "Discord HTTP 429"
 end
 
-function Runtime.Webhook.ResolveCategoryUrl(category)
+function Runtime.Webhook.ResolveCategoryUrl(category: string): (string?, string?)
     if not Config.WebhookEnabled then return nil, "disabled" end
-    local fallback = Config.WebhookUrl
-    local rawUrl = fallback
+    local rawUrl = Config.WebhookUrl
     if category == "Gargantuan" then
         if type(Config.GargantuanWebhookURL) == "string" and Config.GargantuanWebhookURL ~= "" then
             rawUrl = Config.GargantuanWebhookURL
@@ -7000,7 +5788,7 @@ function Runtime.Webhook.ResolveCategoryUrl(category)
     return Runtime.Webhook.NormalizeUrl(rawUrl)
 end
 
-function Runtime.Webhook.ResolveTargets()
+function Runtime.Webhook.ResolveTargets(): (nil, string?, string?)
     if not Config.WebhookEnabled then return nil, nil, "disabled" end
     local hugeUrl, hugeErr = Runtime.Webhook.ResolveCategoryUrl("Huge")
     local titanicUrl, titanicErr = Runtime.Webhook.ResolveCategoryUrl("Titanic")
@@ -7078,13 +5866,13 @@ function Runtime.Webhook.RunLoop()
 end
 
 -- ============================================================================
--- 12D. AUTO MAIL MANAGER (SEND ONLY - WHITELIST + LIVE FEE + TRADABLE GUARD)
+-- 12D. AUTO MAIL MANAGER (TIER-AWARE + BEST STAT ANCHOR GUARD + EF_RELAY)
 -- ============================================================================
 Runtime.Mail = Runtime.Mail or {}
 
-function Runtime.Mail.GetDiamonds()
+function Runtime.Mail.GetDiamonds(): number
     if Modules.CurrencyCmds and type(Modules.CurrencyCmds.Get) == "function" then
-        local ok, amt = pcall(Modules.CurrencyCmds.Get, "Diamonds")
+        local ok, amt = callWithSavedIdentity(Modules.CurrencyCmds.Get, "Diamonds")
         if ok and type(amt) == "number" then
             return math.max(0, math.floor(amt))
         end
@@ -7100,12 +5888,12 @@ function Runtime.Mail.GetDiamonds()
     return 0
 end
 
-function Runtime.Mail.ComputeSendCost()
+function Runtime.Mail.ComputeSendCost(): number
     local feeMult = 1
     if Modules.FFlags and type(Modules.FFlags.Get) == "function" and type(Modules.FFlags.Keys) == "table" then
         local key = Modules.FFlags.Keys.DiamondSink_MailboxFee_Mult
         if key ~= nil then
-            local okM, val = pcall(Modules.FFlags.Get, key)
+            local okM, val = callWithSavedIdentity(Modules.FFlags.Get, key)
             if okM and type(val) == "number" and val > 0 then
                 feeMult = val
             end
@@ -7133,7 +5921,7 @@ function Runtime.Mail.ComputeSendCost()
     return math.min(math.floor(baseCost * (growth ^ sends)), cap)
 end
 
-function Runtime.Mail.ParseAmount(raw)
+function Runtime.Mail.ParseAmount(raw: any): number
     if raw == math.huge or raw == true then return math.huge end
     if type(raw) == "string" then
         local lowered = raw:lower():gsub("%s+", "")
@@ -7149,33 +5937,65 @@ function Runtime.Mail.ParseAmount(raw)
     return 0
 end
 
-function Runtime.Mail.ExtractRuleSpec(rawVal)
-    local specifiedClass = nil
+local ROMAN_TIER_MAP: { [string]: number } = {
+    i = 1, ii = 2, iii = 3, iv = 4, v = 5,
+    vi = 6, vii = 7, viii = 8, ix = 9, x = 10,
+}
+
+function Runtime.Mail.SplitNameAndTrailingTier(rawName: string): (string, number?)
+    local baseNum, numStr = rawName:match("^(.-)%s+(%d+)$")
+    if baseNum and numStr then
+        local n = tonumber(numStr)
+        if n and n >= 1 and n <= 12 then
+            return baseNum, math.floor(n)
+        end
+    end
+    local baseRom, romStr = rawName:match("^(.-)%s+([iIvVxX]+)$")
+    if baseRom and romStr then
+        local r = ROMAN_TIER_MAP[string.lower(romStr)]
+        if r then
+            return baseRom, r
+        end
+    end
+    return rawName, nil
+end
+
+function Runtime.Mail.ExtractRuleSpec(rawVal: any)
+    local specifiedClass: string? = nil
     local rawAmount = rawVal
     local minAmount = 1
     local keepAmount = 0
+    local specifiedTier: number? = nil
     if type(rawVal) == "table" then
-        specifiedClass = rawVal.Class or rawVal.class or rawVal.Category or rawVal.category
+        local rc = rawVal.Class or rawVal.class or rawVal.Category or rawVal.category
+        if type(rc) == "string" and rc ~= "" then
+            specifiedClass = rc
+        end
         rawAmount = rawVal.Amount or rawVal.amount or rawVal.Count or rawVal.count or rawVal[1]
         if rawAmount == nil then rawAmount = math.huge end
         minAmount = math.max(1, math.floor(tonumber(rawVal.MinAmount or rawVal.minAmount) or 1))
         keepAmount = math.max(0, math.floor(tonumber(rawVal.Keep or rawVal.keep) or 0))
+        local rt = tonumber(rawVal.Tier or rawVal.tier)
+        if rt and rt >= 1 then
+            specifiedTier = math.floor(rt)
+        end
     end
     local amount = Runtime.Mail.ParseAmount(rawAmount)
     return {
-        class = type(specifiedClass) == "string" and specifiedClass ~= "" and specifiedClass or nil,
+        class = specifiedClass,
         amount = amount,
         minAmount = minAmount,
         keep = keepAmount,
+        tier = specifiedTier,
     }
 end
 
-function Runtime.Mail.GetRecipients()
+function Runtime.Mail.GetRecipients(): { string }
     local list = {}
-    local seen = {}
+    local seen: { [string]: boolean } = {}
     local selfLower = LocalPlayer and LocalPlayer.Name and LocalPlayer.Name:lower() or ""
 
-    local function pushName(raw)
+    local function pushName(raw: any)
         if type(raw) ~= "string" then return end
         local cleaned = raw:gsub("^@", ""):gsub("%s+", "")
         local lower = cleaned:lower()
@@ -7196,7 +6016,7 @@ function Runtime.Mail.GetRecipients()
     return list
 end
 
-function Runtime.Mail.PickRecipient(recipients)
+function Runtime.Mail.PickRecipient(recipients: { string }): string?
     if #recipients == 0 then return nil end
     local now = os.clock()
     local cooldowns = Runtime.Cache.MailFailCooldownByKey
@@ -7219,13 +6039,13 @@ function Runtime.Mail.PickRecipient(recipients)
 end
 
 function Runtime.Mail.GetProtectedPetSets()
-    local daycareUids = {}
+    local daycareUids: { [string]: boolean } = {}
     Craft.CollectDaycareUIDs(Modules.DaycareCmds, daycareUids)
     Craft.CollectDaycareUIDs(Modules.ExclusiveDaycareCmds, daycareUids)
 
-    local equippedCounts = {}
+    local equippedCounts: { [string]: number } = {}
     if Config.MailSkipEquippedPets ~= false and Modules.PetCmds and type(Modules.PetCmds.GetEquipped) == "function" then
-        local okEq, equipped = pcall(Modules.PetCmds.GetEquipped)
+        local okEq, equipped = callWithSavedIdentity(Modules.PetCmds.GetEquipped)
         if okEq and type(equipped) == "table" then
             for _, eq in pairs(equipped) do
                 local stackUid = type(eq) == "table" and (eq.uid or eq._uid) or (type(eq) == "string" and eq or nil)
@@ -7238,7 +6058,7 @@ function Runtime.Mail.GetProtectedPetSets()
     return daycareUids, equippedCounts
 end
 
-function Runtime.Mail.InspectItem(categoryName, uid, itemData)
+function Runtime.Mail.InspectItem(categoryName: string, uid: any, itemData: any)
     if type(itemData) ~= "table" then
         return false, "invalid_data", categoryName, nil
     end
@@ -7253,19 +6073,19 @@ function Runtime.Mail.InspectItem(categoryName, uid, itemData)
     local sendClass = categoryName
     local absMod = Modules.AbstractItem
     if absMod and type(absMod.Get) == "function" then
-        local okObj, obj = pcall(absMod.Get, absMod, uid)
+        local okObj, obj = callWithSavedIdentity(absMod.Get, absMod, uid)
         if okObj and type(obj) == "table" then
             if type(obj.Class) == "table" and type(obj.Class.Name) == "string" and obj.Class.Name ~= "" then
                 sendClass = obj.Class.Name
             end
             if Config.MailSkipLocked ~= false and type(obj.IsLocked) == "function" then
-                local okL, isLocked = pcall(obj.IsLocked, obj)
+                local okL, isLocked = callWithSavedIdentity(obj.IsLocked, obj)
                 if okL and isLocked == true then
                     return false, "locked", sendClass, obj
                 end
             end
             if type(obj.IsTradable) == "function" then
-                local okT, isTradable = pcall(obj.IsTradable, obj)
+                local okT, isTradable = callWithSavedIdentity(obj.IsTradable, obj)
                 if okT and isTradable == false then
                     return false, "untradable", sendClass, obj
                 end
@@ -7274,14 +6094,14 @@ function Runtime.Mail.InspectItem(categoryName, uid, itemData)
         end
     end
 
-    -- Fallback Directory.Tradable check if AbstractItem:Get was unavailable
     if Modules.Directory then
-        local dirMap = {
+        local dirMap: { [string]: string } = {
             Lootbox = "Lootboxes",
             Misc = "MiscItems",
             Fruit = "Fruits",
             Potion = "Potions",
             Enchant = "Enchants",
+            Consumable = "Consumables",
             Pet = "Pets",
             Currency = "Currency",
             Charm = "Charms",
@@ -7299,41 +6119,66 @@ function Runtime.Mail.InspectItem(categoryName, uid, itemData)
     return true, nil, sendClass, nil
 end
 
-function Runtime.Mail.MatchItemRule(categoryName, itemData, mailItems)
+function Runtime.Mail.DoesKeyMatchItemAndTier(rawTargetName: string, lowerId: string, categoryName: string, itemData: any, specTier: number?): (boolean, number?)
+    local targetLower = rawTargetName:lower()
+    local itemTier = math.max(1, math.floor(tonumber(itemData.tn or itemData.tier or 1) or 1))
+
+    if targetLower == lowerId
+        or (categoryName == "Currency" and lowerId == "diamonds"
+            and (targetLower == "diamond" or targetLower == "gems"))
+    then
+        if specTier ~= nil and itemTier ~= specTier then
+            return false, nil
+        end
+        return true, specTier
+    end
+
+    -- Support trailing tier suffix in rule key (e.g. "Customer Rarity Boost 2" or "Customer Rarity Boost II")
+    if categoryName == "Consumable" or categoryName == "Potion" or categoryName == "Enchant" then
+        local strippedName, suffixTier = Runtime.Mail.SplitNameAndTrailingTier(rawTargetName)
+        if suffixTier ~= nil and strippedName:lower() == lowerId then
+            local reqTier = specTier or suffixTier
+            if itemTier == reqTier then
+                return true, reqTier
+            end
+        end
+    end
+
+    return false, nil
+end
+
+function Runtime.Mail.MatchItemRule(categoryName: string, itemData: any, mailItems: any)
     if type(mailItems) ~= "table" then return nil, nil end
     local itemId = itemData.id or (type(itemData.data) == "table" and itemData.data.id) or ""
     if type(itemId) ~= "string" or itemId == "" then return nil, nil end
     local lowerId = itemId:lower()
     local lowerCat = tostring(categoryName):lower()
 
-    -- 1. Exact Name / Class-scoped Rules (never substring match item names; explicit 0/false excludes)
+    -- 1. Exact Name / Class-scoped / Tier-scoped Rules
     for rawKey, rawVal in pairs(mailItems) do
         local keyStr = tostring(rawKey)
         local keyClass, keyName = keyStr:match("^([^:]+):(.+)$")
         local spec = Runtime.Mail.ExtractRuleSpec(rawVal)
         local matched = false
-        local reason = nil
+        local matchedTier: number? = nil
+        local reason: string? = nil
 
         if spec.class then
             if lowerCat == spec.class:lower() then
-                local targetLower = (keyName or keyStr):lower()
-                if targetLower == lowerId
-                    or (categoryName == "Currency" and lowerId == "diamonds"
-                        and (targetLower == "diamond" or targetLower == "gems"))
-                then
-                    matched = true
-                    reason = string.format("[%s] %s", categoryName, itemId)
+                matched, matchedTier = Runtime.Mail.DoesKeyMatchItemAndTier(keyName or keyStr, lowerId, categoryName, itemData, spec.tier)
+                if matched then
+                    reason = matchedTier
+                        and string.format("[%s] %s T%d", categoryName, itemId, matchedTier)
+                        or string.format("[%s] %s", categoryName, itemId)
                 end
             end
         elseif keyClass and keyName then
             if lowerCat == keyClass:lower() then
-                local targetLower = keyName:lower()
-                if targetLower == lowerId
-                    or (categoryName == "Currency" and lowerId == "diamonds"
-                        and (targetLower == "diamond" or targetLower == "gems"))
-                then
-                    matched = true
-                    reason = string.format("[%s] %s", categoryName, itemId)
+                matched, matchedTier = Runtime.Mail.DoesKeyMatchItemAndTier(keyName, lowerId, categoryName, itemData, spec.tier)
+                if matched then
+                    reason = matchedTier
+                        and string.format("[%s] %s T%d", categoryName, itemId, matchedTier)
+                        or string.format("[%s] %s", categoryName, itemId)
                 end
             end
         else
@@ -7349,9 +6194,11 @@ function Runtime.Mail.MatchItemRule(categoryName, itemData, mailItems)
                 and lowerKey ~= "gargantuan pets" and lowerKey ~= "gargantuan" and lowerKey ~= "gargantuans"
                 and lowerKey ~= "exclusive pets" and lowerKey ~= "exclusive" and lowerKey ~= "exclusives"
             then
-                if lowerKey == lowerId then
-                    matched = true
-                    reason = string.format("[%s] %s", categoryName, itemId)
+                matched, matchedTier = Runtime.Mail.DoesKeyMatchItemAndTier(keyStr, lowerId, categoryName, itemData, spec.tier)
+                if matched then
+                    reason = matchedTier
+                        and string.format("[%s] %s T%d", categoryName, itemId, matchedTier)
+                        or string.format("[%s] %s", categoryName, itemId)
                 end
             end
         end
@@ -7370,7 +6217,7 @@ function Runtime.Mail.MatchItemRule(categoryName, itemData, mailItems)
         local pd = petsDir and SafeDirLookup(petsDir, itemId) or nil
         local chaseCat = Runtime.Helpers.GetChaseCategory(itemId, pd)
 
-        local function pickAlias(aliases)
+        local function pickAlias(aliases: { string })
             for _, alias in ipairs(aliases) do
                 local rawVal = mailItems[alias]
                 if rawVal ~= nil then
@@ -7427,10 +6274,9 @@ function Runtime.Mail.MatchItemRule(categoryName, itemData, mailItems)
     return nil, nil
 end
 
-function Runtime.Mail.BuildSanitizedMessage()
+function Runtime.Mail.BuildSanitizedMessage(): string
     local raw = tostring(Config.MailMessage or "")
     if raw == "" then return "" end
-    -- GUIs.Mailbox L344/L444: ASCII only and max 100 chars
     local clean = raw:gsub("[^\32-\126]", "")
     if #clean > 100 then
         clean = clean:sub(1, 100)
@@ -7441,7 +6287,7 @@ function Runtime.Mail.BuildSanitizedMessage()
     return clean
 end
 
-function Runtime.Mail.NotifyWebhook(recipient, sendClass, itemId, amountSent, fee, reason)
+function Runtime.Mail.NotifyWebhook(recipient: string, sendClass: string, itemId: string, amountSent: number, fee: number, reason: string?)
     if Config.MailWebhookEnabled ~= true then return end
     local rawUrl = (type(Config.MailWebhookUrl) == "string" and Config.MailWebhookUrl ~= "")
         and Config.MailWebhookUrl
@@ -7477,7 +6323,7 @@ function Runtime.Mail.NotifyWebhook(recipient, sendClass, itemId, amountSent, fe
     end)
 end
 
-function Runtime.Mail.CollectCandidates(save, mailItems)
+function Runtime.Mail.CollectCandidates(save: any, mailItems: any)
     local candidates = {}
     if type(save) ~= "table" or type(save.Inventory) ~= "table" or type(mailItems) ~= "table" then
         return candidates
@@ -7488,34 +6334,42 @@ function Runtime.Mail.CollectCandidates(save, mailItems)
     local daycareUids, equippedCounts = Runtime.Mail.GetProtectedPetSets()
     local chaseGraceSec = math.max(2.0, (tonumber(Config.WebhookPollInterval) or 1.0) + 1.5)
     local petsDir = Modules.Directory and Modules.Directory.Pets or nil
+    local anchorUid = (Config.MailKeepBestStatPet ~= false) and select(1, DuckkEvent.Boxes.GetBestStatPetAnchor()) or nil
 
     -- 1. Non-Currency Inventory Items
     for categoryName, categoryItems in pairs(save.Inventory) do
         if categoryName ~= "Currency" and type(categoryItems) == "table" then
             for uid, itemData in pairs(categoryItems) do
                 if type(itemData) == "table" then
-                    local spec, reason = Runtime.Mail.MatchItemRule(categoryName, itemData, mailItems)
+                    local uidStr = tostring(uid)
+                    local spec, reason = Runtime.Mail.MatchItemRule(tostring(categoryName), itemData, mailItems)
                     if spec and spec.amount > 0 then
-                        local failKey = categoryName .. ":" .. tostring(uid)
+                        local failKey = tostring(categoryName) .. ":" .. uidStr
                         if now >= (failCooldowns[failKey] or 0) then
-                            local okItem, _, sendClass = Runtime.Mail.InspectItem(categoryName, uid, itemData)
+                            local okItem, _, sendClass = Runtime.Mail.InspectItem(tostring(categoryName), uid, itemData)
                             if okItem then
                                 local rawAmount = math.max(1, math.floor(tonumber(itemData._am) or 1))
                                 local available = rawAmount
+                                local effectiveKeep = spec.keep or 0
                                 local petBlocked = false
+
                                 if categoryName == "Pet" then
-                                    if daycareUids[uid] then
+                                    if daycareUids[uidStr] then
                                         petBlocked = true
                                     else
-                                        available = math.max(0, rawAmount - (equippedCounts[uid] or 0))
+                                        available = math.max(0, rawAmount - (equippedCounts[uidStr] or 0))
                                     end
-                                    -- Let Pet Drop Webhook snapshot newly hatched Chase pets before shipping them out
+                                    -- Reserve 1 copy of the single strongest MysteryStore roster pet so Huge/Titanic damage stays maxed
+                                    if anchorUid ~= nil and uidStr == anchorUid then
+                                        effectiveKeep = math.max(effectiveKeep, 1)
+                                    end
+                                    -- Let Pet Drop Webhook snapshot newly acquired Chase pets before shipping them out
                                     if not petBlocked and available > 0 then
                                         local pd = petsDir and SafeDirLookup(petsDir, itemData.id) or nil
                                         if Runtime.Helpers.GetChaseCategory(itemData.id, pd) ~= nil then
-                                            local seenAt = Runtime.Cache.MailPetFirstSeen[uid]
+                                            local seenAt = Runtime.Cache.MailPetFirstSeen[uidStr]
                                             if not seenAt then
-                                                Runtime.Cache.MailPetFirstSeen[uid] = now
+                                                Runtime.Cache.MailPetFirstSeen[uidStr] = now
                                                 petBlocked = true
                                             elseif (now - seenAt) < chaseGraceSec then
                                                 petBlocked = true
@@ -7525,15 +6379,16 @@ function Runtime.Mail.CollectCandidates(save, mailItems)
                                 end
 
                                 if not petBlocked and available > 0 then
-                                    local sendable = math.max(0, available - spec.keep)
+                                    local sendable = math.max(0, available - effectiveKeep)
                                     if sendable >= spec.minAmount then
                                         local amountToSend = math.min(sendable, spec.amount)
                                         if amountToSend > 0 then
                                             table.insert(candidates, {
                                                 isCurrency = false,
-                                                category = categoryName,
+                                                category = tostring(categoryName),
                                                 sendClass = sendClass,
                                                 uid = uid,
+                                                uidStr = uidStr,
                                                 id = itemData.id,
                                                 amount = amountToSend,
                                                 reason = reason,
@@ -7566,6 +6421,7 @@ function Runtime.Mail.CollectCandidates(save, mailItems)
                                 category = "Currency",
                                 sendClass = sendClass,
                                 uid = uid,
+                                uidStr = tostring(uid),
                                 id = "Diamonds",
                                 spec = spec,
                                 reason = reason or "Diamonds Currency",
@@ -7582,7 +6438,7 @@ function Runtime.Mail.CollectCandidates(save, mailItems)
     return candidates
 end
 
-function Runtime.Mail.StepSend()
+function Runtime.Mail.StepSend(): number
     if Config.AutoMail ~= true then return 0 end
     if not (Modules.Network and type(Modules.Network.Invoke) == "function") then return 0 end
 
@@ -7658,7 +6514,6 @@ function Runtime.Mail.StepSend()
         if amountToSend > 0 then
             local msg = Runtime.Mail.BuildSanitizedMessage()
             if msg ~= "" and Workspace:GetServerTimeNow() < (Runtime.Cache.MailMessageCooldownUntil or 0) then
-                -- Avoid hitting server 60s message cooldown when user configured a non-empty message
                 msg = ""
             end
 
@@ -7676,7 +6531,7 @@ function Runtime.Mail.StepSend()
                 sentCount = sentCount + 1
                 Runtime.Stats.MailSentCount = (Runtime.Stats.MailSentCount or 0) + 1
                 Runtime.Cache.MailFailCooldownByKey[cand.failKey] = nil
-                Runtime.Cache.MailPetFirstSeen[cand.uid] = nil
+                Runtime.Cache.MailPetFirstSeen[cand.uidStr] = nil
                 Runtime.Cache.MailInvDirty = true
                 if msg ~= "" then
                     Runtime.Cache.MailMessageCooldownUntil = Workspace:GetServerTimeNow() + 60
@@ -7718,7 +6573,9 @@ function Runtime.Mail.StepSend()
 end
 
 function Runtime.Mail.RunLoop()
-    Log("INFO", "Auto mail sender loop started (AutoMail=%s).", tostring(Config.AutoMail == true))
+    Log("INFO", "Auto mail sender loop started (AutoMail=%s, KeepBestStatAnchor=%s).",
+        tostring(Config.AutoMail == true),
+        tostring(Config.MailKeepBestStatPet ~= false))
     while IsRunning() do
         if Config.AutoMail == true then
             local ok, res = pcall(Runtime.Mail.StepSend)
@@ -7730,56 +6587,49 @@ function Runtime.Mail.RunLoop()
     end
 end
 
-
 -- ============================================================================
--- 13. DUCKK CONCURRENT ORCHESTRATOR & ENTRYPOINT
+-- 13. DUCKK CONCURRENT ORCHESTRATOR & ENTRYPOINT (UPDATE 104: MYSTERYSTORE)
 -- ============================================================================
-function Runtime.Helpers.RunManagerTick()
+function Runtime.Helpers.RunManagerTick(): boolean
     local plot = DuckkEvent.Onboarding.EnsurePlot()
     if not plot then return false end
 
+    DuckkEvent.Onboarding.EnsureMerchantHook()
     DuckkEvent.Onboarding.StepTutorial(plot)
-    local buttons, tycoonComplete, claimedComplete = DuckkEvent.Dag.Step(plot)
 
-    local fightingBoss = (Runtime.Stats.FightingTurkeyBoss == true)
-    Runtime.Stats.Phase = fightingBoss
-        and string.format("Turkey Boss (%.1f%%)", (tonumber(Runtime.Stats.TurkeyBossShare) or 0) * 100)
-        or (tycoonComplete
-            and (claimedComplete and "Endgame Overlap Hatch & Farm" or "Claiming Tycoon")
-            or string.format("DAG Rush (%d/%d)", Runtime.Stats.ButtonsDone, Runtime.Stats.ButtonsTotal))
+    local curLevel, nextLevelPrice = DuckkEvent.Levels.Step(plot)
+    local maxLvl = DuckkEvent.Levels.GetMaxLevel()
 
-    DuckkEvent.Pedestals.Step(plot, buttons, tycoonComplete)
-    DuckkEvent.Tokens.Step(plot, buttons, tycoonComplete)
+    DuckkEvent.Decor.StepMerchant(plot, curLevel)
+    DuckkEvent.Decor.StepPlinths(plot)
+    DuckkEvent.Upgrades.Step(plot, curLevel, nextLevelPrice)
+    DuckkEvent.Boxes.StepCombine(plot)
+    DuckkEvent.Booth.Step(plot)
+
+    local mode = DuckkEvent.Boxes.ResolveEffectiveStrategy()
+    local inv5 = (Runtime.Stats.BoxCounts and Runtime.Stats.BoxCounts[5]) or 0
+    local bth5 = (Runtime.Stats.BoothBoxCounts and Runtime.Stats.BoothBoxCounts[5]) or 0
+    if Runtime.Cache.WantStandOnStockPad then
+        Runtime.Stats.Phase = string.format("JIT VIP Stocking (L%d/%d)", curLevel, maxLvl)
+    elseif curLevel < maxLvl then
+        Runtime.Stats.Phase = string.format("Store Rush L%d/%d (%s)", curLevel, maxLvl, mode)
+    else
+        Runtime.Stats.Phase = string.format("Max-Profit %s (Box5: %d+%d)", mode, inv5, bth5)
+    end
+
     DuckkEvent.Boosts.StepConsumables(plot)
     Runtime.Helpers.StepConsumeFruits()
     Runtime.Helpers.UpdateCoinRateSampler()
 
-    if not fightingBoss then
-        DuckkEvent.Boosts.StepCocoa(plot, buttons, tycoonComplete)
-    end
-
     StepPetSpeedBuff()
     StepMapOptimizer(plot)
-    DuckkEvent.Boosts.StepFlannelGifts()
+    DuckkEvent.Boosts.StepSquishyGifts()
     StepAutoOpenItems()
     StepConsumePotions()
     StepEquipEnchants()
-
-    if not fightingBoss then
-        DuckkEvent.Wild.StepNetStore(plot, buttons, tycoonComplete)
-    end
-    if not DuckkEvent.Wild.StepSighting(plot) and not fightingBoss then
-        DuckkEvent.Wild.StepHunt(plot, buttons, tycoonComplete)
-    else
-        Runtime.Cache.WildRerollActive = false
-    end
-    if Runtime.Cache.WildRerollActive and not fightingBoss then
-        Runtime.Stats.Phase = string.format("Wild Huge Reroll Z%d", math.clamp(math.floor(tonumber(Config.HuntRerollZone) or 1), 1, 8))
-    end
-    if not fightingBoss then
-        DuckkEvent.Fusion.Step(plot, buttons)
-    end
+    DuckkEvent.Combat.EquipBest()
     DuckkEvent.Boosts.StepEventPass()
+    DuckkEvent.Fusion.Step()
     return true
 end
 
@@ -7795,9 +6645,9 @@ end
 local function StartDuckkLoops()
     Runtime.Helpers.EnsureOrbsCreateHook()
     Runtime.Helpers.EnsureItemsUpdateHook()
-    Runtime.Helpers.EnsureSightingHook()
+    DuckkEvent.Onboarding.EnsureMerchantHook()
 
-    -- Worker 1: Event State Machine & Economy Manager
+    -- Worker 1: MysteryStore Economy, Levels, Decor, Combiner & Booth Lock Manager
     task.spawn(function()
         while IsRunning() do
             local ok, res = pcall(Runtime.Helpers.RunManagerTick)
@@ -7805,7 +6655,7 @@ local function StartDuckkLoops()
         end
     end)
 
-    -- Worker 2: Breakable Targeter, Turkey Arena & Multi-Pet Spread
+    -- Worker 2: Breakable Targeter, JIT StockPad Positioning & 1-1 Multi-Pet Spread
     task.spawn(function()
         local lastScan = 0
         while IsRunning() do
@@ -7836,30 +6686,10 @@ local function StartDuckkLoops()
         end
     end)
 
-    -- Worker 5: Overlap Zone 8 Egg Hatcher & Early Power Bootstrap
-    task.spawn(function()
-        while IsRunning() do
-            local plot = IsInEventInstance() and GetMyPlot() or nil
-            if plot then
-                local buttons = Runtime.Cache.Buttons
-                local tycoonComplete = Runtime.Stats.TycoonComplete
-                if buttons == nil or (os.clock() - (Runtime.Cache.ButtonsAt or 0) > 0.5) then
-                    buttons, tycoonComplete = GetProgressState(plot)
-                end
-                pcall(StepHatch, plot, buttons, tycoonComplete)
-                Runtime.Cache.HatchInFlight = false
-            else
-                Runtime.Stats.IsHatching = false
-                Runtime.Cache.HatchInFlight = false
-            end
-            task.wait(Runtime.Stats.IsHatching and (Config.HatchCooldown or 0.02) or 0.25)
-        end
-    end)
-
-    -- Worker 6: 3-Tier Discord Drop Webhook Watcher
+    -- Worker 5: 3-Tier Discord Drop Webhook Watcher (Huge / Titanic / Gargantuan)
     task.spawn(Runtime.Webhook.RunLoop)
 
-    -- Worker 7: Auto Mail Sender
+    -- Worker 6: Tier-Aware & Anchor-Safe Auto Mail Sender
     task.spawn(Runtime.Mail.RunLoop)
 end
 
@@ -7869,19 +6699,17 @@ if WaitReady() and IsRunning() then
     StepPetSpeedBuff()
     Runtime.Helpers.EnsureOrbsCreateHook()
     Runtime.Helpers.EnsureItemsUpdateHook()
-    Runtime.Helpers.EnsureSightingHook()
+    DuckkEvent.Onboarding.EnsureMerchantHook()
     InitKaitunDashboard()
     if Config.ShowKaitunUI == false then
         Set3dRenderingSafe(true)
     end
     SetupMapOptimizer()
-    Log("INFO", "[DuckkKaitun] Initialized custom Duckk Event Engine (TargetRebirths=%d, AutoTurkey=%s, AutoHunt=%s, AutoNetStore=%s, FPSCap=%s).",
-        math.floor(tonumber(Config.TargetRebirths) or 0),
-        tostring(Config.AutoTurkeyBoss),
-        tostring(Config.AutoHuntWild),
-        tostring(Config.AutoBuyNetStore),
+    Log("INFO", "[DuckkKaitun] Initialized U104 Squishy Trading Engine (Strategy=%s, TargetBox5=%d, DecorMerchant=%s, FPSCap=%s).",
+        tostring(Config.Strategy),
+        math.floor(tonumber(Config.TargetBox5Buffer) or 4),
+        tostring(Config.AutoBuyDecorMerchant),
         tostring(Runtime.Cache.ActiveFpsCap or "uncapped")
     )
     StartDuckkLoops()
 end
-
