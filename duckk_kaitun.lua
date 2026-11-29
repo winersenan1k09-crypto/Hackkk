@@ -73,14 +73,41 @@ getgenv().Config = getgenv().Config or {
 -- 1. RE-EXECUTION TEARDOWN GUARD
 -- ============================================================================
 local GEN_KEY = "_DuckkKaitun"
+local EPOCH_KEY = "_DuckkKaitun_Epoch"
+local MyEpoch = (tonumber(getgenv()[EPOCH_KEY]) or 0) + 1
+getgenv()[EPOCH_KEY] = MyEpoch
+
 for _, k in ipairs({ "_DuckkKaitun", "_MysteryStoreKaitun", "_PumpkinTycoonKaitun" }) do
     local prevEnv = getgenv()[k]
-    if type(prevEnv) == "table" and type(prevEnv.Teardown) == "function" then
-        pcall(prevEnv.Teardown)
+    if type(prevEnv) == "table" then
+        prevEnv.Running = false
+        if type(prevEnv.Teardown) == "function" then
+            pcall(prevEnv.Teardown)
+        end
         getgenv()[k] = nil
-        task.wait(0.12)
     end
 end
+
+-- Sweep any orphan pre-epoch Runtime tables left by overlapping executions via native C++ filtergc
+pcall(function()
+    local g = getfenv() :: any
+    if type(g.filtergc) == "function" then
+        local matches = g.filtergc("table", { Keys = { "Running", "Token", "Teardown", "Stats" } }, false)
+        if type(matches) == "table" then
+            for _, obj in ipairs(matches) do
+                if type(obj) == "table" and rawget(obj, "Running") == true then
+                    obj.Running = false
+                    if type(rawget(obj, "Teardown")) == "function" then
+                        pcall(obj.Teardown)
+                    end
+                end
+            end
+        end
+    end
+end)
+if getgenv()[EPOCH_KEY] ~= MyEpoch then return end
+task.wait(0.08)
+if getgenv()[EPOCH_KEY] ~= MyEpoch then return end
 
 -- ============================================================================
 -- 1B. INTERNAL DEFAULT CONFIGURATION (All keys can be overridden via getgenv().Config)
@@ -884,7 +911,7 @@ local function CleanupKaitunDashboard()
 end
 
 local function IsRunning()
-    return Runtime.Running and Config.Enabled and Runtime.Token == SessionToken
+    return Runtime.Running and Config.Enabled and Runtime.Token == SessionToken and getgenv()[EPOCH_KEY] == MyEpoch
 end
 
 Runtime.Teardown = function()
@@ -3879,32 +3906,20 @@ function DuckkEvent.Decor.TryReadLiveSenvOffers()
     Runtime.Cache.DecorMerchantGcScanned = true
 
     local g = getfenv() :: any
-    if type(g.getgc) ~= "function" or type(g.getupvalues) ~= "function" then return nil end
-    local ps = LocalPlayer and LocalPlayer:FindFirstChild("PlayerScripts")
-    local msScript = ps and ps:FindFirstChild("Scripts")
-        and ps.Scripts:FindFirstChild("Game")
-        and ps.Scripts.Game:FindFirstChild("Machines")
-        and ps.Scripts.Game.Machines:FindFirstChild("Merchants")
-    if not msScript then return nil end
-
-    pcall(function()
-        for _, fn in ipairs(g.getgc(false)) do
-            if type(fn) == "function" then
-                local okE, fenv = pcall(getfenv, fn)
-                if okE and type(fenv) == "table" and fenv.script == msScript then
-                    local okU, uvs = pcall(g.getupvalues, fn)
-                    if okU and type(uvs) == "table" then
-                        for _, uv in pairs(uvs) do
-                            if type(uv) == "table" and type(uv[merchantId]) == "table" and uv[merchantId].Seed ~= nil then
-                                Runtime.Cache.DecorMerchantSenvRef = uv
-                                return
-                            end
-                        end
+    if type(g.filtergc) == "function" then
+        pcall(function()
+            local matches = g.filtergc("table", { Keys = { merchantId } }, false)
+            if type(matches) == "table" then
+                for _, tbl in ipairs(matches) do
+                    local entry = type(tbl) == "table" and rawget(tbl, merchantId) or nil
+                    if type(entry) == "table" and entry.Seed ~= nil and type(entry.Offers) == "table" then
+                        Runtime.Cache.DecorMerchantSenvRef = tbl
+                        return
                     end
                 end
             end
-        end
-    end)
+        end)
+    end
     return Runtime.Cache.DecorMerchantSenvRef and Runtime.Cache.DecorMerchantSenvRef[merchantId] or nil
 end
 
