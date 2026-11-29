@@ -155,6 +155,7 @@ local DEFAULT_CONFIG = {
     -- Farm & Combat Speed (Stand-Still Fast Farm + 0ms Server Pet Join + 30Hz Full-Zone Tap + SuperMagnet)
     AutoFarm = true,
     StandStillFastFarm = true,
+    PrimaryBreakZoneAnchor = true,
     AutoTap = true,
     TapMaxRange = 125,
     AutoPetFocus = true,
@@ -1793,6 +1794,7 @@ local WORLD_CLUTTER_NAMES = {
     ["Tiles"] = true,
     ["__INSTANCE_SCENERY"] = true,
     ["MysteryStorePadBox"] = true,
+    ["MysteryStoreBoothBloom"] = true,
 }
 local DEBRIS_PRESERVE_NAMES = {
     PERSISTENT = true,
@@ -5163,17 +5165,24 @@ function DuckkEvent.Booth.Step(plot)
     local padPart = DuckkEvent.Booth.FindStockPad(plot)
     local canStockAttr = padPart and padPart:GetAttribute("CanStock")
     local serverAllowsStock = (padPart ~= nil) and (canStockAttr ~= false)
-    local permanentStockPad = (Config.StandStillFastFarm ~= false) and (Config.AutoStockBooth ~= false)
 
-    -- 2A. Emergency Non-Browsed Slot Free: when Booth is 100% full and a Picky VIP / Celebrity Order needs an unlocked Box 2..5 in our inventory,
+    -- 2A. Emergency Non-Browsed Slot Free: when Booth is 100% full and a Picky VIP / Celebrity Order (or unseeded Box 4/5) needs a slot,
     -- recall 1 non-browsed Box 1 (preferring Slot 1 when CanStock==false since server MysteryStoreFill NEVER evicts Slot 1!)
     local recalledThisTick = false
     if totalBooth >= maxSlots and #boothEntries > 1 and (now - (Runtime.Cache.LastRecallAt or 0)) >= 0.25 then
         local urgentRung: number? = nil
+        local isPreseedOnly = false
         for r = 5, 2, -1 do
-            if not desiredLocks[r] and (invCounts[r] or 0) > 0 and (wantedCounts[r] or 0) > (boothCounts[r] or 0) then
-                if canStockAttr == false or (waitingByRung[r] or 0) > 0 or (basketCounts[r] or 0) > (boothCounts[r] or 0) then
+            if not desiredLocks[r] and (invCounts[r] or 0) > 0 then
+                if (wantedCounts[r] or 0) > (boothCounts[r] or 0) then
+                    if canStockAttr == false or (waitingByRung[r] or 0) > 0 or (basketCounts[r] or 0) > (boothCounts[r] or 0) then
+                        urgentRung = r
+                        isPreseedOnly = false
+                        break
+                    end
+                elseif r >= 4 and r >= minSellRung and (boothCounts[r] or 0) == 0 and canStockAttr == false and (now - (Runtime.Cache.LastPreseedRecallAt or 0)) >= 8.0 then
                     urgentRung = r
+                    isPreseedOnly = true
                     break
                 end
             end
@@ -5193,7 +5202,11 @@ function DuckkEvent.Booth.Step(plot)
                 end
             end
             if bestSlot ~= nil then
-                Runtime.Cache.LastRecallAt = os.clock()
+                local recallTs = os.clock()
+                Runtime.Cache.LastRecallAt = recallTs
+                if isPreseedOnly then
+                    Runtime.Cache.LastPreseedRecallAt = recallTs
+                end
                 local okUrg, resUrg = pcall(plot.Invoke, plot, NET.UnstockBox, bestSlot)
                 if okUrg and resUrg == true then
                     recalledThisTick = true
@@ -5205,15 +5218,12 @@ function DuckkEvent.Booth.Step(plot)
         end
     end
 
-    -- 2B. Recall leaked unwanted boxes (never recalling a slot currently being browsed, and keeping Box 1 when anchored on StockPad)
+    -- 2B. Recall leaked unwanted Box 2/3 (never recalling browsed slots, and ALWAYS keeping Box 1 as shelf filler so Booth stays full 45-90s between trips!)
     if not recalledThisTick and Config.AutoUnstockLeak ~= false and not inRushWindow and minSellRung >= 2 and goodOnBooth >= 1 and #boothEntries > 1 and (now - (Runtime.Cache.LastRecallAt or 0)) >= 0.35 then
         for _, bEntry in ipairs(boothEntries) do
             if not browsingSlots[bEntry.slot] then
                 local r = bEntry.rung
-                local isWantedRung = (r >= minSellRung) or ((basketCounts[r] or 0) > 0) or (r == 4 and forceUnlock4) or (r == 3 and unlockBox3Special)
-                if permanentStockPad and r == 1 then
-                    isWantedRung = true
-                end
+                local isWantedRung = (r == 1) or (r >= minSellRung) or ((basketCounts[r] or 0) > 0) or (r == 4 and forceUnlock4) or (r == 3 and unlockBox3Special)
                 if not isWantedRung then
                     Runtime.Cache.LastRecallAt = os.clock()
                     local okU, resU = pcall(plot.Invoke, plot, NET.UnstockBox, bEntry.slot)
@@ -5228,39 +5238,72 @@ function DuckkEvent.Booth.Step(plot)
         end
     end
 
-    -- 3. Decide StockPad anchor: in StandStillFastFarm mode, stand 100% motionless on StockPad permanently (0 teleports ever!)
+    -- 3. BreakZone-Center Primary Anchor + Hysteresis Batch StockPad Trips:
+    -- Standing on StockPad 24/7 is 65.5-102.8 studs from BreakZone, losing >55% Coins & rejecting back-row Orbs (>80 studs).
+    -- Default anchor is BreakZone Center (<=57.2 studs to all 4 corners = 100% Orb/Pet/Tap capture); step onto StockPad ONLY in calm batches!
+    local canStockNow = serverAllowsStock or recalledThisTick
+    local anyUnlockedInv = (invCounts[1] or 0)
+    local hasUnlockedUpperInv = false
+    local hasActiveCustomerUrgent = false
+    local hasSeed45Pending = false
+    local boothCanAcceptUpper = (totalBooth < maxSlots) or ((boothCounts[1] or 0) > 0) or ((boothCounts[2] or 0) > 0) or recalledThisTick
 
-    local wantPad = false
-    if permanentStockPad and padPart ~= nil then
-        wantPad = true
-    elseif Config.AutoStockBooth ~= false and serverAllowsStock then
-        if minSellRung == 1 then
-            if totalBooth < math.min(maxSlots, 4) then
-                wantPad = true
-            end
-        elseif totalBooth == 0 then
-            wantPad = true
-        elseif inRushWindow and totalBooth < math.min(maxSlots, 2) then
-            wantPad = true
-        else
-            local hasUnlockedUpperInv = false
-            for r = 5, 2, -1 do
-                if not desiredLocks[r] and (invCounts[r] or 0) > 0 then
-                    hasUnlockedUpperInv = true
+    for r = 5, 2, -1 do
+        if not desiredLocks[r] then
+            local cnt = invCounts[r] or 0
+            if cnt > 0 then
+                anyUnlockedInv = anyUnlockedInv + cnt
+                hasUnlockedUpperInv = true
+                if boothCanAcceptUpper and canStockNow then
                     if (wantedCounts[r] or 0) > (boothCounts[r] or 0) then
-                        if totalBooth < maxSlots or (boothCounts[1] or 0) > 0 or (boothCounts[2] or 0) > 0 then
-                            wantPad = true
-                            break
-                        end
+                        hasActiveCustomerUrgent = true
+                    elseif r >= 4 and r >= minSellRung and (boothCounts[r] or 0) == 0 then
+                        hasSeed45Pending = true
                     end
                 end
-            end
-            if not wantPad and hasUnlockedUpperInv and (invCounts[1] or 0) == 0 and canStockAttr == true then
-                wantPad = true
             end
         end
     end
 
+    local lowWatermark = (maxSlots <= 4) and 1 or (inRushWindow and math.min(3, math.max(1, maxSlots - 1)) or 2)
+    local minBatchBox1 = math.min(3, math.max(1, maxSlots - totalBooth))
+    local cdElapsed = now - (Runtime.Cache.LastStockBatchDoneAt or 0)
+
+    if Config.AutoStockBooth == false or padPart == nil then
+        Runtime.Cache.StockingBatchActive = false
+    elseif Config.PrimaryBreakZoneAnchor == false and Config.StandStillFastFarm ~= false then
+        Runtime.Cache.StockingBatchActive = true
+    elseif Runtime.Cache.StockingBatchActive then
+        local batchAge = now - (Runtime.Cache.StockBatchStartedAt or now)
+        local stillNeedFill = canStockNow and (
+            hasActiveCustomerUrgent
+            or hasSeed45Pending
+            or (totalBooth < maxSlots and anyUnlockedInv > 0)
+        )
+        if not stillNeedFill or batchAge >= 3.0 then
+            Runtime.Cache.StockingBatchActive = false
+            Runtime.Cache.LastStockBatchDoneAt = now
+        end
+    else
+        local startBatch = false
+        if hasActiveCustomerUrgent and cdElapsed >= 2.0 then
+            startBatch = true
+        elseif totalBooth == 0 and anyUnlockedInv >= 1 and canStockNow and cdElapsed >= 2.0 then
+            startBatch = true
+        elseif hasSeed45Pending and cdElapsed >= 8.0 then
+            startBatch = true
+        elseif totalBooth <= lowWatermark and canStockNow and cdElapsed >= 8.0 then
+            if hasUnlockedUpperInv or (invCounts[1] or 0) >= minBatchBox1 then
+                startBatch = true
+            end
+        end
+        if startBatch then
+            Runtime.Cache.StockingBatchActive = true
+            Runtime.Cache.StockBatchStartedAt = now
+        end
+    end
+
+    local wantPad = (Runtime.Cache.StockingBatchActive == true)
     Runtime.Cache.WantStandOnStockPad = (wantPad and padPart ~= nil)
     Runtime.Cache.StockPadTargetPos = padPart and (padPart.Position + Vector3.new(0, (padPart.Size.Y * 0.5) + 2.8, 0)) or nil
     Runtime.Stats.StandingOnStockPad = Runtime.Cache.WantStandOnStockPad
@@ -5737,9 +5780,11 @@ function DuckkEvent.Combat.StepFarmTargeter(plot)
 
     Runtime.Cache.TapTargets = targets
 
-    -- Stand-Still Fast Farm: lock character motionless at fixed BreakArea center (or StockPad when stocking) — zero jumping!
+    -- Stand-Still Fast Farm: lock character motionless at BreakZone center (<=57.2 studs to all 4 corners = 100% server orb/breakable range),
+    -- stepping onto StockPad ONLY during brief batch refills!
     if Config.AutoTeleportToTarget and not IsMoveLocked() and hrp then
         if Runtime.Cache.WantStandOnStockPad and typeof(Runtime.Cache.StockPadTargetPos) == "Vector3" then
+            Runtime.Cache.WasAtStockPad = true
             local spPos = Runtime.Cache.StockPadTargetPos
             if HorizontalDist(hrp.Position, spPos) > 3.2 or math.abs(hrp.Position.Y - spPos.Y) > 6 then
                 pcall(function()
@@ -5750,6 +5795,7 @@ function DuckkEvent.Combat.StepFarmTargeter(plot)
             end
         elseif Config.StandStillFastFarm ~= false and bzCf then
             local anchorPos = bzCf.Position + Vector3.new(0, 3.0, 0)
+            local movedFromPad = (Runtime.Cache.WasAtStockPad == true)
             if HorizontalDist(hrp.Position, anchorPos) > 4.0 or math.abs(hrp.Position.Y - anchorPos.Y) > 6 then
                 pcall(function()
                     hrp.AssemblyLinearVelocity = Vector3.zero
@@ -5757,7 +5803,14 @@ function DuckkEvent.Combat.StepFarmTargeter(plot)
                 end)
                 hrp.CFrame = CFrame.new(anchorPos)
             end
+            if movedFromPad then
+                Runtime.Cache.WasAtStockPad = false
+                if Runtime.Helpers.RequeueRecentOrbsAfterReturn then
+                    pcall(Runtime.Helpers.RequeueRecentOrbsAfterReturn)
+                end
+            end
         elseif #targets > 0 then
+            Runtime.Cache.WasAtStockPad = false
             table.sort(targets, function(a, b) return a.score > b.score end)
             local chosenMove = targets[1]
             if chosenMove.dist > 15 then
@@ -5768,7 +5821,7 @@ function DuckkEvent.Combat.StepFarmTargeter(plot)
 
     if #targets == 0 then
         activeFarmTarget = nil
-        Runtime.Stats.ActiveTargetDesc = Runtime.Cache.WantStandOnStockPad and "StockPad (VIP)" or "Waiting Breakables"
+        Runtime.Stats.ActiveTargetDesc = Runtime.Cache.WantStandOnStockPad and "Restocking Booth" or "Waiting Breakables"
         return
     end
 
@@ -5777,7 +5830,7 @@ function DuckkEvent.Combat.StepFarmTargeter(plot)
     activeFarmTarget = chosen
     Runtime.Stats.ActiveTargetUid = chosen.uid
     Runtime.Stats.ActiveTargetDesc = Runtime.Cache.WantStandOnStockPad
-        and ("StockPad + " .. chosen.id)
+        and ("Restocking + " .. chosen.id)
         or chosen.id
 
     if chosen.isChest or Config.AutoSpreadZoneBreakables == false or #targets <= 1 then
@@ -5999,16 +6052,37 @@ end
 
 local function ApplyNativeSuperMagnet()
     if not Config.AutoCollectOrbs then return end
-    if Modules.InstancingCmds and type(Modules.InstancingCmds.Get) == "function" then
-        local okI, curInst = pcall(Modules.InstancingCmds.Get)
-        if okI and type(curInst) == "table" and type(curInst.config) == "table" then
-            curInst.config.SuperMagnet = true
+    -- Server validates Orbs: Collect within ~75-82 studs when Super Magnet Enchant is not owned!
+    -- Setting CollectDistance=75 (instead of 9999 + spoofed SuperMagnet=true) collects 100% of BreakZone orbs from BreakZone Center (max 57.2 studs)
+    -- AND prevents client OrbCmds from prematurely destroying back-row orbs (>80 studs) during 1.2s StockPad refills before returning to BreakZone!
+    if type(Modules.OrbModule) == "table" then
+        Modules.OrbModule.DefaultPickupDistance = 75
+        Modules.OrbModule.CollectDistance = 75
+        Modules.OrbModule.CombineDistance = 16
+    end
+end
+
+function Runtime.Helpers.RequeueRecentOrbsAfterReturn()
+    if not Config.AutoCollectOrbs then return end
+    local highId = tonumber(Runtime.Cache.HighestEnqueuedOrbId)
+    if not highId or highId < 1 then return end
+    Runtime.Cache.PendingOrbs = Runtime.Cache.PendingOrbs or {}
+    local pending = Runtime.Cache.PendingOrbs
+    local now = os.clock()
+    local startId = math.max(1, highId - 85)
+    local immediateBatch = {}
+    for id = startId, highId do
+        local rec = pending[id]
+        if rec == nil then
+            pending[id] = { born = now - 2.7, stage = 3, slow = false }
+            table.insert(immediateBatch, id)
+        elseif not rec.slow and (rec.stage or 0) >= 2 then
+            rec.stage = 2
+            table.insert(immediateBatch, id)
         end
     end
-    if type(Modules.OrbModule) == "table" then
-        Modules.OrbModule.DefaultPickupDistance = 9999
-        Modules.OrbModule.CollectDistance = 9999
-        Modules.OrbModule.CombineDistance = 9999
+    if #immediateBatch > 0 then
+        FireOrbsCollect(immediateBatch)
     end
 end
 
@@ -7930,9 +8004,9 @@ function Runtime.Helpers.RunManagerTick(): boolean
             math.min(tonumber(Runtime.Stats.MaxEquippedPets) or 4, 15),
             UI.FormatCompactNumber(tonumber(Runtime.Stats.BestStatPetDmg) or 1))
     elseif curLevel < maxLvl then
-        Runtime.Stats.Phase = string.format("Stand-Still Rush L%d/%d (%s)", curLevel, maxLvl, mode)
+        Runtime.Stats.Phase = string.format("Zone-Center Rush L%d/%d (%s)", curLevel, maxLvl, mode)
     else
-        Runtime.Stats.Phase = string.format("Stand-Still %s (Box5: %d+%d)", mode, inv5, bth5)
+        Runtime.Stats.Phase = string.format("Zone-Center %s (Box5: %d+%d)", mode, inv5, bth5)
     end
 
     DuckkEvent.Boosts.StepConsumables(plot)
