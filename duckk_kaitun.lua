@@ -125,18 +125,21 @@ local DEFAULT_CONFIG = {
     DecorReserveCoins = true,
     AutoEquipBestPets = true,
 
-    -- Farm & Combat Speed
+    -- Farm & Combat Speed (Stand-Still Fast Farm + 0ms Server Pet Join + 30Hz Full-Zone Tap + SuperMagnet)
     AutoFarm = true,
+    StandStillFastFarm = true,
     AutoTap = true,
+    TapMaxRange = 125,
     AutoPetFocus = true,
+    InstantPetBulkJoin = true,
     AutoSpreadZoneBreakables = true,
     AutoTeleportToTarget = true,
     AutoBuffPetSpeed = true,
-    PetSpeedMultiplier = 999,
+    PetSpeedMultiplier = 9999,
     AutoCollectOrbs = true,
-    TapInterval = 0.065,
-    FarmLoopInterval = 0.10,
-    OrbSweepInterval = 0.50,
+    TapInterval = 0.033,
+    FarmLoopInterval = 0.05,
+    OrbSweepInterval = 0.25,
 
     -- Boosts, Fruits, Squishy Gifts & Fall Season Pass
     AutoConsumeBoosts = true,
@@ -1071,6 +1074,8 @@ local Modules = {
     PetItem = SafeRequire(Library, "Items", "PetItem"),
     MiscItem = SafeRequire(Library, "Items", "MiscItem"),
     LootboxItem = SafeRequire(Library, "Items", "LootboxItem"),
+    PetsTypes = SafeRequire(Library, "Types", "Pets"),
+    OrbModule = SafeRequire(Library, "Client", "OrbCmds", "Orb"),
     BalancingConstants = SafeRequire(Library, "Balancing", "Constants"),
     MailboxTypes = SafeRequire(Library, "Types", "Mailbox"),
 
@@ -1597,9 +1602,14 @@ local function RefreshLocalPetSpeeds(useOriginalCalc)
                     updated = updated + 1
                 end
                 if pet.cpet and type(pet.cpet.Broadcast) == "function" then
-                    local curIn = type(pet.cpet.parallelIn) == "table" and pet.cpet.parallelIn.petSpeedMult or nil
+                    local pIn = type(pet.cpet.parallelIn) == "table" and pet.cpet.parallelIn or nil
+                    local curIn = pIn and pIn.petSpeedMult or nil
                     if curIn ~= mult then
                         pcall(pet.cpet.Broadcast, pet.cpet, "petSpeedMult", mult)
+                    end
+                    local targetBaseSpd = (not useOriginalCalc and Config.AutoBuffPetSpeed) and 999 or ((pIn and pIn.dir and tonumber(pIn.dir.speed)) or 0.45)
+                    if (not pIn) or pIn.petSpeed ~= targetBaseSpd then
+                        pcall(pet.cpet.Broadcast, pet.cpet, "petSpeed", targetBaseSpd)
                     end
                 end
             end
@@ -3521,7 +3531,7 @@ function DuckkEvent.Levels.Step(plot): (number, number?)
     end
 
     local now = os.clock()
-    if (now - (Runtime.Cache.LastLevelStepAt or 0)) < 0.40 then
+    if (now - (Runtime.Cache.LastLevelStepAt or 0)) < 0.10 then
         return curLevel, nextPrice
     end
 
@@ -3532,30 +3542,35 @@ function DuckkEvent.Levels.Step(plot): (number, number?)
     end
 
     Runtime.Cache.LastLevelStepAt = now
-    local bought = false
-    if not Runtime.Cache.LevelNeedsPad then
-        local ok, res, reason = pcall(plot.Invoke, plot, NET.BuyLevel, nextLvl)
-        if ok and res == true then
-            bought = true
-        elseif type(reason) == "string" and (string.find(string.lower(reason), "far") or string.find(string.lower(reason), "close")) then
-            Runtime.Cache.LevelNeedsPad = true
-        end
-    end
+    while IsRunning() and nextLvl and nextPrice do
+        coins = GetCurrency(COIN_ID)
+        Runtime.Stats.Coins = coins
+        if coins < nextPrice then break end
 
-    if not bought and Runtime.Cache.LevelNeedsPad and Modules.MysteryButtonsUtil then
-        local okM, model = pcall(plot.GetModel, plot)
-        local spot = (okM and model and Modules.MysteryButtonsUtil.ResolvedSpot) and Modules.MysteryButtonsUtil.ResolvedSpot(model, nextLvl) or nil
-        if typeof(spot) == "CFrame" then
-            WithMachineSession(function()
-                MoveNear(spot.Position, 3)
-                task.wait(0.25)
-                local ok2, res2 = pcall(plot.Invoke, plot, NET.BuyLevel, nextLvl)
-                bought = (ok2 and res2 == true)
-            end)
+        local bought = false
+        if not Runtime.Cache.LevelNeedsPad then
+            local ok, res, reason = pcall(plot.Invoke, plot, NET.BuyLevel, nextLvl)
+            if ok and res == true then
+                bought = true
+            elseif type(reason) == "string" and (string.find(string.lower(reason), "far") or string.find(string.lower(reason), "close")) then
+                Runtime.Cache.LevelNeedsPad = true
+            end
         end
-    end
 
-    if bought then
+        if not bought and Runtime.Cache.LevelNeedsPad and Modules.MysteryButtonsUtil then
+            local okM, model = pcall(plot.GetModel, plot)
+            local spot = (okM and model and Modules.MysteryButtonsUtil.ResolvedSpot) and Modules.MysteryButtonsUtil.ResolvedSpot(model, nextLvl) or nil
+            if typeof(spot) == "CFrame" then
+                WithMachineSession(function()
+                    MoveNear(spot.Position, 3)
+                    task.wait(0.18)
+                    local ok2, res2 = pcall(plot.Invoke, plot, NET.BuyLevel, nextLvl)
+                    bought = (ok2 and res2 == true)
+                end)
+            end
+        end
+
+        if not bought then break end
         Runtime.Helpers.RecordCoinsSpent(nextPrice)
         Runtime.Helpers.InvalidatePlotSave(plot, VAR.Level)
         curLevel = nextLvl
@@ -3563,6 +3578,7 @@ function DuckkEvent.Levels.Step(plot): (number, number?)
         Log("INFO", "[DuckkEvent] Store Upgraded -> Level %d/%d (%s Store Coins)",
             curLevel, maxLvl, Runtime.Helpers.FormatCommas(nextPrice))
         nextLvl, nextPrice = DuckkEvent.Levels.GetNextOffer(curLevel)
+        task.wait(0.02)
     end
 
     return curLevel, nextPrice
@@ -3571,18 +3587,18 @@ end
 local UPGRADE_TRACKS = { "BoxDrops", "CustomerFlow", "BoothSlots", "PadSpeed", "CoinYield" }
 
 local RUSH_UPGRADE_WEIGHTS: { [string]: number } = {
-    BoxDrops = 3.8,
-    CoinYield = 3.2,
-    CustomerFlow = 3.0,
-    BoothSlots = 2.4,
-    PadSpeed = 2.2,
+    BoxDrops = 4.0,
+    CustomerFlow = 3.6,
+    CoinYield = 3.3,
+    PadSpeed = 2.9,
+    BoothSlots = 2.5,
 }
 
 local ENDGAME_UPGRADE_WEIGHTS: { [string]: number } = {
-    BoxDrops = 4.6,
-    CustomerFlow = 4.2,
-    BoothSlots = 2.8,
-    PadSpeed = 2.4,
+    BoxDrops = 4.8,
+    CustomerFlow = 4.5,
+    PadSpeed = 3.1,
+    BoothSlots = 2.9,
     CoinYield = 1.1,
 }
 
@@ -3672,7 +3688,7 @@ end
 function DuckkEvent.Upgrades.Step(plot, curLevel: number, nextLevelPrice: number?)
     if not Config.AutoUpgrades or not plot or not Modules.UpgradesTypes or not Modules.EventUpgradeCmds then return end
     local now = os.clock()
-    if (now - (Runtime.Cache.LastUpgradesStepAt or 0)) < 1.0 then return end
+    if (now - (Runtime.Cache.LastUpgradesStepAt or 0)) < 0.12 then return end
     Runtime.Cache.LastUpgradesStepAt = now
 
     if Runtime.Cache.AllUpgradesMaxed and (now - (Runtime.Cache.AllUpgradesMaxedAt or 0)) < 15.0 then return end
@@ -3680,7 +3696,7 @@ function DuckkEvent.Upgrades.Step(plot, curLevel: number, nextLevelPrice: number
     local maxLvl = DuckkEvent.Levels.GetMaxLevel()
     local weights = (curLevel >= maxLvl) and ENDGAME_UPGRADE_WEIGHTS or RUSH_UPGRADE_WEIGHTS
 
-    for _ = 1, 8 do
+    for _ = 1, 30 do
         if not IsRunning() then break end
         local coins = GetCurrency(COIN_ID)
         Runtime.Stats.Coins = coins
@@ -3748,7 +3764,7 @@ function DuckkEvent.Upgrades.Step(plot, curLevel: number, nextLevelPrice: number
         Runtime.Helpers.RecordCoinsSpent(pick.cost)
         Log("INFO", "[DuckkEvent] Upgrade Register [%s -> T%d] (%s Store Coins)",
             pick.track, pick.nextTier, Runtime.Helpers.FormatCommas(pick.cost))
-        task.wait(0.06)
+        task.wait(0.01)
     end
 end
 
@@ -3974,7 +3990,7 @@ end
 function DuckkEvent.Decor.StepMerchant(plot, curLevel: number)
     if not Config.AutoBuyDecorMerchant or not plot or not Modules.Network or not Modules.MysteryMerchantUtil then return end
     local now = os.clock()
-    if (now - (Runtime.Cache.LastDecorBuyAt or 0)) < 2.5 or (now - (Runtime.Cache.LastDecorBuyFailAt or 0)) < 8.0 then
+    if (now - (Runtime.Cache.LastDecorBuyAt or 0)) < 0.35 or (now - (Runtime.Cache.LastDecorBuyFailAt or 0)) < 3.0 then
         return
     end
     Runtime.Cache.LastDecorBuyAt = now
@@ -4030,7 +4046,7 @@ end
 function DuckkEvent.Decor.StepPlinths(plot)
     if not Config.AutoPlaceDecor or not plot then return end
     local now = os.clock()
-    if (now - (Runtime.Cache.LastDecorPlaceAt or 0)) < 1.5 then return end
+    if (now - (Runtime.Cache.LastDecorPlaceAt or 0)) < 0.25 then return end
     Runtime.Cache.LastDecorPlaceAt = now
 
     local placedMap, invList, _, plinthCount = DuckkEvent.Decor.ScanOwned(plot)
@@ -4392,7 +4408,7 @@ end
 function DuckkEvent.Boxes.StepCombine(plot)
     if not Config.AutoCombine or not plot then return end
     local now = os.clock()
-    if (now - (Runtime.Cache.LastCombineStepAt or 0)) < 0.45 then return end
+    if (now - (Runtime.Cache.LastCombineStepAt or 0)) < 0.12 then return end
     Runtime.Cache.LastCombineStepAt = now
 
     local _, bestStatDmg, _, usableTeamPets, maxEquipped = DuckkEvent.Boxes.GetBestStatPetAnchor()
@@ -4893,22 +4909,70 @@ function DuckkEvent.Combat.DirectPet(pet, model)
     pet.AIHold = PET_HOLD_TAG
 end
 
-function DuckkEvent.Combat.FocusAllPets(model)
+function DuckkEvent.Combat.DispatchServerBulkJoin(assignments)
+    if Config.InstantPetBulkJoin == false or not Modules.Network or type(Modules.Network.Fire) ~= "function" then
+        return
+    end
+    Runtime.Cache.LastPetJoinedUid = Runtime.Cache.LastPetJoinedUid or {}
+    Runtime.Cache.LastPetJoinedAt = Runtime.Cache.LastPetJoinedAt or {}
+    local joinedUidMap = Runtime.Cache.LastPetJoinedUid
+    local joinedAtMap = Runtime.Cache.LastPetJoinedAt
+    local targetTypeId = (Modules.PetsTypes and Modules.PetsTypes.TargetTypeId and Modules.PetsTypes.TargetTypeId.Breakable) or 2
+
+    local now = os.clock()
+    local steerPayload: { [string]: any } = {}
+    local joinPayload: { [string]: string } = {}
+    local anyChanged = false
+
+    for _, item in ipairs(assignments) do
+        local pet = item.pet
+        local euid = pet and tostring(pet.euid or "") or ""
+        local bUid = tostring(item.uid or "")
+        if euid ~= "" and bUid ~= "" then
+            if joinedUidMap[euid] ~= bUid or (now - (joinedAtMap[euid] or 0)) >= 0.75 then
+                joinedUidMap[euid] = bUid
+                joinedAtMap[euid] = now
+                steerPayload[euid] = { t = targetTypeId, v = bUid }
+                joinPayload[euid] = bUid
+                anyChanged = true
+            end
+        end
+    end
+
+    if anyChanged then
+        pcall(Modules.Network.Fire, "SW_Steer", steerPayload)
+        pcall(Modules.Network.Fire, "Breakables_JoinPetBulk", joinPayload)
+    end
+end
+
+function DuckkEvent.Combat.FocusAllPets(model, targetUid: string?)
     local pets = DuckkEvent.Combat.GetPets()
-    if not pets then return end
+    if not pets or #pets == 0 then return end
+    local assignments = {}
     for _, p in ipairs(pets) do
         DuckkEvent.Combat.DirectPet(p, model)
+        if targetUid then
+            table.insert(assignments, { pet = p, uid = targetUid })
+        end
+    end
+    if #assignments > 0 then
+        DuckkEvent.Combat.DispatchServerBulkJoin(assignments)
     end
 end
 
 function DuckkEvent.Combat.SpreadPetsAcrossZone(zoneTargets)
     local pets = DuckkEvent.Combat.GetPets()
     if not pets or #pets == 0 or #zoneTargets == 0 then return end
+    local assignments = {}
     for idx, pet in ipairs(pets) do
         local entry = zoneTargets[((idx - 1) % #zoneTargets) + 1]
         if entry and entry.model and entry.model.Parent then
             DuckkEvent.Combat.DirectPet(pet, entry.model)
+            table.insert(assignments, { pet = pet, uid = entry.uid })
         end
+    end
+    if #assignments > 0 then
+        DuckkEvent.Combat.DispatchServerBulkJoin(assignments)
     end
 end
 
@@ -4954,7 +5018,7 @@ function DuckkEvent.Combat.ScoreBreakable(breakableId: string, isChest: boolean,
     elseif string.find(lower, "medium", 1, true) then
         tierBonus = 2500
     end
-    return tierBonus - (dist * 0.35)
+    return tierBonus - (dist * 0.15)
 end
 
 function DuckkEvent.Combat.StepFarmTargeter(plot)
@@ -5002,7 +5066,7 @@ function DuckkEvent.Combat.StepFarmTargeter(plot)
 
     Runtime.Cache.TapTargets = targets
 
-    -- Handle StockPad JIT positioning vs BreakZone positioning
+    -- Stand-Still Fast Farm: lock character motionless at fixed BreakArea center (or StockPad when stocking) — zero jumping!
     if Config.AutoTeleportToTarget and not IsMoveLocked() and hrp then
         if Runtime.Cache.WantStandOnStockPad and typeof(Runtime.Cache.StockPadTargetPos) == "Vector3" then
             local spPos = Runtime.Cache.StockPadTargetPos
@@ -5013,16 +5077,20 @@ function DuckkEvent.Combat.StepFarmTargeter(plot)
                 end)
                 hrp.CFrame = CFrame.new(spPos)
             end
+        elseif Config.StandStillFastFarm ~= false and bzCf then
+            local anchorPos = bzCf.Position + Vector3.new(0, 3.0, 0)
+            if HorizontalDist(hrp.Position, anchorPos) > 4.0 or math.abs(hrp.Position.Y - anchorPos.Y) > 6 then
+                pcall(function()
+                    hrp.AssemblyLinearVelocity = Vector3.zero
+                    hrp.AssemblyAngularVelocity = Vector3.zero
+                end)
+                hrp.CFrame = CFrame.new(anchorPos)
+            end
         elseif #targets > 0 then
             table.sort(targets, function(a, b) return a.score > b.score end)
             local chosenMove = targets[1]
             if chosenMove.dist > 15 then
                 MoveNear(chosenMove.pos, 13)
-            end
-        elseif bzCf then
-            local center = bzCf.Position + Vector3.new(0, 3.2, 0)
-            if HorizontalDist(hrp.Position, center) > 35 then
-                MoveNear(center, 10)
             end
         end
     end
@@ -5042,7 +5110,7 @@ function DuckkEvent.Combat.StepFarmTargeter(plot)
         or chosen.id
 
     if chosen.isChest or Config.AutoSpreadZoneBreakables == false or #targets <= 1 then
-        DuckkEvent.Combat.FocusAllPets(chosen.model)
+        DuckkEvent.Combat.FocusAllPets(chosen.model, chosen.uid)
     else
         DuckkEvent.Combat.SpreadPetsAcrossZone(targets)
     end
@@ -5052,8 +5120,9 @@ local function StepRapidTap()
     if not Config.AutoTap or not Modules.Network or not Modules.Network.UnreliableFire then return end
     local _, hrp = GetCharacter()
     if not hrp then return end
+    local maxRange = tonumber(Config.TapMaxRange) or 125
     if activeFarmTarget and activeFarmTarget.model and activeFarmTarget.model.Parent then
-        if HorizontalDist(hrp.Position, activeFarmTarget.model:GetPivot().Position) <= 20 then
+        if HorizontalDist(hrp.Position, activeFarmTarget.model:GetPivot().Position) <= maxRange then
             pcall(Modules.Network.UnreliableFire, "Breakables_PlayerDealDamage", activeFarmTarget.uid)
             return
         end
@@ -5061,7 +5130,7 @@ local function StepRapidTap()
     local pool = Runtime.Cache.TapTargets
     if type(pool) == "table" then
         for _, e in ipairs(pool) do
-            if e.model and e.model.Parent and HorizontalDist(hrp.Position, e.model:GetPivot().Position) <= 20 then
+            if e.model and e.model.Parent and HorizontalDist(hrp.Position, e.model:GetPivot().Position) <= maxRange then
                 pcall(Modules.Network.UnreliableFire, "Breakables_PlayerDealDamage", e.uid)
                 return
             end
@@ -5070,6 +5139,12 @@ local function StepRapidTap()
 end
 
 local function FireOrbsCollect(batch)
+    if #batch == 0 then return end
+    local copy = table.clone(batch)
+    if Modules.Network and type(Modules.Network.Fire) == "function" then
+        pcall(Modules.Network.Fire, "Orbs: Collect", copy)
+        return
+    end
     local orbRemote = Runtime.Cache.CachedOrbRemote
     if not orbRemote or not orbRemote.Parent then
         local netFolder = ReplicatedStorage:FindFirstChild("Network")
@@ -5077,23 +5152,39 @@ local function FireOrbsCollect(batch)
         Runtime.Cache.CachedOrbRemote = orbRemote
     end
     if orbRemote and orbRemote:IsA("RemoteEvent") then
-        pcall(orbRemote.FireServer, orbRemote, batch)
-    elseif Modules.Network and Modules.Network.Fire then
-        pcall(Modules.Network.Fire, "Orbs: Collect", table.clone(batch))
+        pcall(orbRemote.FireServer, orbRemote, copy)
+    end
+end
+
+local function ApplyNativeSuperMagnet()
+    if not Config.AutoCollectOrbs then return end
+    if Modules.InstancingCmds and type(Modules.InstancingCmds.Get) == "function" then
+        local okI, curInst = pcall(Modules.InstancingCmds.Get)
+        if okI and type(curInst) == "table" and type(curInst.config) == "table" then
+            curInst.config.SuperMagnet = true
+        end
+    end
+    if type(Modules.OrbModule) == "table" then
+        Modules.OrbModule.DefaultPickupDistance = 9999
+        Modules.OrbModule.CollectDistance = 9999
+        Modules.OrbModule.CombineDistance = 9999
     end
 end
 
 function Runtime.Helpers.EnsureOrbsCreateHook()
+    ApplyNativeSuperMagnet()
     if Runtime.Cache.OrbsCreateConnBound or not Modules.Network or type(Modules.Network.Fired) ~= "function" then return end
     local okSig, sig = pcall(Modules.Network.Fired, "Orbs: Create")
     if okSig and sig and type(sig.Connect) == "function" then
         Runtime.Cache.OrbsCreateConnBound = true
         BindConn(sig, function(data)
             if not IsRunning() or not Config.AutoCollectOrbs or type(data) ~= "table" then return end
+            local allIds = {}
             local batch = {}
             for _, orb in ipairs(data) do
                 local id = type(orb) == "table" and tonumber(orb.id) or nil
                 if id then
+                    table.insert(allIds, id)
                     table.insert(batch, id)
                     if #batch >= 50 then
                         FireOrbsCollect(batch)
@@ -5101,15 +5192,49 @@ function Runtime.Helpers.EnsureOrbsCreateHook()
                     end
                 end
             end
-            if #batch > 0 then FireOrbsCollect(batch) end
+            if #batch > 0 then
+                FireOrbsCollect(batch)
+            end
+            if #allIds > 0 then
+                task.delay(0.15, function()
+                    if not IsRunning() or not Config.AutoCollectOrbs then return end
+                    local retry = {}
+                    for _, id in ipairs(allIds) do
+                        table.insert(retry, id)
+                        if #retry >= 50 then
+                            FireOrbsCollect(retry)
+                            table.clear(retry)
+                        end
+                    end
+                    if #retry > 0 then FireOrbsCollect(retry) end
+                end)
+            end
         end)
     end
 end
 
 local function SweepDrops()
     if not Config.AutoCollectOrbs then return end
+    ApplyNativeSuperMagnet()
     local things = Workspace:FindFirstChild("__THINGS")
-    local orbs = things and things:FindFirstChild("Orbs")
+    if not things then return end
+
+    -- Sweep any physical Lootbags if spawned
+    local lootbags = things:FindFirstChild("Lootbags")
+    if lootbags and Modules.Network and type(Modules.Network.Fire) == "function" then
+        local lbBatch = {}
+        for _, lb in ipairs(lootbags:GetChildren()) do
+            if lb.Name ~= "" then
+                table.insert(lbBatch, lb.Name)
+            end
+        end
+        if #lbBatch > 0 then
+            pcall(Modules.Network.Fire, "Lootbags_Claim", lbBatch)
+        end
+    end
+
+    -- Fallback sweep for named Orbs
+    local orbs = things:FindFirstChild("Orbs")
     if not orbs then return end
     local batch = {}
     for _, ch in ipairs(orbs:GetChildren()) do
@@ -6795,42 +6920,42 @@ local function StartDuckkLoops()
     Runtime.Helpers.EnsureItemsUpdateHook()
     DuckkEvent.Onboarding.EnsureMerchantHook()
 
-    -- Worker 1: MysteryStore Economy, Levels, Decor, Combiner & Booth Lock Manager
+    -- Worker 1: MysteryStore FastBuy Economy, Levels, Decor, Combiner & Booth Lock Manager (10Hz)
     task.spawn(function()
         while IsRunning() do
             local ok, res = pcall(Runtime.Helpers.RunManagerTick)
-            task.wait((ok and res == false) and 0.50 or 0.20)
+            task.wait((ok and res == false) and 0.40 or 0.10)
         end
     end)
 
-    -- Worker 2: Breakable Targeter, JIT StockPad Positioning & 1-1 Multi-Pet Spread
+    -- Worker 2: Stand-Still Breakable Targeter, 0ms Server Pet Bulk Join & JIT StockPad (20Hz)
     task.spawn(function()
         local lastScan = 0
         while IsRunning() do
             local now = os.clock()
             local dead = (activeFarmTarget == nil) or (not activeFarmTarget.model) or (not activeFarmTarget.model.Parent)
-            local interval = Config.FarmLoopInterval or 0.10
+            local interval = Config.FarmLoopInterval or 0.05
             if dead or (now - lastScan) >= interval then
                 lastScan = now
                 pcall(Runtime.Helpers.StepFarmLoopTick)
             end
-            task.wait(Config.UltraLowRAM and 0.06 or 0.03)
+            task.wait(Config.UltraLowRAM and 0.05 or 0.025)
         end
     end)
 
-    -- Worker 3: 15Hz Unreliable Tap Engine
+    -- Worker 3: 30Hz Full-Zone Unreliable Tap Engine (125-stud range)
     task.spawn(function()
         while IsRunning() do
             pcall(StepRapidTap)
-            task.wait(tonumber(Config.TapInterval) or 0.065)
+            task.wait(tonumber(Config.TapInterval) or 0.033)
         end
     end)
 
-    -- Worker 4: Sparse Orbs & Lootbags Sweeper
+    -- Worker 4: SuperMagnet & Lootbags Sweeper
     task.spawn(function()
         while IsRunning() do
             pcall(SweepDrops)
-            task.wait(tonumber(Config.OrbSweepInterval) or 0.50)
+            task.wait(tonumber(Config.OrbSweepInterval) or 0.25)
         end
     end)
 
