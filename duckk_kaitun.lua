@@ -181,16 +181,25 @@ local DEFAULT_CONFIG = {
     FruitMinRefillMissing = 4,
     FruitConsumeCooldownSec = 6,
     AllowedFruits = {
+        Rainbow = true,
+        Banana = true,
+        Orange = true,
+        Pineapple = true,
         Apple = true,
     },
 
     AutoOpenGifts = true,
     GiftBatchAmount = 8,
     AutoEventPass = true,
+    AutoClaimForeverPackFree = true,
+    AutoClaimFreePlaytimeGifts = true,
+    AutoRankAndPetSlots = true,
+    AutoDropBreakZoneItems = true,
+    AutoBestEnchantsWhenEmpty = true,
 
-    -- Pet Crafting (Disabled by default in U104 to protect high-RAP Box 5 Stat Pets & Shinies)
-    AutoMakeGold = false,
-    AutoMakeRainbow = false,
+    -- Pet Crafting (Smart Mode: crafts Tier 1-8 freely & protects Box 5 RAP unless forging 1 stronger Anchor)
+    AutoMakeGold = true,
+    AutoMakeRainbow = true,
     ProtectStatPetsFromCraft = true,
     CraftProtectShiny = true,
     CraftProtectLocked = true,
@@ -348,10 +357,6 @@ do
         if ms.AutoPivotOnSoldOut ~= nil then Config.AutoPivotOnSoldOut = (ms.AutoPivotOnSoldOut == true) end
         if ms.ProtectStatPetsFromCraft ~= nil then
             Config.ProtectStatPetsFromCraft = (ms.ProtectStatPetsFromCraft == true)
-            if Config.ProtectStatPetsFromCraft then
-                Config.AutoMakeGold = false
-                Config.AutoMakeRainbow = false
-            end
         end
     elseif type(userConfig.PumpkinTycoon) == "table" then
         local pt = userConfig.PumpkinTycoon
@@ -1140,10 +1145,12 @@ local Modules = {
     MysteryScheduleUtil = SafeRequire(Library, "Util", "MysteryStoreSchedule"),
     MysteryDamageMod = SafeRequire(Library, "Modules", "InstanceDamageModules", "MysteryStore"),
 
-    -- Event Pass (Fall 2026 Season Pass) & Cross-World Recovery
+    -- Event Pass (Fall 2026 Season Pass), ForeverPack & Cross-World Recovery
     EventPassTypes = SafeRequire(Library, "Types", "EventPass"),
     EventPassUtil = SafeRequire(Library, "Util", "EventPassUtil"),
     EventPassCmds = SafeRequireFast(Library, "Client", "EventPassCmds"),
+    ForeverPacksTypes = SafeRequireFast(Library, "Types", "ForeverPacks"),
+    ForeverPackConfig = SafeRequireFast(Library, "Modules", "ForeverPackConfig"),
     TradingPlazaCmds = SafeRequireFast(Library, "Client", "TradingPlazaCmds"),
     WorldsUtil = SafeRequireFast(Library, "Util", "WorldsUtil"),
     PlaceFile = SafeRequireFast(Library, "Modules", "PlaceFile"),
@@ -3045,8 +3052,11 @@ function Runtime.Helpers.StepConsumeFruits()
     end
     if #stacks == 0 then return end
     table.sort(stacks, function(a, b)
-        if a.id ~= b.id then return a.id < b.id end
+        local aRainbow = (a.id == "Rainbow")
+        local bRainbow = (b.id == "Rainbow")
+        if aRainbow ~= bRainbow then return aRainbow end
         if a.shiny ~= b.shiny then return a.shiny and not b.shiny end
+        if a.id ~= b.id then return a.id < b.id end
         return a.uid < b.uid
     end)
 
@@ -3320,53 +3330,135 @@ local function StepConsumePotions()
     end
 end
 
+local AUTO_ENCHANT_WEIGHTS: { [string]: number } = {
+    ["super lightning"] = 135,
+    ["chest breaker"] = 130,
+    ["treasure hunter"] = 120,
+    ["strong pets"] = 110,
+    ["criticals"] = 95,
+    ["coins"] = 85,
+    ["tap power"] = 75,
+    ["diamonds"] = 60,
+    ["speed"] = 40,
+    ["lucky eggs"] = 10,
+}
+
+local function ScoreEnchantForMysteryStore(idStr: string, tier: number, copyRank: number): number
+    local lower = string.lower(idStr)
+    local base = AUTO_ENCHANT_WEIGHTS[lower] or 35
+    -- Diminishing returns on 2nd/3rd duplicate copy so mixed Treasure Hunter + Strong Pets + Criticals + Coins wins
+    local dupPenalty = (copyRank - 1) * 32
+    return (base - dupPenalty) + (tier * 22)
+end
+
+local function EquipEnchantUidSafe(uidStr: string): boolean
+    if Modules.EnchantCmds and type(Modules.EnchantCmds.Equip) == "function" then
+        local okEq, resEq = callWithSavedIdentity(Modules.EnchantCmds.Equip, uidStr)
+        return okEq and resEq ~= false
+    elseif Modules.Network and type(Modules.Network.Fire) == "function" then
+        local okF = pcall(Modules.Network.Fire, "Enchants_Equip", uidStr)
+        return okF == true
+    end
+    return false
+end
+
+local function UnequipEnchantSlotSafe(slotNum: number): boolean
+    if Modules.EnchantCmds and type(Modules.EnchantCmds.Unequip) == "function" then
+        local okUn, resUn = callWithSavedIdentity(Modules.EnchantCmds.Unequip, slotNum)
+        return okUn and resUn ~= false
+    elseif Modules.Network and type(Modules.Network.Fire) == "function" then
+        local okF = pcall(Modules.Network.Fire, "Enchants_ClearSlot", slotNum)
+        return okF == true
+    end
+    return false
+end
+
 local function StepEquipEnchants()
-    if type(Config.Enchants) ~= "table" or next(Config.Enchants) == nil then return end
     local now = os.clock()
-    if (now - (Runtime.Cache.LastEnchantsStepAt or 0)) < 10.0 then return end
+    if (now - (Runtime.Cache.LastEnchantsStepAt or 0)) < 8.0 then return end
     Runtime.Cache.LastEnchantsStepAt = now
 
     local saveData = Runtime.Helpers.GetSaveData()
     local invEnchants = saveData and saveData.Inventory and saveData.Inventory.Enchant
     if type(invEnchants) ~= "table" or next(invEnchants) == nil then return end
 
-    local wantedCounts = {}
-    for k, v in pairs(Config.Enchants) do
-        if type(k) == "number" and type(v) == "string" and v ~= "" then
-            local key = string.lower(v)
-            wantedCounts[key] = (wantedCounts[key] or 0) + 1
-        elseif type(k) == "string" and type(v) == "number" and v > 0 then
-            local key = string.lower(k)
-            wantedCounts[key] = math.floor(v)
-        elseif type(k) == "string" and v == true then
-            local key = string.lower(k)
-            wantedCounts[key] = (wantedCounts[key] or 0) + 1
+    local maxSlots = 1
+    if Modules.EnchantCmds and type(Modules.EnchantCmds.GetMaxEquippedEnchants) == "function" then
+        local okM, m = callWithSavedIdentity(Modules.EnchantCmds.GetMaxEquippedEnchants)
+        if okM and type(m) == "number" and m >= 1 then
+            maxSlots = math.floor(m)
         end
     end
-    if next(wantedCounts) == nil then return end
+
+    local wantedCounts: { [string]: number } = {}
+    local hasExplicitConfig = false
+    if type(Config.Enchants) == "table" then
+        for k, v in pairs(Config.Enchants) do
+            if type(k) == "number" and type(v) == "string" and v ~= "" then
+                local key = string.lower(v)
+                wantedCounts[key] = (wantedCounts[key] or 0) + 1
+                hasExplicitConfig = true
+            elseif type(k) == "string" and type(v) == "number" and v > 0 then
+                local key = string.lower(k)
+                wantedCounts[key] = math.floor(v)
+                hasExplicitConfig = true
+            elseif type(k) == "string" and v == true then
+                local key = string.lower(k)
+                wantedCounts[key] = (wantedCounts[key] or 0) + 1
+                hasExplicitConfig = true
+            end
+        end
+    end
 
     local equippedMap = type(saveData.EquippedEnchants) == "table" and saveData.EquippedEnchants or {}
-    local equippedCounts = {}
-    local equippedUids = {}
-    for _, eqUid in pairs(equippedMap) do
+    local equippedCounts: { [string]: number } = {}
+    local equippedUids: { [string]: number } = {}
+    local equippedSlotsList = {}
+    local occupiedCount = 0
+
+    for slotKey, eqUid in pairs(equippedMap) do
+        local slotNum = tonumber(slotKey)
         local uidStr = tostring(eqUid)
-        equippedUids[uidStr] = true
-        local item = invEnchants[uidStr] or invEnchants[eqUid]
-        if type(item) == "table" and type(item.id) == "string" then
-            local key = string.lower(item.id)
-            equippedCounts[key] = (equippedCounts[key] or 0) + 1
+        if slotNum and uidStr ~= "" then
+            occupiedCount = occupiedCount + 1
+            equippedUids[uidStr] = (equippedUids[uidStr] or 0) + 1
+            local item = invEnchants[uidStr] or invEnchants[eqUid]
+            if type(item) == "table" and type(item.id) == "string" then
+                local key = string.lower(item.id)
+                local nextRank = (equippedCounts[key] or 0) + 1
+                equippedCounts[key] = nextRank
+                local tier = math.max(1, math.floor(tonumber(item.tn or item.tier or 1) or 1))
+                table.insert(equippedSlotsList, {
+                    slot = slotNum,
+                    uid = uidStr,
+                    id = item.id,
+                    key = key,
+                    tier = tier,
+                    score = ScoreEnchantForMysteryStore(item.id, tier, nextRank),
+                })
+            else
+                table.insert(equippedSlotsList, {
+                    slot = slotNum,
+                    uid = uidStr,
+                    id = "Unknown",
+                    key = "",
+                    tier = 0,
+                    score = -999,
+                })
+            end
         end
     end
 
-    for wantKey, wantQty in pairs(wantedCounts) do
-        local curQty = equippedCounts[wantKey] or 0
-        if curQty < wantQty then
+    -- Mode A: Explicit user Config.Enchants (fill empty slots + upgrade lower-tier copies of configured enchants)
+    if hasExplicitConfig then
+        for wantKey, wantQty in pairs(wantedCounts) do
+            local curQty = equippedCounts[wantKey] or 0
             local bestUid, bestTier, bestName = nil, -1, nil
             for uid, data in pairs(invEnchants) do
                 local uidStr = tostring(uid)
                 if type(data) == "table" and type(data.id) == "string" and string.lower(data.id) == wantKey then
                     local amt = math.max(1, math.floor(tonumber(data._am) or 1))
-                    local availAmt = equippedUids[uidStr] and (amt - 1) or amt
+                    local availAmt = amt - (equippedUids[uidStr] or 0)
                     if availAmt >= 1 then
                         local tier = math.max(1, math.floor(tonumber(data.tn or data.tier or 1) or 1))
                         if tier > bestTier then
@@ -3378,15 +3470,92 @@ local function StepEquipEnchants()
                 end
             end
             if bestUid then
-                local okEq, resEq = false, false
-                if Modules.EnchantCmds and type(Modules.EnchantCmds.Equip) == "function" then
-                    okEq, resEq = callWithSavedIdentity(Modules.EnchantCmds.Equip, bestUid)
-                elseif Modules.Network then
-                    okEq, resEq = pcall(Modules.Network.Invoke, "Enchants_Equip", bestUid)
+                if curQty < wantQty and occupiedCount < maxSlots then
+                    if EquipEnchantUidSafe(bestUid) then
+                        occupiedCount = occupiedCount + 1
+                        Log("INFO", "Equipped Enchant [%s Tier %d]", tostring(bestName), bestTier)
+                        task.wait(0.1)
+                    end
+                else
+                    for _, eq in ipairs(equippedSlotsList) do
+                        if eq.key == wantKey and bestTier > eq.tier then
+                            if UnequipEnchantSlotSafe(eq.slot) then
+                                task.wait(0.12)
+                                if EquipEnchantUidSafe(bestUid) then
+                                    Log("INFO", "Upgraded Enchant [%s T%d -> T%d]", tostring(bestName), eq.tier, bestTier)
+                                end
+                            end
+                            return
+                        end
+                    end
                 end
-                if okEq and resEq ~= false then
-                    Log("INFO", "Equipped Enchant [%s Tier %d]", tostring(bestName), bestTier)
-                    task.wait(0.1)
+            end
+        end
+        return
+    end
+
+    -- Mode B: Auto-Best MysteryStore Enchants when Config.Enchants is empty {}
+    if Config.AutoBestEnchantsWhenEmpty == false then return end
+
+    local function findBestAvailableEnchant(simCounts: { [string]: number })
+        local bestCand = nil
+        for uid, data in pairs(invEnchants) do
+            local uidStr = tostring(uid)
+            if type(data) == "table" and type(data.id) == "string" and data._lk ~= true then
+                local amt = math.max(1, math.floor(tonumber(data._am) or 1))
+                local availAmt = amt - (equippedUids[uidStr] or 0)
+                if availAmt >= 1 then
+                    local key = string.lower(data.id)
+                    local curCopies = simCounts[key] or 0
+                    if curCopies < 3 then
+                        local tier = math.max(1, math.floor(tonumber(data.tn or data.tier or 1) or 1))
+                        local sc = ScoreEnchantForMysteryStore(data.id, tier, curCopies + 1)
+                        if not bestCand or sc > bestCand.score then
+                            bestCand = {
+                                uid = uidStr,
+                                id = data.id,
+                                key = key,
+                                tier = tier,
+                                score = sc,
+                            }
+                        end
+                    end
+                end
+            end
+        end
+        return bestCand
+    end
+
+    -- 1. Fill any empty unlocked enchant slots first
+    while occupiedCount < maxSlots do
+        local cand = findBestAvailableEnchant(equippedCounts)
+        if not cand then break end
+        if EquipEnchantUidSafe(cand.uid) then
+            occupiedCount = occupiedCount + 1
+            equippedUids[cand.uid] = (equippedUids[cand.uid] or 0) + 1
+            equippedCounts[cand.key] = (equippedCounts[cand.key] or 0) + 1
+            Log("INFO", "[DuckkEvent] Auto-Equipped Best Enchant [%s Tier %d]", cand.id, cand.tier)
+            task.wait(0.12)
+        else
+            break
+        end
+    end
+
+    -- 2. Swap out weakest equipped enchant if inventory holds a strictly stronger enchant (+15 score threshold)
+    if #equippedSlotsList > 0 and occupiedCount >= maxSlots then
+        table.sort(equippedSlotsList, function(a, b) return a.score < b.score end)
+        local weakest = equippedSlotsList[1]
+        local simCounts = table.clone(equippedCounts)
+        if weakest.key ~= "" and (simCounts[weakest.key] or 0) > 0 then
+            simCounts[weakest.key] = simCounts[weakest.key] - 1
+        end
+        local cand = findBestAvailableEnchant(simCounts)
+        if cand and cand.score >= (weakest.score + 15) then
+            if UnequipEnchantSlotSafe(weakest.slot) then
+                task.wait(0.12)
+                if EquipEnchantUidSafe(cand.uid) then
+                    Log("INFO", "[DuckkEvent] Swapped Enchant Slot #%d: [%s T%d] -> [%s T%d]",
+                        weakest.slot, weakest.id, weakest.tier, cand.id, cand.tier)
                 end
             end
         end
@@ -3439,13 +3608,6 @@ do
         end
     end
 end
-
-local BOX5_VALUABLE_STAT_PETS: { [string]: boolean } = {
-    ["Crystal Dumpling Monkey"] = true,
-    ["Bead Jelly Agony"] = true,
-    ["Bead Jelly Shark"] = true,
-    ["Gel Chameleon"] = true,
-}
 
 function DuckkEvent.Onboarding.EnsureHoverboardHook()
     if Runtime.Cache.HoverboardPatched or not Modules.Signal or type(Modules.Signal.Invoked) ~= "function" then
@@ -3930,7 +4092,13 @@ function DuckkEvent.Upgrades.NextTrackOffer(trackKey: string, weights: { [string
     local liveCost = (upgTypes.Price and upgTypes.Price(trackKey, tier + 1)) or row.Costs[tier + 1]
     if type(liveCost) ~= "number" or liveCost <= 0 then return nil end
 
-    local w = (weights and weights[trackKey]) or 1.0
+    local prevPower = (tier >= 1 and tonumber(row.Powers[tier])) or 0
+    local nextPower = tonumber(row.Powers[tier + 1]) or (prevPower + 5)
+    local rawDelta = math.max(1, nextPower - prevPower)
+    local normDelta = (trackKey == "BoothSlots") and (rawDelta * 12) or rawDelta
+    local gainMult = math.clamp(normDelta / 10, 0.5, 4.0)
+
+    local w = ((weights and weights[trackKey]) or 1.0) * gainMult
     if liveCost <= 15000 then
         w = w * 5.0
     end
@@ -5251,6 +5419,57 @@ function DuckkEvent.Boosts.StepSquishyGifts()
     end
 end
 
+function DuckkEvent.Boosts.StepForeverPackFree()
+    if Config.AutoClaimForeverPackFree == false or not Modules.Network or type(Modules.Network.Invoke) ~= "function" then
+        return
+    end
+    local now = os.clock()
+    if (now - (Runtime.Cache.LastForeverPackCheckAt or 0)) < 20.0 then return end
+    Runtime.Cache.LastForeverPackCheckAt = now
+
+    local fpCfg = Modules.ForeverPackConfig
+    local fpTypes = Modules.ForeverPacksTypes
+    local loadedMap = fpCfg and type(fpCfg.Loaded) == "table" and fpCfg.Loaded or nil
+    if not loadedMap then return end
+
+    local saveData = Runtime.Helpers.GetSaveData()
+    if not saveData then return end
+
+    Runtime.Cache.ForeverPackFailUntil = Runtime.Cache.ForeverPackFailUntil or {}
+    local nowSrv = Workspace:GetServerTimeNow()
+
+    for packId, cfg in pairs(loadedMap) do
+        local packStr = tostring(packId)
+        if now >= (Runtime.Cache.ForeverPackFailUntil[packStr] or 0) and type(cfg) == "table" and type(cfg.saveKey) == "string" then
+            local state = saveData[cfg.saveKey]
+            local validTime = true
+            if type(state) == "table" and fpTypes and type(fpTypes.ComputeEndTime) == "function" then
+                if fpTypes.VersionNumber ~= nil and state.VersionNumber ~= fpTypes.VersionNumber then
+                    validTime = false
+                else
+                    local okEnd, endTs = pcall(fpTypes.ComputeEndTime, state, nowSrv)
+                    if okEnd and type(endTs) == "number" and endTs <= nowSrv then
+                        validTime = false
+                    end
+                end
+            end
+            local nextIdx = (type(state) == "table" and type(state.Slot) == "number") and (state.Slot + 1) or nil
+            local slotData = (validTime and nextIdx and type(state.Slots) == "table") and state.Slots[nextIdx] or nil
+            if type(slotData) == "table" and (slotData.Free == true or not slotData.Price or slotData.Credit == true) then
+                local okC, resC = pcall(Modules.Network.Invoke, "ForeverPacks: Claim Free", packStr)
+                if okC and resC ~= false then
+                    Runtime.Stats.ForeverPacksClaimed = (Runtime.Stats.ForeverPacksClaimed or 0) + 1
+                    Runtime.Cache.LastEquipBestAt = 0
+                    Log("INFO", "[DuckkEvent] Claimed FREE ForeverPack / Squishy Pack Slot #%d [%s]", nextIdx or 1, packStr)
+                    task.wait(0.15)
+                else
+                    Runtime.Cache.ForeverPackFailUntil[packStr] = os.clock() + 60.0
+                end
+            end
+        end
+    end
+end
+
 function DuckkEvent.Boosts.StepEventPass()
     if not Config.AutoEventPass or not Modules.Network or not Modules.EventPassUtil or not Modules.EventPassTypes then return end
     local now = os.clock()
@@ -5556,24 +5775,181 @@ function DuckkEvent.Combat.StepFarmTargeter(plot)
     end
 end
 
+function DuckkEvent.Boosts.StepAccountProgression()
+    if not Modules.Network then return end
+    local now = os.clock()
+
+    -- 1. Playtime Free Gifts (1..12 via "Redeem Free Gift")
+    if Config.AutoClaimFreePlaytimeGifts ~= false and type(Modules.Network.Invoke) == "function" and (now - (Runtime.Cache.LastFreeGiftStepAt or 0)) >= 12.0 then
+        Runtime.Cache.LastFreeGiftStepAt = now
+        local saveData = Runtime.Helpers.GetSaveData()
+        local fgDir = Modules.Directory and Modules.Directory.FreeGifts
+        if type(saveData) == "table" and type(fgDir) == "table" then
+            Runtime.Cache.FreeGiftFailUntil = Runtime.Cache.FreeGiftFailUntil or {}
+            local redeemedSet: { [number]: boolean } = {}
+            if type(saveData.FreeGiftsRedeemed) == "table" then
+                for k, v in pairs(saveData.FreeGiftsRedeemed) do
+                    local nVal = tonumber(v)
+                    local nKey = tonumber(k)
+                    if v == true and nKey then
+                        redeemedSet[nKey] = true
+                    elseif nVal then
+                        redeemedSet[nVal] = true
+                    end
+                end
+            end
+            local baseTime = tonumber(saveData.FreeGiftsTime) or 0
+            local sessionSec = math.max(0, os.time() - (tonumber(Runtime.Stats.StartTime) or os.time()))
+            local estPlaytime = baseTime + sessionSec
+
+            for giftId = 1, 12 do
+                if not redeemedSet[giftId] and now >= (Runtime.Cache.FreeGiftFailUntil[giftId] or 0) then
+                    local entry = SafeDirLookup(fgDir, tostring(giftId)) or SafeDirLookup(fgDir, giftId)
+                    local reqSec = (type(entry) == "table" and tonumber(entry.waitTime or entry.WaitTime or entry.Seconds))
+                        or ((giftId == 1) and 0 or 999999)
+                    if estPlaytime >= reqSec then
+                        local okG, resG = pcall(Modules.Network.Invoke, "Redeem Free Gift", giftId)
+                        if okG and resG ~= false then
+                            Runtime.Stats.FreeGiftsClaimed = (Runtime.Stats.FreeGiftsClaimed or 0) + 1
+                            Log("INFO", "[DuckkEvent] Claimed Playtime Free Gift #%d", giftId)
+                            task.wait(0.10)
+                        else
+                            Runtime.Cache.FreeGiftFailUntil[giftId] = os.clock() + 45.0
+                        end
+                        break
+                    end
+                end
+            end
+        end
+    end
+
+    -- 2. Rank Rewards, Rank-Up & Pet Equip Slots Unlocker ("EquipSlotsMachine_RequestPurchase")
+    if Config.AutoRankAndPetSlots ~= false and (now - (Runtime.Cache.LastRankSlotsStepAt or 0)) >= 20.0 then
+        Runtime.Cache.LastRankSlotsStepAt = now
+        local saveData = Runtime.Helpers.GetSaveData()
+        if type(saveData) == "table" then
+            local curRank = math.max(1, math.floor(tonumber(saveData.Rank) or 1))
+            local curStars = math.max(0, math.floor(tonumber(saveData.RankStars) or 0))
+            local ranksDir = Modules.Directory and Modules.Directory.Ranks
+            local rankEntry = nil
+            if type(ranksDir) == "table" then
+                for _, rData in pairs(ranksDir) do
+                    if type(rData) == "table" and tonumber(rData.rankNumber) == curRank then
+                        rankEntry = rData
+                        break
+                    end
+                end
+            end
+
+            if curStars > (Runtime.Cache.LastClaimedRankStars or 0) and type(Modules.Network.Fire) == "function" then
+                Runtime.Cache.LastClaimedRankStars = curStars
+                pcall(Modules.Network.Fire, "Ranks_ClaimAll")
+                task.wait(0.08)
+                pcall(Modules.Network.Fire, "Ranks_RankUp")
+            end
+
+            local diamonds = GetCurrency("Diamonds")
+            local curPurchased = math.max(0, math.floor(tonumber(saveData.PetSlotsPurchased) or 0))
+            local maxPurchasable = (type(rankEntry) == "table" and tonumber(rankEntry.maxSlotsPurchasable or rankEntry.MaxSlotsPurchasable)) or nil
+            local slotTryKey = tostring(curRank) .. ":" .. tostring(curPurchased)
+            Runtime.Cache.PetSlotFailUntil = Runtime.Cache.PetSlotFailUntil or {}
+
+            if diamonds >= 2500
+                and (maxPurchasable == nil or curPurchased < maxPurchasable)
+                and now >= (Runtime.Cache.PetSlotFailUntil[slotTryKey] or 0)
+                and type(Modules.Network.Invoke) == "function"
+            then
+                local nextSlot = curPurchased + 1
+                local okS, resS = pcall(Modules.Network.Invoke, "EquipSlotsMachine_RequestPurchase", nextSlot)
+                if okS and resS == true then
+                    Runtime.Cache.LastEquipBestAt = 0
+                    Log("INFO", "[DuckkEvent] Purchased Pet Equip Slot #%d (Team Size Increased!)", nextSlot)
+                    task.wait(0.10)
+                    DuckkEvent.Combat.EquipBest()
+                else
+                    Runtime.Cache.PetSlotFailUntil[slotTryKey] = os.clock() + 90.0
+                end
+            end
+        end
+    end
+
+    -- 3. Auto Drop TNT / TNT Crate / Coin Jar inside MysteryStore BreakZone
+    if Config.AutoDropBreakZoneItems ~= false
+        and IsInEventInstance()
+        and activeFarmTarget ~= nil
+        and type(Modules.Network.Invoke) == "function"
+        and (now - (Runtime.Cache.LastBreakZoneItemDropAt or 0)) >= 18.0
+    then
+        Runtime.Cache.LastBreakZoneItemDropAt = now
+        local invMisc = Runtime.Helpers.GetSaveInventory("Misc")
+        if type(invMisc) == "table" then
+            Runtime.Cache.MiscDropCooldown = Runtime.Cache.MiscDropCooldown or {}
+            for uid, d in pairs(invMisc) do
+                if type(d) == "table" and d._lk ~= true and type(d.id) == "string" and (tonumber(d._am) or 1) >= 1 then
+                    local idStr = d.id
+                    if now >= (Runtime.Cache.MiscDropCooldown[idStr] or 0) then
+                        if idStr == "TNT" then
+                            local okT, resT = pcall(Modules.Network.Invoke, "TNT_Consume")
+                            Runtime.Cache.MiscDropCooldown[idStr] = os.clock() + ((okT and resT ~= false) and 8.0 or 45.0)
+                            if okT and resT ~= false then
+                                Log("INFO", "[DuckkEvent] Dropped TNT in MysteryStore BreakZone")
+                            end
+                            break
+                        elseif idStr == "TNT Crate" then
+                            local okTC, resTC = pcall(Modules.Network.Invoke, "TNT_Crate_Consume")
+                            Runtime.Cache.MiscDropCooldown[idStr] = os.clock() + ((okTC and resTC ~= false) and 12.0 or 45.0)
+                            if okTC and resTC ~= false then
+                                Log("INFO", "[DuckkEvent] Dropped TNT Crate in MysteryStore BreakZone")
+                            end
+                            break
+                        elseif idStr == "Basic Coin Jar" or idStr == "Giant Coin Jar" then
+                            local okJ, resJ = pcall(Modules.Network.Invoke, "CoinJar_Spawn", uid)
+                            Runtime.Cache.MiscDropCooldown[idStr] = os.clock() + ((okJ and resJ ~= false) and 45.0 or 75.0)
+                            if okJ and resJ ~= false then
+                                Log("INFO", "[DuckkEvent] Spawned %s in MysteryStore BreakZone", idStr)
+                            end
+                            break
+                        end
+                    end
+                end
+            end
+        end
+    end
+end
+
 local function StepRapidTap()
     if not Config.AutoTap or not Modules.Network or not Modules.Network.UnreliableFire then return end
     local _, hrp = GetCharacter()
     if not hrp then return end
     local maxRange = tonumber(Config.TapMaxRange) or 125
-    if activeFarmTarget and activeFarmTarget.model and activeFarmTarget.model.Parent then
+
+    -- Focus 100% of taps on Chest/Vault/Safe when one is alive
+    if activeFarmTarget and activeFarmTarget.isChest and activeFarmTarget.model and activeFarmTarget.model.Parent then
         if HorizontalDist(hrp.Position, activeFarmTarget.model:GetPivot().Position) <= maxRange then
             pcall(Modules.Network.UnreliableFire, "Breakables_PlayerDealDamage", activeFarmTarget.uid)
             return
         end
     end
+
+    -- Round-robin tap across all breakables in range so 1-1 spread pets get balanced player tap/crit assist
     local pool = Runtime.Cache.TapTargets
-    if type(pool) == "table" then
-        for _, e in ipairs(pool) do
-            if e.model and e.model.Parent and HorizontalDist(hrp.Position, e.model:GetPivot().Position) <= maxRange then
+    if type(pool) == "table" and #pool > 0 then
+        local n = #pool
+        local startIdx = ((tonumber(Runtime.Cache.TapRoundRobinIdx) or 0) % n) + 1
+        for offset = 0, n - 1 do
+            local idx = ((startIdx - 1 + offset) % n) + 1
+            local e = pool[idx]
+            if e and e.model and e.model.Parent and HorizontalDist(hrp.Position, e.model:GetPivot().Position) <= maxRange then
+                Runtime.Cache.TapRoundRobinIdx = idx
                 pcall(Modules.Network.UnreliableFire, "Breakables_PlayerDealDamage", e.uid)
                 return
             end
+        end
+    end
+
+    if activeFarmTarget and activeFarmTarget.model and activeFarmTarget.model.Parent then
+        if HorizontalDist(hrp.Position, activeFarmTarget.model:GetPivot().Position) <= maxRange then
+            pcall(Modules.Network.UnreliableFire, "Breakables_PlayerDealDamage", activeFarmTarget.uid)
         end
     end
 end
@@ -5709,12 +6085,31 @@ function Craft.CollectDaycareUIDs(cmdModule, daycareUids)
     end
 end
 
+local BOX5_HIGH_RAP_PETS: { [string]: boolean } = {
+    ["Crystal Dumpling Monkey"] = true,
+    ["Bead Jelly Agony"] = true,
+    ["Bead Jelly Shark"] = true,
+}
+
+local function GetCraftPetCost(perkName: string): number
+    local cost = 10
+    local mastery = Modules.MasteryCmds
+    if mastery and type(mastery.HasPerk) == "function" and type(mastery.GetPerkPower) == "function" then
+        local okH, hasPerk = callWithSavedIdentity(mastery.HasPerk, "Pets", perkName)
+        if okH and hasPerk == true then
+            local okP, pow = callWithSavedIdentity(mastery.GetPerkPower, "Pets", perkName)
+            if okP and type(pow) == "number" then
+                cost = math.max(1, 10 - math.floor(pow))
+            end
+        end
+    end
+    return cost
+end
+
 function DuckkEvent.Fusion.Step()
-    -- Disabled by default in Update 104: fusing 10x Crystal Dumpling Monkey (28.6M) -> Gold (19.9M) loses 30%-51% RAP!
-    if Config.ProtectStatPetsFromCraft ~= false then return end
     if not Config.AutoMakeGold and not Config.AutoMakeRainbow then return end
     local now = os.clock()
-    if (now - (Runtime.Cache.LastCraftCheckAt or 0)) < 15.0 then return end
+    if (now - (Runtime.Cache.LastCraftCheckAt or 0)) < 8.0 then return end
     Runtime.Cache.LastCraftCheckAt = now
 
     local invPets = Runtime.Helpers.GetSaveInventory("Pet")
@@ -5725,7 +6120,7 @@ function DuckkEvent.Fusion.Step()
     Craft.CollectDaycareUIDs(Modules.ExclusiveDaycareCmds, daycare)
 
     local equipped = {}
-    if Modules.PetCmds and type(Modules.PetCmds.GetEquipped) == "function" then
+    if Config.CraftProtectEquipped ~= false and Modules.PetCmds and type(Modules.PetCmds.GetEquipped) == "function" then
         local okEq, eqList = callWithSavedIdentity(Modules.PetCmds.GetEquipped)
         if okEq and type(eqList) == "table" then
             for _, eq in pairs(eqList) do
@@ -5735,43 +6130,126 @@ function DuckkEvent.Fusion.Step()
         end
     end
 
-    local anchorUid = select(1, DuckkEvent.Boxes.GetBestStatPetAnchor())
+    local totalOwnedPets = 0
+    for _, d in pairs(invPets) do
+        if type(d) == "table" and type(d.id) == "string" then
+            totalOwnedPets = totalOwnedPets + math.max(1, math.floor(tonumber(d._am) or 1))
+        end
+    end
+
+    local anchorUid, bestStatDmg, _, _, maxEquipped = DuckkEvent.Boxes.GetBestStatPetAnchor()
+    local spareTeamPets = math.max(0, totalOwnedPets - math.max(4, maxEquipped))
+    local protectBox5Rap = (Config.ProtectStatPetsFromCraft ~= false)
     local petsDir = Modules.Directory and Modules.Directory.Pets
+
     local machines = {
-        { on = Config.AutoMakeGold, remote = "GoldMachine_Activate", ptMatch = 0, stat = "GoldCrafted" },
-        { on = Config.AutoMakeRainbow, remote = "RainbowMachine_Activate", ptMatch = 1, stat = "RainbowCrafted" },
+        { on = Config.AutoMakeGold, remote = "GoldMachine_Activate", perk = "GoldReduction", ptMatch = 0, outMult = 1.5, stat = "GoldCrafted", label = "Gold" },
+        { on = Config.AutoMakeRainbow, remote = "RainbowMachine_Activate", perk = "RainbowReduction", ptMatch = 1, outMult = 2.0, stat = "RainbowCrafted", label = "Rainbow" },
     }
 
+    Runtime.Cache.CraftMachineBlockedUntil = Runtime.Cache.CraftMachineBlockedUntil or {}
+    local craftedAny = false
     for _, m in ipairs(machines) do
-        if m.on == true then
+        if m.on == true and now >= (Runtime.Cache.CraftMachineBlockedUntil[m.remote] or 0) then
+            local cost = GetCraftPetCost(m.perk)
+            local candidates = {}
             for uid, d in pairs(invPets) do
                 local uStr = tostring(uid)
                 local ptVal = tonumber(d.pt) or 0
-                if type(d) == "table" and type(d.id) == "string"
+                local baseDmg = type(d) == "table" and type(d.id) == "string" and ROSTER_SLOT_DAMAGE[d.id] or nil
+                if baseDmg ~= nil
                     and ptVal == m.ptMatch
                     and not daycare[uStr]
-                    and uStr ~= anchorUid
-                    and not BOX5_VALUABLE_STAT_PETS[d.id]
-                    and d._lk ~= true and d.sh ~= true
-                    and ROSTER_SLOT_DAMAGE[d.id] ~= nil
+                    and (Config.CraftProtectLocked == false or d._lk ~= true)
+                    and (Config.CraftProtectShiny == false or d.sh ~= true)
                 then
                     local pd = SafeDirLookup(petsDir, d.id)
                     if not Runtime.Helpers.GetChaseCategory(d.id, pd) then
-                        local avail = math.max(1, math.floor(tonumber(d._am) or 1)) - (equipped[uStr] or 0)
-                        local crafts = math.floor(avail / 10)
-                        if crafts >= 1 then
-                            local batch = math.min(crafts, 25)
-                            local okC, resC, _, shinyCnt = pcall(Modules.Network.Invoke, m.remote, uid, batch)
-                            if okC and resC == true then
-                                Runtime.Stats[m.stat] = (Runtime.Stats[m.stat] or 0) + batch
-                                Runtime.Stats.ShinyCrafted = (Runtime.Stats.ShinyCrafted or 0) + (tonumber(shinyCnt) or 0)
-                                task.wait(0.08)
+                        local rawAmt = math.max(1, math.floor(tonumber(d._am) or 1))
+                        local keepAnchor = (uStr == anchorUid) and 1 or 0
+                        local avail = rawAmt - math.max(equipped[uStr] or 0, keepAnchor)
+                        if avail >= cost then
+                            local isHighRapBox5 = BOX5_HIGH_RAP_PETS[d.id] == true
+                            local projectedDmg = math.ceil(baseDmg * m.outMult - 1e-6)
+                            if not isHighRapBox5 or not protectBox5Rap then
+                                table.insert(candidates, {
+                                    uid = uid,
+                                    id = d.id,
+                                    avail = avail,
+                                    baseDmg = baseDmg,
+                                    projectedDmg = projectedDmg,
+                                    singleAnchorOnly = false,
+                                })
+                            elseif avail >= (cost + 1) and projectedDmg > bestStatDmg then
+                                -- Forge strictly 1 stronger Gold/Rainbow Anchor from surplus Box 5 pets while preserving RAP stack!
+                                table.insert(candidates, {
+                                    uid = uid,
+                                    id = d.id,
+                                    avail = avail,
+                                    baseDmg = baseDmg,
+                                    projectedDmg = projectedDmg,
+                                    singleAnchorOnly = true,
+                                })
                             end
                         end
                     end
                 end
             end
+
+            table.sort(candidates, function(a, b)
+                if a.projectedDmg ~= b.projectedDmg then return a.projectedDmg > b.projectedDmg end
+                return a.avail > b.avail
+            end)
+
+            for _, cand in ipairs(candidates) do
+                if cost > 1 and spareTeamPets < (cost - 1) then break end
+                if cand.singleAnchorOnly and cand.projectedDmg <= bestStatDmg then
+                    continue
+                end
+                local maxByTeam = (cost > 1) and math.floor(spareTeamPets / (cost - 1)) or math.floor(cand.avail / cost)
+                local crafts = math.min(math.floor(cand.avail / cost), maxByTeam)
+                if cand.singleAnchorOnly then
+                    crafts = math.min(crafts, 1)
+                end
+                if crafts >= 1 then
+                    local batch = math.min(crafts, 25)
+                    local okC, resC, errC, shinyCnt = pcall(Modules.Network.Invoke, m.remote, cand.uid, batch)
+                    if okC and resC == true then
+                        Runtime.Cache.CraftMachineBlockedUntil[m.remote] = nil
+                        craftedAny = true
+                        spareTeamPets = math.max(0, spareTeamPets - (batch * (cost - 1)))
+                        local sMade = math.max(0, math.floor(tonumber(shinyCnt) or 0))
+                        Runtime.Stats[m.stat] = (Runtime.Stats[m.stat] or 0) + batch
+                        Runtime.Stats.ShinyCrafted = (Runtime.Stats.ShinyCrafted or 0) + sMade
+                        local gainedDmg = sMade > 0 and math.ceil(cand.projectedDmg * 1.75 - 1e-6) or cand.projectedDmg
+                        if gainedDmg > bestStatDmg then
+                            bestStatDmg = gainedDmg
+                        end
+                        Log("INFO", "[DuckkEvent] Crafted %dx %s [%s]%s (Dmg -> %s)",
+                            batch, m.label, cand.id, sMade > 0 and string.format(" (%dx Shiny!)", sMade) or "",
+                            Runtime.Helpers.FormatCommas(gainedDmg))
+                        task.wait(0.08)
+                    else
+                        local errLower = string.lower(tostring(errC or resC or ""))
+                        if string.find(errLower, "own", 1, true) or string.find(errLower, "far", 1, true) then
+                            Runtime.Cache.CraftMachineBlockedUntil[m.remote] = os.clock() + 180.0
+                        end
+                        break
+                    end
+                end
+            end
+
+            if craftedAny and m.ptMatch == 0 and Config.AutoMakeRainbow then
+                task.wait(0.15)
+                invPets = Runtime.Helpers.GetSaveInventory("Pet") or invPets
+                anchorUid, bestStatDmg = DuckkEvent.Boxes.GetBestStatPetAnchor()
+            end
         end
+    end
+
+    if craftedAny then
+        Runtime.Cache.LastEquipBestAt = 0
+        DuckkEvent.Combat.EquipBest()
     end
 end
 
@@ -7059,11 +7537,13 @@ function Runtime.Mail.CollectCandidates(save: any, mailItems: any)
                                 local effectiveKeep = spec.keep or 0
                                 local petBlocked = false
 
+                                local eqCount = 0
                                 if categoryName == "Pet" then
+                                    eqCount = equippedCounts[uidStr] or 0
                                     if daycareUids[uidStr] then
                                         petBlocked = true
-                                    else
-                                        available = math.max(0, rawAmount - (equippedCounts[uidStr] or 0))
+                                    elseif Config.MailSkipEquippedPets == true then
+                                        available = math.max(0, rawAmount - eqCount)
                                     end
                                     -- Reserve 1 copy of the single strongest MysteryStore roster pet so Huge/Titanic damage stays maxed
                                     if anchorUid ~= nil and uidStr == anchorUid then
@@ -7096,6 +7576,7 @@ function Runtime.Mail.CollectCandidates(save: any, mailItems: any)
                                                 uid = uid,
                                                 uidStr = uidStr,
                                                 id = itemData.id,
+                                                equippedCount = eqCount,
                                                 amount = amountToSend,
                                                 reason = reason,
                                                 failKey = failKey,
@@ -7233,6 +7714,28 @@ function Runtime.Mail.StepSend(): number
                 amountToSend
             )
 
+            if not (okInvoke and okSent == true)
+                and cand.category == "Pet"
+                and (cand.equippedCount or 0) > 0
+                and Modules.PetCmds and type(Modules.PetCmds.UnequipAllByUID) == "function"
+            then
+                local firstErr = tostring((not okInvoke and okSent) or errMsg or ""):lower()
+                if firstErr:find("equip") then
+                    callWithSavedIdentity(Modules.PetCmds.UnequipAllByUID, cand.uid)
+                    task.wait(0.25)
+                    okInvoke, okSent, errMsg = pcall(
+                        Modules.Network.Invoke,
+                        "EF_Relay",
+                        recipient,
+                        msg,
+                        cand.sendClass,
+                        cand.uid,
+                        amountToSend
+                    )
+                    Runtime.Cache.LastEquipBestAt = 0
+                end
+            end
+
             if okInvoke and okSent == true then
                 sentCount = sentCount + 1
                 Runtime.Stats.MailSentCount = (Runtime.Stats.MailSentCount or 0) + 1
@@ -7335,6 +7838,8 @@ function Runtime.Helpers.RunManagerTick(): boolean
     StepPetSpeedBuff()
     StepMapOptimizer(plot)
     DuckkEvent.Boosts.StepSquishyGifts()
+    DuckkEvent.Boosts.StepForeverPackFree()
+    DuckkEvent.Boosts.StepAccountProgression()
     StepAutoOpenItems()
     StepConsumePotions()
     StepEquipEnchants()
