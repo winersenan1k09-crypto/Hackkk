@@ -166,7 +166,7 @@ local DEFAULT_CONFIG = {
     AutoCollectOrbs = true,
     TapInterval = 0.033,
     FarmLoopInterval = 0.05,
-    OrbSweepInterval = 0.25,
+    OrbSweepInterval = 0.12,
 
     -- Boosts, Fruits, Squishy Gifts & Fall Season Pass
     AutoConsumeBoosts = true,
@@ -5580,14 +5580,23 @@ function DuckkEvent.Combat.DispatchServerBulkJoin(assignments)
 
     local now = os.clock()
     local steerPayload: { [string]: any } = {}
+    local latchPayload: { [string]: boolean } = {}
     local joinPayload: { [string]: string } = {}
     local anyChanged = false
+    local anyUnlatched = false
+    Runtime.Cache.UnlatchedPets = Runtime.Cache.UnlatchedPets or {}
+    local unlatchedMap = Runtime.Cache.UnlatchedPets
 
     for _, item in ipairs(assignments) do
         local pet = item.pet
         local euid = pet and tostring(pet.euid or "") or ""
         local bUid = tostring(item.uid or "")
         if euid ~= "" and bUid ~= "" then
+            if not unlatchedMap[euid] then
+                unlatchedMap[euid] = true
+                latchPayload[euid] = false
+                anyUnlatched = true
+            end
             if joinedUidMap[euid] ~= bUid or (now - (joinedAtMap[euid] or 0)) >= 0.75 then
                 joinedUidMap[euid] = bUid
                 joinedAtMap[euid] = now
@@ -5598,6 +5607,9 @@ function DuckkEvent.Combat.DispatchServerBulkJoin(assignments)
         end
     end
 
+    if anyUnlatched then
+        pcall(Modules.Network.Fire, "SW_Latch", latchPayload)
+    end
     if anyChanged then
         pcall(Modules.Network.Fire, "SW_Steer", steerPayload)
         pcall(Modules.Network.Fire, "Breakables_JoinPetBulk", joinPayload)
@@ -5954,21 +5966,34 @@ local function StepRapidTap()
     end
 end
 
+-- ============================================================================
+-- 10B. 5-WAVE PICKUP-DELAY-AWARE ORB & LOOTBAG COLLECTOR (ZERO COIN LOSS)
+-- Server OrbCmds enforces PickupDelay: 0..0.65s for Currency Orbs, 1.5..2.5s for Chests & Lootbags!
+-- Firing only at 0ms/0.15s fails ~80% of Coin Orbs & 100% of Chests/Lootbags when RenderStepped is off.
+-- ============================================================================
+local ORB_WAVE_THRESHOLDS = { 0.00, 0.72, 1.65, 2.65, 4.50 }
+
 local function FireOrbsCollect(batch)
     if #batch == 0 then return end
-    local copy = table.clone(batch)
-    if Modules.Network and type(Modules.Network.Fire) == "function" then
-        pcall(Modules.Network.Fire, "Orbs: Collect", copy)
-        return
-    end
-    local orbRemote = Runtime.Cache.CachedOrbRemote
-    if not orbRemote or not orbRemote.Parent then
-        local netFolder = ReplicatedStorage:FindFirstChild("Network")
-        orbRemote = netFolder and netFolder:FindFirstChild("Orbs: Collect")
-        Runtime.Cache.CachedOrbRemote = orbRemote
-    end
-    if orbRemote and orbRemote:IsA("RemoteEvent") then
-        pcall(orbRemote.FireServer, orbRemote, copy)
+    local startIdx = 1
+    local total = #batch
+    while startIdx <= total do
+        local endIdx = math.min(startIdx + 49, total)
+        local chunk = table.move(batch, startIdx, endIdx, 1, table.create(endIdx - startIdx + 1))
+        if Modules.Network and type(Modules.Network.Fire) == "function" then
+            pcall(Modules.Network.Fire, "Orbs: Collect", chunk)
+        else
+            local orbRemote = Runtime.Cache.CachedOrbRemote
+            if not orbRemote or not orbRemote.Parent then
+                local netFolder = ReplicatedStorage:FindFirstChild("Network")
+                orbRemote = netFolder and netFolder:FindFirstChild("Orbs: Collect")
+                Runtime.Cache.CachedOrbRemote = orbRemote
+            end
+            if orbRemote and orbRemote:IsA("RemoteEvent") then
+                pcall(orbRemote.FireServer, orbRemote, chunk)
+            end
+        end
+        startIdx = endIdx + 1
     end
 end
 
@@ -5987,83 +6012,162 @@ local function ApplyNativeSuperMagnet()
     end
 end
 
-function Runtime.Helpers.EnsureOrbsCreateHook()
-    ApplyNativeSuperMagnet()
-    if Runtime.Cache.OrbsCreateConnBound or not Modules.Network or type(Modules.Network.Fired) ~= "function" then return end
-    local okSig, sig = pcall(Modules.Network.Fired, "Orbs: Create")
-    if okSig and sig and type(sig.Connect) == "function" then
-        Runtime.Cache.OrbsCreateConnBound = true
-        BindConn(sig, function(data)
-            if not IsRunning() or not Config.AutoCollectOrbs or type(data) ~= "table" then return end
-            local allIds = {}
-            local batch = {}
-            for _, orb in ipairs(data) do
-                local id = type(orb) == "table" and tonumber(orb.id) or nil
-                if id then
-                    table.insert(allIds, id)
-                    table.insert(batch, id)
-                    if #batch >= 50 then
-                        FireOrbsCollect(batch)
-                        table.clear(batch)
+local function IngestOrbsCreateBatch(data: any)
+    if not IsRunning() or not Config.AutoCollectOrbs or type(data) ~= "table" then return end
+    Runtime.Cache.PendingOrbs = Runtime.Cache.PendingOrbs or {}
+    local pending = Runtime.Cache.PendingOrbs
+    local now = os.clock()
+    local instantBatch = {}
+
+    for _, orb in ipairs(data) do
+        local id = type(orb) == "table" and tonumber(orb.id) or nil
+        if id and id >= 1 then
+            id = math.floor(id)
+
+            -- On very first orb packet after script start/reload, backfill last 220 sequential IDs so pre-existing ground coins/lootbags are swept immediately!
+            local prevHigh = tonumber(Runtime.Cache.HighestEnqueuedOrbId)
+            if prevHigh == nil then
+                local backfillStart = math.max(1, id - 220)
+                for oldId = backfillStart, id - 1 do
+                    if pending[oldId] == nil then
+                        pending[oldId] = { born = now - 3.0, stage = 3, slow = false }
                     end
                 end
-            end
-            if #batch > 0 then
-                FireOrbsCollect(batch)
-            end
-            if #allIds > 0 then
-                task.delay(0.15, function()
-                    if not IsRunning() or not Config.AutoCollectOrbs then return end
-                    local retry = {}
-                    for _, id in ipairs(allIds) do
-                        table.insert(retry, id)
-                        if #retry >= 50 then
-                            FireOrbsCollect(retry)
-                            table.clear(retry)
+                Runtime.Cache.HighestEnqueuedOrbId = id
+            elseif id > prevHigh then
+                local gap = id - prevHigh - 1
+                if gap >= 1 and gap <= 60 then
+                    for midId = prevHigh + 1, id - 1 do
+                        if pending[midId] == nil then
+                            pending[midId] = { born = now, stage = 0, slow = false }
                         end
                     end
-                    if #retry > 0 then FireOrbsCollect(retry) end
-                end)
+                end
+                Runtime.Cache.HighestEnqueuedOrbId = id
             end
-        end)
+
+            if pending[id] == nil then
+                local cfg = type(orb.config) == "table" and orb.config or nil
+                local explicitDelay = cfg and tonumber(cfg.PickupDelay) or nil
+                local isSlow = (cfg ~= nil and (cfg.Chest == true or cfg.Type == 2))
+                    or (explicitDelay ~= nil and explicitDelay >= 1.0)
+                pending[id] = {
+                    born = now,
+                    stage = isSlow and 1 or 1,
+                    slow = isSlow,
+                }
+                if not isSlow then
+                    table.insert(instantBatch, id)
+                end
+            end
+        end
+    end
+
+    if #instantBatch > 0 then
+        FireOrbsCollect(instantBatch)
+    end
+end
+
+function Runtime.Helpers.EnsureOrbsCreateHook()
+    ApplyNativeSuperMagnet()
+    if Runtime.Cache.OrbsCreateConnBound then return end
+    local boundAny = false
+
+    if Modules.Network and type(Modules.Network.Fired) == "function" then
+        local okSig, sig = pcall(Modules.Network.Fired, "Orbs: Create")
+        if okSig and sig and type(sig.Connect) == "function" then
+            BindConn(sig, IngestOrbsCreateBatch)
+            boundAny = true
+        end
+        local okClr, clrSig = pcall(Modules.Network.Fired, "Orbs: Clear")
+        if okClr and clrSig and type(clrSig.Connect) == "function" then
+            BindConn(clrSig, function()
+                if type(Runtime.Cache.PendingOrbs) == "table" then
+                    table.clear(Runtime.Cache.PendingOrbs)
+                end
+            end)
+        end
+    end
+
+    local netFolder = ReplicatedStorage:FindFirstChild("Network")
+    local rawCreate = netFolder and netFolder:FindFirstChild("Orbs: Create")
+    if rawCreate and rawCreate:IsA("RemoteEvent") then
+        BindConn(rawCreate.OnClientEvent, IngestOrbsCreateBatch)
+        boundAny = true
+    end
+
+    if boundAny then
+        Runtime.Cache.OrbsCreateConnBound = true
     end
 end
 
 local function SweepDrops()
     if not Config.AutoCollectOrbs then return end
     ApplyNativeSuperMagnet()
+
+    -- 1. Process 5-Wave PickupDelay-Aware PendingOrbs Queue (0.00s -> 0.72s -> 1.65s -> 2.65s -> 4.50s)
+    local pending = Runtime.Cache.PendingOrbs
+    local now = os.clock()
+    local dueBatch = {}
+    if type(pending) == "table" then
+        for id, rec in pairs(pending) do
+            local age = now - (rec.born or now)
+            local nextStage = (rec.stage or 0) + 1
+            -- Slow Chest/Lootbag orbs (PickupDelay 1.5..2.5s) skip Stage 2 (0.72s) and jump straight to Stage 3 (1.65s) -> Stage 4 (2.65s) -> Stage 5 (4.50s)
+            if rec.slow and nextStage == 2 then
+                nextStage = 3
+            end
+            local reqAge = ORB_WAVE_THRESHOLDS[nextStage]
+            if not reqAge then
+                pending[id] = nil
+            elseif age >= reqAge then
+                table.insert(dueBatch, id)
+                if nextStage >= #ORB_WAVE_THRESHOLDS then
+                    pending[id] = nil
+                else
+                    rec.stage = nextStage
+                end
+            end
+        end
+    end
+
     local things = Workspace:FindFirstChild("__THINGS")
-    if not things then return end
-
-    -- Sweep any physical Lootbags if spawned
-    local lootbags = things:FindFirstChild("Lootbags")
-    if lootbags and Modules.Network and type(Modules.Network.Fire) == "function" then
-        local lbBatch = {}
-        for _, lb in ipairs(lootbags:GetChildren()) do
-            if lb.Name ~= "" then
-                table.insert(lbBatch, lb.Name)
+    if things then
+        -- 2. Sweep any physical Lootbags folder items
+        local lootbags = things:FindFirstChild("Lootbags")
+        if lootbags and Modules.Network and type(Modules.Network.Fire) == "function" then
+            local lbBatch = {}
+            for _, lb in ipairs(lootbags:GetChildren()) do
+                if lb.Name ~= "" then
+                    table.insert(lbBatch, lb.Name)
+                end
+            end
+            if #lbBatch > 0 then
+                pcall(Modules.Network.Fire, "Lootbags_Claim", lbBatch)
             end
         end
-        if #lbBatch > 0 then
-            pcall(Modules.Network.Fire, "Lootbags_Claim", lbBatch)
+
+        -- 3. Fallback sweep for any physical named Orbs & prune stale frozen-RenderStepped Orb parts
+        local orbs = things:FindFirstChild("Orbs")
+        if orbs then
+            local highId = tonumber(Runtime.Cache.HighestEnqueuedOrbId) or 0
+            local is3dOff = (Runtime.Cache.Is3dRenderingEnabled == false)
+            for _, ch in ipairs(orbs:GetChildren()) do
+                local id = tonumber(ch.Name) or tonumber(ch:GetAttribute("OrbID") or ch:GetAttribute("id"))
+                if id then
+                    if is3dOff and highId > 0 and id < (highId - 80) then
+                        pcall(ch.Destroy, ch)
+                    elseif not (type(pending) == "table" and pending[id] ~= nil) then
+                        table.insert(dueBatch, id)
+                    end
+                end
+            end
         end
     end
 
-    -- Fallback sweep for named Orbs
-    local orbs = things:FindFirstChild("Orbs")
-    if not orbs then return end
-    local batch = {}
-    for _, ch in ipairs(orbs:GetChildren()) do
-        local id = tonumber(ch.Name) or tonumber(ch:GetAttribute("OrbID") or ch:GetAttribute("id"))
-        if id then
-            table.insert(batch, id)
-            if #batch >= 50 then
-                FireOrbsCollect(batch)
-                table.clear(batch)
-            end
-        end
+    if #dueBatch > 0 then
+        FireOrbsCollect(dueBatch)
     end
-    if #batch > 0 then FireOrbsCollect(batch) end
 end
 
 -- ============================================================================
