@@ -22,16 +22,19 @@ getgenv().Config = getgenv().Config or {
         ["Box Drops Boost"] = false,
     },
     MysteryStore = {
-        Strategy = "CELEBRITY_BOX5_FIRST", -- "CELEBRITY_BOX5_FIRST" (Max Gems/h + Garg/Titanic) | "TITANIC_FIRST" | "MAX_HUGE"
-        TargetBox5Buffer = 4,              -- Maintain 4x Mythical Box 5 ready for Celebrity waves
-        Box4OverflowKeep = 2,              -- Once Box 5 buffer is met, keep 2x Legendary Box 4 for Big Spenders (4m pity)
-        MinBox5BeforeBox4 = 1,             -- Secure at least 1x Box 5 before unlocking Box 4 sales
+        Strategy = "TITANIC_HUGE_FAST",    -- "TITANIC_HUGE_FAST" (2.3x Titanic + 3.3x Huge + Fastest Rush) | "CELEBRITY_BOX5_FIRST" | "MAX_HUGE"
+        Box4PrimaryCap = 8,                -- Hold up to 8x Box 4 for Big Spenders & Celebrities (2.3x higher Titanic/Box1 than Box 5!)
+        TargetBox5Buffer = 4,              -- Used by CELEBRITY_BOX5_FIRST (or overflow cap 2 in TITANIC_HUGE_FAST)
+        Box4OverflowKeep = 2,              -- Keep 2x Box 4 in CELEBRITY_BOX5_FIRST
+        MinBox5BeforeBox4 = 1,             -- Used by CELEBRITY_BOX5_FIRST
+        FirstBox5PowerSpike = true,        -- Rush 1x Box 5 first until BestStatPetDmg >= 1500 (50% chance for 1500-6000 dmg anchor!)
+        OrderReserveEnable = true,         -- Keep 1x Box2 + 2x Box3 reserve to instant-win 1st Place Celebrity Order (<0.5s)
         AutoClaimPass = true,              -- Auto claim Fall Season Pass (Huge Dumpling Bear)
         AutoBuyDecorMerchant = true,       -- Snipe Mythical/Legendary/Epic Decor every 10m restock
         AutoPlaceDecor = true,             -- Auto equip strongest Decor onto all unlocked Plinths (up to +300% cap)
-        AutoCombine = true,                -- Instant 5->1 Box combiner (Box 1 -> 2 -> 3 -> 4 -> 5)
-        AutoUnstockLeak = true,            -- Recall unwanted Box 1/2/3 off Booth via BX_Recall so Bargain Hunters never waste boxes
-        AutoPivotOnSoldOut = false,        -- Keep false for Max Gems/h (Box 5 Stat EV still 3x-7x higher); true = pivot Box 3 if Titanic+Garg sold out
+        AutoCombine = true,                -- Instant 5->1 Box combiner
+        AutoUnstockLeak = true,            -- Recall unwanted lower boxes off Booth safely (never dropping Booth to 0)
+        AutoPivotOnSoldOut = false,        -- Pivot to MAX_HUGE if Titanic+Garg sold out
         ProtectStatPetsFromCraft = true,   -- Prevent -30% to -51% RAP loss from fusing Box 5 stat pets into Gold/Rainbow
     },
     Upgrades = {
@@ -103,15 +106,19 @@ local DEFAULT_CONFIG = {
     -- MysteryStore Progression & Economic Strategy (Update 104)
     AutoBuyLevels = true,
     AutoUpgrades = true,
-    Strategy = "CELEBRITY_BOX5_FIRST",
+    Strategy = "TITANIC_HUGE_FAST",
+    Box4PrimaryCap = 8,
     TargetBox5Buffer = 4,
     TitanicFirstBox5Buffer = 2,
     Box4OverflowKeep = 2,
     MinBox5BeforeBox4 = 1,
+    FirstBox5PowerSpike = true,
+    OrderReserveEnable = true,
     AutoCombine = true,
     AutoStockBooth = true,
     AutoUnstockLeak = true,
     AutoCelebrityOrder = true,
+    AutoStoreRush = true,
     AutoPivotOnSoldOut = false,
     AutoBuyDecorMerchant = true,
     AutoPlaceDecor = true,
@@ -296,9 +303,12 @@ do
         if type(ms.Strategy) == "string" and ms.Strategy ~= "" then
             Config.Strategy = string.upper(ms.Strategy)
         end
+        if ms.Box4PrimaryCap ~= nil then Config.Box4PrimaryCap = math.max(1, math.floor(tonumber(ms.Box4PrimaryCap) or 8)) end
         if ms.TargetBox5Buffer ~= nil then Config.TargetBox5Buffer = math.max(0, math.floor(tonumber(ms.TargetBox5Buffer) or 4)) end
         if ms.Box4OverflowKeep ~= nil then Config.Box4OverflowKeep = math.max(0, math.floor(tonumber(ms.Box4OverflowKeep) or 2)) end
         if ms.MinBox5BeforeBox4 ~= nil then Config.MinBox5BeforeBox4 = math.max(0, math.floor(tonumber(ms.MinBox5BeforeBox4) or 1)) end
+        if ms.FirstBox5PowerSpike ~= nil then Config.FirstBox5PowerSpike = (ms.FirstBox5PowerSpike ~= false) end
+        if ms.OrderReserveEnable ~= nil then Config.OrderReserveEnable = (ms.OrderReserveEnable ~= false) end
         if ms.AutoClaimPass ~= nil then Config.AutoEventPass = (ms.AutoClaimPass == true) end
         if ms.AutoBuyDecorMerchant ~= nil then Config.AutoBuyDecorMerchant = (ms.AutoBuyDecorMerchant == true) end
         if ms.AutoPlaceDecor ~= nil then Config.AutoPlaceDecor = (ms.AutoPlaceDecor == true) end
@@ -1082,6 +1092,7 @@ local Modules = {
     MysteryBoardUtil = SafeRequire(Library, "Util", "MysteryStoreBoard"),
     MysteryOddsUtil = SafeRequire(Library, "Util", "MysteryStoreOdds"),
     MysteryOrderUtil = SafeRequire(Library, "Util", "MysteryStoreOrder"),
+    MysteryRushUtil = SafeRequire(Library, "Util", "MysteryStoreRush"),
     MysteryRarityUtil = SafeRequire(Library, "Util", "MysteryStoreRarity"),
     MysteryScheduleUtil = SafeRequire(Library, "Util", "MysteryStoreSchedule"),
     MysteryDamageMod = SafeRequire(Library, "Modules", "InstanceDamageModules", "MysteryStore"),
@@ -3695,9 +3706,9 @@ function DuckkEvent.Upgrades.Step(plot, curLevel: number, nextLevelPrice: number
         local decorReserve = DuckkEvent.Upgrades.ComputeDecorReserve(plot, curLevel, coins)
         local spendable = math.max(0, coins - decorReserve)
 
-        -- Hold coins for next Store Level when >= 55% there (except tiny <= min(15k, 8% of level price) upgrades)
-        if nextLevelPrice and curLevel < maxLvl and coins >= (nextLevelPrice * 0.55) then
-            local tinyFloor = math.min(15000, math.floor(nextLevelPrice * 0.08))
+        -- Hold coins for next Store Level when >= 45% there (Level 5 gives +56% Box1-equiv drop rate & 8 Plinths)
+        if nextLevelPrice and curLevel < maxLvl and coins >= (nextLevelPrice * 0.45) then
+            local tinyFloor = math.min(15000, math.floor(nextLevelPrice * 0.06))
             spendable = math.min(spendable, math.max(tinyFloor, coins - nextLevelPrice))
         end
 
@@ -3986,7 +3997,7 @@ function DuckkEvent.Decor.StepMerchant(plot, curLevel: number)
         if not IsRunning() then break end
         if not Runtime.Cache.BoughtDecorSlots[off.slot] and DuckkEvent.Decor.WantsTier(off.tier, tierTotals, curLevel) then
             local allowBudget = (off.tier >= 3 and coins >= off.price)
-                or (off.tier < 3 and coins >= off.price and off.price <= (coins * 0.15))
+                or (off.tier < 3 and coins >= off.price and ((curLevel >= 3 and coins >= off.price * 1.6) or off.price <= (coins * 0.25)))
             if allowBudget then
                 local qtyToBuy = math.min(off.stock, 8)
                 for _ = 1, qtyToBuy do
@@ -4150,7 +4161,7 @@ function DuckkEvent.Boxes.GetBestStatPetAnchor()
 end
 
 function DuckkEvent.Boxes.GetMinSellRung(bestDmg: number, usableTeamPets: number, maxEquipped: number, mode: string, total5: number, basket4: number): number
-    -- Progressive Power Bootstrap: fill equipped team slots & climb stat-pet ladder (3 -> 12 -> 96 -> 380+) before hoarding for Box 5
+    -- Progressive Power Bootstrap: fill equipped team slots & climb stat-pet ladder (3 -> 12 -> 96 -> 380+) before hoarding
     local targetTeam = math.min(maxEquipped, 15)
     if usableTeamPets < targetTeam or bestDmg < 12 then
         return 1
@@ -4158,6 +4169,10 @@ function DuckkEvent.Boxes.GetMinSellRung(bestDmg: number, usableTeamPets: number
         return 2
     elseif bestDmg < 380 or mode == "MAX_HUGE" then
         return 3
+    end
+    -- In TITANIC_HUGE_FAST & TITANIC_FIRST, Box 4 is ALWAYS unlocked (5x Box 4 gives 2.07x-2.50x more Titanics & 3.3x more Huges than 1x Box 5!)
+    if mode == "TITANIC_HUGE_FAST" or mode == "TITANIC_FIRST" then
+        return 4
     end
     local minBox5Before4 = math.max(0, math.floor(tonumber(Config.MinBox5BeforeBox4) or 1))
     local allowBox4 = (mode ~= "CELEBRITY_BOX5_FIRST") or (total5 >= minBox5Before4) or (basket4 > 0)
@@ -4236,9 +4251,13 @@ function DuckkEvent.Boxes.ScanState(plot)
 end
 
 function DuckkEvent.Boxes.ResolveEffectiveStrategy(): string
-    local baseStrat = string.upper(tostring(Config.Strategy or "CELEBRITY_BOX5_FIRST"))
-    if baseStrat ~= "TITANIC_FIRST" and baseStrat ~= "MAX_HUGE" then
-        baseStrat = "CELEBRITY_BOX5_FIRST"
+    local baseStrat = string.upper(tostring(Config.Strategy or "TITANIC_HUGE_FAST"))
+    if baseStrat ~= "TITANIC_HUGE_FAST"
+        and baseStrat ~= "CELEBRITY_BOX5_FIRST"
+        and baseStrat ~= "TITANIC_FIRST"
+        and baseStrat ~= "MAX_HUGE"
+    then
+        baseStrat = "TITANIC_HUGE_FAST"
     end
 
     if Config.AutoPivotOnSoldOut == true and baseStrat ~= "MAX_HUGE" then
@@ -4255,6 +4274,28 @@ function DuckkEvent.Boxes.ResolveEffectiveStrategy(): string
 
     Runtime.Stats.EffectiveStrategy = baseStrat
     return baseStrat
+end
+
+function DuckkEvent.Booth.IsRushWindow(): boolean
+    if Config.AutoStoreRush == false then return false end
+    local rUtil = Modules.MysteryRushUtil
+    if rUtil and type(rUtil.State) == "function" then
+        local okR, st = pcall(rUtil.State)
+        if okR and type(st) == "table" then
+            if st.active == true then return true end
+            if type(st.clock) == "number" and st.clock > 0 and type(st.now) == "number" then
+                local nextIn = st.clock - (st.now % st.clock)
+                if nextIn <= 35 then return true end
+            end
+        end
+    else
+        local endsAt = tonumber(Workspace:GetAttribute("MysteryStoreRushEnds")) or 0
+        local nowSrv = Workspace:GetServerTimeNow()
+        if nowSrv < endsAt then return true end
+        local clk = tonumber(Workspace:GetAttribute("MysteryStoreRushClock")) or 0
+        if clk > 0 and (clk - (nowSrv % clk)) <= 35 then return true end
+    end
+    return false
 end
 
 function DuckkEvent.Booth.GetActiveDemand(plot)
@@ -4360,6 +4401,7 @@ function DuckkEvent.Boxes.StepCombine(plot)
     local _, basketCounts = DuckkEvent.Booth.GetActiveDemand(plot)
     local total5 = (invCounts[5] or 0) + (boothCounts[5] or 0)
     local minSellRung = DuckkEvent.Boxes.GetMinSellRung(bestStatDmg, usableTeamPets, maxEquipped, mode, total5, basketCounts[4] or 0)
+    local basketActive = ((basketCounts[1] + basketCounts[2] + basketCounts[3] + basketCounts[4] + basketCounts[5]) > 0)
 
     -- Stage 1 Team Fill: do not merge Box 1 until full pet team is equipped & base stat pet >= 12
     local targetTeam = math.min(maxEquipped, 15)
@@ -4384,20 +4426,46 @@ function DuckkEvent.Boxes.StepCombine(plot)
             elseif totalBooth == 0 then
                 keepInRung = math.max(keepInRung, 1)
             end
-        elseif r == 2 and minSellRung == 2 then
-            keepInRung = math.max(keepInRung, math.max(0, 2 - (boothCounts[2] or 0)))
-        elseif r == 3 and minSellRung == 3 then
-            keepInRung = math.max(keepInRung, math.max(0, 2 - (boothCounts[3] or 0)))
+        elseif r == 2 then
+            if minSellRung == 2 then
+                keepInRung = math.max(keepInRung, math.max(0, 2 - (boothCounts[2] or 0)))
+            elseif minSellRung >= 4 and Config.OrderReserveEnable ~= false and not basketActive then
+                -- Instant Celebrity Order 1st-place reserve (1x Box 2)
+                keepInRung = math.max(keepInRung, 1)
+            end
+        elseif r == 3 then
+            if minSellRung == 3 then
+                keepInRung = math.max(keepInRung, math.max(0, 2 - (boothCounts[3] or 0)))
+            elseif minSellRung >= 4 and Config.OrderReserveEnable ~= false and not basketActive then
+                -- Instant Celebrity Order 1st-place + 35% BigSpender multi-basket reserve (2x Box 3)
+                keepInRung = math.max(keepInRung, 2)
+            end
         elseif r == 4 then
             total5 = (invCounts[5] or 0) + (boothCounts[5] or 0)
+            local wantPowerSpike5 = (Config.FirstBox5PowerSpike ~= false) and (bestStatDmg < 1500) and (minSellRung >= 4) and (total5 < 1)
+
             if minSellRung <= 3 and (boothCounts[4] or 0) == 0 and total5 == 0 then
                 keepInRung = math.max(keepInRung, 1)
+            elseif mode == "TITANIC_HUGE_FAST" then
+                if wantPowerSpike5 then
+                    -- Keep 1x Box 4 for 4m pity BigSpender while rushing 1st Box 5 for 1500-6000 dmg anchor!
+                    keepInRung = math.max(keepInRung, math.max(0, 1 - (boothCounts[4] or 0)))
+                else
+                    -- Primary Box 4 Titanic+Huge Engine: 5x Box 4 gives 2.07x-2.50x more Titanics & 3.3x more Huges than 1x Box 5!
+                    -- Hold up to Box4PrimaryCap (default 8) Box 4s; only merge overflow above 8 into up to 2x Box 5.
+                    if total5 >= 2 and (basketCounts[5] or 0) <= 0 then
+                        break
+                    end
+                    local cap4 = math.max(2, math.floor(tonumber(Config.Box4PrimaryCap) or 8))
+                    keepInRung = math.max(keepInRung, math.max(0, cap4 - (boothCounts[4] or 0)))
+                end
             elseif mode == "TITANIC_FIRST" then
                 local buf5 = math.max(1, math.floor(tonumber(Config.TitanicFirstBox5Buffer) or 2))
                 if total5 >= buf5 then
                     break
                 end
             else
+                -- CELEBRITY_BOX5_FIRST
                 local target5 = math.max(1, math.floor(tonumber(Config.TargetBox5Buffer) or 4))
                 if total5 >= target5 then
                     local overflowKeep4 = math.max(0, math.floor(tonumber(Config.Box4OverflowKeep) or 2))
@@ -4410,15 +4478,21 @@ function DuckkEvent.Boxes.StepCombine(plot)
         local maxSetsWanted = math.floor(mergeableTotal / ratio)
         if r == 4 then
             total5 = (invCounts[5] or 0) + (boothCounts[5] or 0)
-            local target5 = (mode == "TITANIC_FIRST")
-                and math.max(1, math.floor(tonumber(Config.TitanicFirstBox5Buffer) or 2))
-                or math.max(1, math.floor(tonumber(Config.TargetBox5Buffer) or 4))
-            if total5 < target5 then
-                local deficit5 = target5 - total5
-                local overflowKeep4 = (mode == "TITANIC_FIRST") and 999999 or math.max(0, math.floor(tonumber(Config.Box4OverflowKeep) or 2))
-                local afterDeficitAvail4 = mergeableTotal - (deficit5 * ratio)
-                local extraSets = (afterDeficitAvail4 > overflowKeep4) and math.floor((afterDeficitAvail4 - overflowKeep4) / ratio) or 0
-                maxSetsWanted = math.min(maxSetsWanted, deficit5 + extraSets)
+            if mode == "TITANIC_HUGE_FAST" then
+                local wantPowerSpike5 = (Config.FirstBox5PowerSpike ~= false) and (bestStatDmg < 1500) and (minSellRung >= 4) and (total5 < 1)
+                local max5Cap = wantPowerSpike5 and 1 or math.max(2, basketCounts[5] or 0)
+                maxSetsWanted = math.min(maxSetsWanted, math.max(0, max5Cap - total5))
+            else
+                local target5 = (mode == "TITANIC_FIRST")
+                    and math.max(1, math.floor(tonumber(Config.TitanicFirstBox5Buffer) or 2))
+                    or math.max(1, math.floor(tonumber(Config.TargetBox5Buffer) or 4))
+                if total5 < target5 then
+                    local deficit5 = target5 - total5
+                    local overflowKeep4 = (mode == "TITANIC_FIRST") and 999999 or math.max(0, math.floor(tonumber(Config.Box4OverflowKeep) or 2))
+                    local afterDeficitAvail4 = mergeableTotal - (deficit5 * ratio)
+                    local extraSets = (afterDeficitAvail4 > overflowKeep4) and math.floor((afterDeficitAvail4 - overflowKeep4) / ratio) or 0
+                    maxSetsWanted = math.min(maxSetsWanted, deficit5 + extraSets)
+                end
             end
         end
 
@@ -4499,16 +4573,18 @@ function DuckkEvent.Booth.Step(plot)
 
     local mode = DuckkEvent.Boxes.ResolveEffectiveStrategy()
     local wantedCounts, basketCounts = DuckkEvent.Booth.GetActiveDemand(plot)
+    local inRushWindow = DuckkEvent.Booth.IsRushWindow()
 
     local total5 = (invCounts[5] or 0) + (boothCounts[5] or 0)
     local minSellRung = DuckkEvent.Boxes.GetMinSellRung(bestStatDmg, usableTeamPets, maxEquipped, mode, total5, basketCounts[4] or 0)
     Runtime.Stats.MinSellRung = minSellRung
 
-    -- Unlock any rung >= minSellRung (and if Booth has 0 high-tier boxes while holding Box 4, allow Box 4 to keep store stocked)
+    -- Unlock any rung >= minSellRung (plus Celebrity Order basket rungs & 15-min Store Rush Box 3 if needed)
     local forceUnlock4 = (minSellRung == 5) and ((boothCounts[5] or 0) == 0) and ((invCounts[5] or 0) == 0) and ((invCounts[4] or 0) > 0)
+    local rushUnlock3 = inRushWindow and ((boothCounts[4] or 0) + (boothCounts[5] or 0) == 0) and ((invCounts[3] or 0) > 0)
     local desiredLocks: { [number]: boolean } = {
         [2] = (minSellRung > 2) and ((basketCounts[2] or 0) <= 0),
-        [3] = (minSellRung > 3) and ((basketCounts[3] or 0) <= 0),
+        [3] = (minSellRung > 3) and (not rushUnlock3) and ((basketCounts[3] or 0) <= 0),
         [4] = (minSellRung > 4) and (not forceUnlock4) and ((basketCounts[4] or 0) <= 0),
         [5] = false,
     }
@@ -4535,13 +4611,13 @@ function DuckkEvent.Booth.Step(plot)
     -- Count desired boxes currently sitting on Booth
     local goodOnBooth = 0
     for r = 1, 5 do
-        if r >= minSellRung or (basketCounts[r] or 0) > 0 or (r == 4 and forceUnlock4) then
+        if r >= minSellRung or (basketCounts[r] or 0) > 0 or (r == 4 and forceUnlock4) or (r == 3 and rushUnlock3) then
             goodOnBooth = goodOnBooth + (boothCounts[r] or 0)
         end
     end
 
-    -- 2. Recall unwanted lower-rung boxes ONLY when goodOnBooth >= 1 so Booth NEVER drops to 0 in stock (which freezes customer spawns!)
-    if Config.AutoUnstockLeak ~= false and minSellRung >= 2 and goodOnBooth >= 1 and #boothEntries > 1 and (now - (Runtime.Cache.LastRecallAt or 0)) >= 0.35 then
+    -- 2. Recall unwanted lower-rung boxes ONLY when goodOnBooth >= 1 (and not during active 15m Store Rush!) so Booth NEVER drops to 0 in stock
+    if Config.AutoUnstockLeak ~= false and not inRushWindow and minSellRung >= 2 and goodOnBooth >= 1 and #boothEntries > 1 and (now - (Runtime.Cache.LastRecallAt or 0)) >= 0.35 then
         for _, bEntry in ipairs(boothEntries) do
             local r = bEntry.rung
             local isWantedRung = (r >= minSellRung) or ((basketCounts[r] or 0) > 0) or (r == 4 and forceUnlock4)
@@ -4566,15 +4642,15 @@ function DuckkEvent.Booth.Step(plot)
     local wantPad = false
     if Config.AutoStockBooth ~= false and serverAllowsStock then
         if minSellRung == 1 then
-            -- Stage 1 Power Bootstrap: keep up to 4 boxes on Booth so customers buy nonstop every 2.5s
             if totalBooth < math.min(maxSlots, 4) then
                 wantPad = true
             end
         elseif totalBooth == 0 then
-            -- Store is closed (0 in stock): place 1x Box 1 (or unlocked box) immediately so customers start spawning!
+            wantPad = true
+        elseif inRushWindow and totalBooth < math.min(maxSlots, 2) then
+            -- 15-min Store Rush: ensure >= 2 boxes on Booth to score >= MinPoints (10) for free Rush Crate!
             wantPad = true
         else
-            -- Store is open: step on StockPad when an unlocked desired rung has customer demand (or CanStock is true with 0 Box 1 in bag)
             local hasUnlockedUpperInv = false
             for r = 5, 2, -1 do
                 if not desiredLocks[r] and (invCounts[r] or 0) > 0 then
@@ -4965,10 +5041,10 @@ function DuckkEvent.Combat.StepFarmTargeter(plot)
         and ("StockPad + " .. chosen.id)
         or chosen.id
 
-    if Config.AutoSpreadZoneBreakables ~= false and #targets > 1 then
-        DuckkEvent.Combat.SpreadPetsAcrossZone(targets)
-    else
+    if chosen.isChest or Config.AutoSpreadZoneBreakables == false or #targets <= 1 then
         DuckkEvent.Combat.FocusAllPets(chosen.model)
+    else
+        DuckkEvent.Combat.SpreadPetsAcrossZone(targets)
     end
 end
 
