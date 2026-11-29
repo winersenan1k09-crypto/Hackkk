@@ -4632,31 +4632,38 @@ function DuckkEvent.Booth.Step(plot)
         end
     end
 
-    -- 2. Recall unwanted lower-rung boxes ONLY when goodOnBooth >= 1 (and not during active 15m Store Rush!) so Booth NEVER drops to 0 in stock
+    -- 2. Recall unwanted lower-rung boxes ONLY when not anchored on StockPad 24/7 (if anchored on StockPad, server MysteryStoreFill auto-swaps Box 1 out for VIP Box 4/5!)
+    local permanentStockPad = (Config.StandStillFastFarm ~= false) and (Config.AutoStockBooth ~= false)
     if Config.AutoUnstockLeak ~= false and not inRushWindow and minSellRung >= 2 and goodOnBooth >= 1 and #boothEntries > 1 and (now - (Runtime.Cache.LastRecallAt or 0)) >= 0.35 then
         for _, bEntry in ipairs(boothEntries) do
             local r = bEntry.rung
             local isWantedRung = (r >= minSellRung) or ((basketCounts[r] or 0) > 0) or (r == 4 and forceUnlock4)
+            -- When standing permanently on StockPad, never recall Box 1 (let Booth stay 9/9 full so excess Box 1 stacks x5 to combine & VIPs auto-swap!)
+            if permanentStockPad and r == 1 then
+                isWantedRung = true
+            end
             if not isWantedRung then
                 Runtime.Cache.LastRecallAt = os.clock()
                 local okU, resU = pcall(plot.Invoke, plot, NET.UnstockBox, bEntry.slot)
                 if okU and resU == true then
                     Runtime.Stats.BoxesRecalled = (Runtime.Stats.BoxesRecalled or 0) + 1
                     Runtime.Helpers.InvalidatePlotSave(plot, VAR.Booth)
-                    Log("INFO", "[DuckkEvent] Recalled anchor/leaked Box %d from Booth slot #%d (goodOnBooth=%d)", r, bEntry.slot, goodOnBooth)
+                    Log("INFO", "[DuckkEvent] Recalled leaked Box %d from Booth slot #%d (goodOnBooth=%d)", r, bEntry.slot, goodOnBooth)
                     break
                 end
             end
         end
     end
 
-    -- 3. Decide whether character should step onto StockPad right now (respecting server StockPad CanStock attribute!)
+    -- 3. Decide StockPad anchor: in StandStillFastFarm mode, stand 100% motionless on StockPad permanently (0 teleports ever!)
     local padPart = DuckkEvent.Booth.FindStockPad(plot)
     local canStockAttr = padPart and padPart:GetAttribute("CanStock")
     local serverAllowsStock = (padPart ~= nil) and (canStockAttr ~= false)
 
     local wantPad = false
-    if Config.AutoStockBooth ~= false and serverAllowsStock then
+    if permanentStockPad and padPart ~= nil then
+        wantPad = true
+    elseif Config.AutoStockBooth ~= false and serverAllowsStock then
         if minSellRung == 1 then
             if totalBooth < math.min(maxSlots, 4) then
                 wantPad = true
@@ -4664,7 +4671,6 @@ function DuckkEvent.Booth.Step(plot)
         elseif totalBooth == 0 then
             wantPad = true
         elseif inRushWindow and totalBooth < math.min(maxSlots, 2) then
-            -- 15-min Store Rush: ensure >= 2 boxes on Booth to score >= MinPoints (10) for free Rush Crate!
             wantPad = true
         else
             local hasUnlockedUpperInv = false
@@ -6876,18 +6882,16 @@ function Runtime.Helpers.RunManagerTick(): boolean
     local inv5 = (Runtime.Stats.BoxCounts and Runtime.Stats.BoxCounts[5]) or 0
     local bth5 = (Runtime.Stats.BoothBoxCounts and Runtime.Stats.BoothBoxCounts[5]) or 0
     local minSell = tonumber(Runtime.Stats.MinSellRung) or 4
-    if Runtime.Cache.WantStandOnStockPad then
-        Runtime.Stats.Phase = string.format("Stocking Booth B%d+ (L%d/%d)", minSell, curLevel, maxLvl)
-    elseif minSell <= 3 and mode ~= "MAX_HUGE" then
+    if minSell <= 3 and mode ~= "MAX_HUGE" then
         Runtime.Stats.Phase = string.format("Pet Ladder -> B%d+ (%d/%d Pets | Dmg %s)",
             minSell,
             tonumber(Runtime.Stats.UsableTeamPets) or 0,
             math.min(tonumber(Runtime.Stats.MaxEquippedPets) or 4, 15),
             UI.FormatCompactNumber(tonumber(Runtime.Stats.BestStatPetDmg) or 1))
     elseif curLevel < maxLvl then
-        Runtime.Stats.Phase = string.format("Store Rush L%d/%d (%s)", curLevel, maxLvl, mode)
+        Runtime.Stats.Phase = string.format("Stand-Still Rush L%d/%d (%s)", curLevel, maxLvl, mode)
     else
-        Runtime.Stats.Phase = string.format("Max-Profit %s (Box5: %d+%d)", mode, inv5, bth5)
+        Runtime.Stats.Phase = string.format("Stand-Still %s (Box5: %d+%d)", mode, inv5, bth5)
     end
 
     DuckkEvent.Boosts.StepConsumables(plot)
