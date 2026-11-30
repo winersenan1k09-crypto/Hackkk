@@ -439,6 +439,8 @@ local Runtime = {
         MutedRemoteConns = {},
         MutedRemoteStubs = {},
         DisabledVisualLoopConns = {},
+        CheckedVisualLoopFns = setmetatable({}, { __mode = "k" }),
+        LastVisualSyncAt = 0,
         SuppressedExtraGuis = setmetatable({}, { __mode = "k" }),
         PrevExtraGuiEnabled = setmetatable({}, { __mode = "k" }),
         NormalizedUrlCache = {},
@@ -595,6 +597,40 @@ function Runtime.Helpers.DetectMobileAntiAfk()
     }
     Runtime.Cache.AntiAfkEnv = envInfo
     return envInfo
+end
+
+local function IsSafeLuaClosure(fn)
+    if type(fn) ~= "function" then return false end
+    if type(iscclosure) == "function" then
+        local okC, isC = pcall(iscclosure, fn)
+        if okC and isC then return false end
+    end
+    return true
+end
+
+local function GetLuaFunctionSource(fn)
+    if not IsSafeLuaClosure(fn) then return nil end
+    if not (debug and debug.getinfo) then return nil end
+    local okInfo, info = pcall(debug.getinfo, fn)
+    if not okInfo or type(info) ~= "table" or info.what == "C" then return nil end
+    return (type(info.source) == "string" and info.source ~= "") and info.source or nil
+end
+
+local function CompactConnectionList(list)
+    if type(list) ~= "table" then return end
+    local writeIdx = 0
+    for i = 1, #list do
+        local conn = list[i]
+        if conn and conn.Connected ~= false then
+            writeIdx = writeIdx + 1
+            if writeIdx ~= i then
+                list[writeIdx] = conn
+            end
+        end
+    end
+    for i = #list, writeIdx + 1, -1 do
+        list[i] = nil
+    end
 end
 
 function Runtime.Helpers.ApplyFpsCap(targetFps, forceReapply)
@@ -1255,16 +1291,12 @@ local function EnsureAntiAfkNetworkHook()
     if not envInfo.isMobile and type(getconnections) == "function" then
         pcall(function()
             for _, conn in ipairs(getconnections(RunService.RenderStepped)) do
-                local fn = conn and conn.Function
-                if fn and debug and debug.getinfo then
-                    local okInfo, info = pcall(debug.getinfo, fn)
-                    local src = (okInfo and info and info.source) or ""
-                    if string.find(src, "Idle Tracking", 1, true) then
-                        if conn.Disable then
-                            conn:Disable()
-                        elseif conn.Disconnect then
-                            conn:Disconnect()
-                        end
+                local src = GetLuaFunctionSource(conn and conn.Function)
+                if src and string.find(src, "Idle Tracking", 1, true) then
+                    if conn.Disable then
+                        conn:Disable()
+                    elseif conn.Disconnect then
+                        conn:Disconnect()
                     end
                 end
             end
@@ -1656,10 +1688,6 @@ local HookedContainers = setmetatable({}, { __mode = "k" })
 local function TrackContainer(container)
     if not container or TrackedContainers[container] then return end
     TrackedContainers[container] = true
-    BindConn(container.Destroying, function()
-        TrackedContainers[container] = nil
-        HookedContainers[container] = nil
-    end)
 end
 
 local function DestroyClutterInstance(inst, defer)
@@ -1708,10 +1736,7 @@ local function StripVisualObject(obj, stripCollision)
         return
     end
 
-    if obj:IsA("SurfaceAppearance") then
-        Runtime.Stats.VisualsHiddenCount = (Runtime.Stats.VisualsHiddenCount or 0) + 1
-        DestroyClutterInstance(obj, false)
-    elseif obj:IsA("Decal") or obj:IsA("Texture") then
+    if obj:IsA("Decal") or obj:IsA("Texture") then
         if obj.Transparency < 1 then
             obj.Transparency = 1
             Runtime.Stats.VisualsHiddenCount = (Runtime.Stats.VisualsHiddenCount or 0) + 1
@@ -1860,9 +1885,14 @@ end
 function Runtime.Helpers.SweepDebris(debrisFolder)
     local folder = debrisFolder or Workspace:FindFirstChild("__DEBRIS")
     if not folder or not folder.Parent then return end
+    local swept = 0
     for _, child in ipairs(folder:GetChildren()) do
         if not child:IsA("Folder") and not DEBRIS_PRESERVE_NAMES[child.Name] then
-            DestroyClutterInstance(child, false)
+            DestroyClutterInstance(child, true)
+            swept = swept + 1
+            if swept >= 64 then
+                break
+            end
         end
     end
 end
@@ -2043,6 +2073,7 @@ do
         local stubs = Runtime.Cache.MutedRemoteStubs
         local mutedConns = Runtime.Cache.MutedRemoteConns
         local ourMap = Runtime.Cache.OurConnMap
+        CompactConnectionList(mutedConns)
 
         local function muteRemoteFull(remoteName)
             local remote = netFolder:FindFirstChild(remoteName)
@@ -2056,7 +2087,9 @@ do
                 if conn ~= stubs[remote] and not (ourMap and ourMap[conn]) then
                     if conn.Enabled ~= false then
                         if type(conn.Disable) == "function" and pcall(conn.Disable, conn) then
-                            table.insert(mutedConns, conn)
+                            if #mutedConns < 128 then
+                                table.insert(mutedConns, conn)
+                            end
                         else
                             hasEnabledOther = true
                         end
@@ -2078,12 +2111,14 @@ do
             if not okConns or type(conns) ~= "table" then return end
 
             local genv = (type(getgenv) == "function" and getgenv()) or _G
-            genv.__PS99_FILTERED_PET_ORIG = genv.__PS99_FILTERED_PET_ORIG or {}
+            if type(genv.__PS99_FILTERED_PET_ORIG) ~= "table" then
+                genv.__PS99_FILTERED_PET_ORIG = setmetatable({}, { __mode = "k" })
+            end
 
             local origFns = {}
             local disabled = {}
             for _, conn in ipairs(conns) do
-                if not (ourMap and ourMap[conn]) and conn.Enabled ~= false and type(conn.Disable) == "function" and type(conn.Function) == "function" then
+                if not (ourMap and ourMap[conn]) and conn.Enabled ~= false and type(conn.Disable) == "function" and IsSafeLuaClosure(conn.Function) then
                     local okD = pcall(conn.Disable, conn)
                     if okD then
                         table.insert(disabled, conn)
@@ -2098,7 +2133,9 @@ do
             end
             if #disabled > 0 or #origFns > 0 then
                 for _, c in ipairs(disabled) do
-                    table.insert(mutedConns, c)
+                    if #mutedConns < 128 then
+                        table.insert(mutedConns, c)
+                    end
                 end
                 local filterStub = remote.OnClientEvent:Connect(function(a1, ...)
                     if typeof(a1) == "Instance" and a1 ~= LocalPlayer then
@@ -2124,6 +2161,7 @@ do
     function Runtime.Helpers.SyncVisualLoopSuppression()
         local shouldSuppress = Config.OptimizeMap and Config.MuteVisualRemotes and (Runtime.Cache.Is3dRenderingEnabled == false)
         local disabledList = Runtime.Cache.DisabledVisualLoopConns
+        CompactConnectionList(disabledList)
         if not shouldSuppress then
             if type(disabledList) == "table" and #disabledList > 0 then
                 for _, conn in ipairs(disabledList) do
@@ -2139,28 +2177,39 @@ do
         if type(getconnections) ~= "function" or not (debug and debug.getinfo) then return end
         local ourMap = Runtime.Cache.OurConnMap
         local muteOrbCmds = (Runtime.Cache.CustomOrbCollectorActive == true)
+        local checkedFns = Runtime.Cache.CheckedVisualLoopFns
+        if type(checkedFns) ~= "table" then
+            checkedFns = setmetatable({}, { __mode = "k" })
+            Runtime.Cache.CheckedVisualLoopFns = checkedFns
+        end
 
         local function scanSignal(sig)
             local okC, conns = pcall(getconnections, sig)
             if not okC or type(conns) ~= "table" then return end
             for _, conn in ipairs(conns) do
-                if not (ourMap and ourMap[conn]) and conn.Enabled ~= false and type(conn.Disable) == "function" and type(conn.Function) == "function" then
-                    local okI, info = pcall(debug.getinfo, conn.Function)
-                    local src = (okI and info and type(info.source) == "string") and info.source or ""
-                    if src ~= "" then
-                        local hit = false
-                        for _, marker in ipairs(VISUAL_LOOP_MARKERS) do
-                            if string.find(src, marker, 1, true) then
-                                hit = true
-                                break
+                if not (ourMap and ourMap[conn]) and conn.Connected ~= false and conn.Enabled ~= false and type(conn.Disable) == "function" then
+                    local fn = conn.Function
+                    if IsSafeLuaClosure(fn) then
+                        local tag = checkedFns[fn]
+                        if tag == nil then
+                            local src = GetLuaFunctionSource(fn)
+                            tag = false
+                            if src then
+                                for _, marker in ipairs(VISUAL_LOOP_MARKERS) do
+                                    if string.find(src, marker, 1, true) then
+                                        tag = "marker"
+                                        break
+                                    end
+                                end
+                                if not tag and string.find(src, "OrbCmds", 1, true) then
+                                    tag = "orb"
+                                end
                             end
+                            checkedFns[fn] = tag
                         end
-                        if not hit and muteOrbCmds and string.find(src, "OrbCmds", 1, true) then
-                            hit = true
-                        end
-                        if hit then
-                            local okD = pcall(conn.Disable, conn)
-                            if okD then
+                        local hit = (tag == "marker") or (muteOrbCmds and tag == "orb")
+                        if hit and pcall(conn.Disable, conn) then
+                            if #disabledList < 200 then
                                 table.insert(disabledList, conn)
                             end
                         end
@@ -2583,7 +2632,7 @@ local function StepMapOptimizer()
         return
     end
 
-    if Config.StripWorldClutter and (now - (Runtime.Cache.LastDebrisSweepAt or 0)) >= 10.0 then
+    if Config.StripWorldClutter and (now - (Runtime.Cache.LastDebrisSweepAt or 0)) >= 30.0 then
         Runtime.Cache.LastDebrisSweepAt = now
         Runtime.Helpers.SweepDebris(Workspace:FindFirstChild("__DEBRIS"))
     end
@@ -2591,10 +2640,12 @@ local function StepMapOptimizer()
     if (now - (Runtime.Cache.LastConnPruneAt or 0)) >= 15.0 then
         Runtime.Cache.LastConnPruneAt = now
         Runtime.Helpers.PruneConnections()
-        if Config.MuteVisualRemotes then
-            pcall(Runtime.Helpers.SyncVisualRemoteMuting)
-            pcall(Runtime.Helpers.SyncVisualLoopSuppression)
-        end
+    end
+
+    if Config.MuteVisualRemotes and (now - (Runtime.Cache.LastVisualSyncAt or 0)) >= 45.0 then
+        Runtime.Cache.LastVisualSyncAt = now
+        pcall(Runtime.Helpers.SyncVisualRemoteMuting)
+        pcall(Runtime.Helpers.SyncVisualLoopSuppression)
     end
 
     if Config.HideEntityVisuals and (Runtime.Cache.Is3dRenderingEnabled or Config.LowRamMode or Config.UltraLowRAM) then
@@ -6249,16 +6300,10 @@ do
 
             local orbs = things:FindFirstChild("Orbs")
             if orbs then
-                local highId = tonumber(ST.HighestEnqueuedOrbId) or 0
-                local is3dOff = (Runtime.Cache.Is3dRenderingEnabled == false)
                 for _, ch in ipairs(orbs:GetChildren()) do
                     local id = tonumber(ch.Name) or tonumber(ch:GetAttribute("OrbID") or ch:GetAttribute("id"))
-                    if id then
-                        if is3dOff and highId > 0 and id < (highId - 80) then
-                            pcall(ch.Destroy, ch)
-                        elseif ST.PendingOrbs[id] == nil then
-                            table.insert(dueBatch, id)
-                        end
+                    if id and ST.PendingOrbs[id] == nil then
+                        table.insert(dueBatch, id)
                     end
                 end
             end
@@ -8354,6 +8399,9 @@ local function StartLoops()
                     lastFpsCheckAt = now
                     if Runtime.Helpers.MaintainFpsCap then
                         pcall(Runtime.Helpers.MaintainFpsCap)
+                    end
+                    if Config.ShowKaitunUI ~= false and (not Runtime.Cache.KaitunGui or not Runtime.Cache.KaitunGui.Parent) then
+                        pcall(InitKaitunDashboard)
                     end
                 end
             else
