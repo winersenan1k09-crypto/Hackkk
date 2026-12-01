@@ -5016,13 +5016,37 @@ local function DestroyHud()
     MW.HudText = ""
 end
 
-local function HudParent()
-    if type(gethui) == "function" then
-        local ok, h = pcall(gethui)
-        if ok and h then return h end
+local HUD_GUI_NAME = "DuckkKaitunV2_HUD"
+
+local function AttachHudParent(gui)
+    local lp = DK2.LP
+    local cands = {}
+    if lp then
+        local pg = lp:FindFirstChildOfClass("PlayerGui") or lp:FindFirstChild("PlayerGui")
+        if pg then cands[#cands + 1] = pg end
     end
-    if Svc.CoreGui then return Svc.CoreGui end
-    return DK2.LP and DK2.LP:FindFirstChildOfClass("PlayerGui")
+    if type(gethui) == "function" then
+        local okH, h = pcall(gethui)
+        if okH and h then cands[#cands + 1] = h end
+    end
+    if Svc.CoreGui then
+        cands[#cands + 1] = Svc.CoreGui
+    end
+    for i = 1, #cands do
+        local cand = cands[i]
+        local okAttach, attached = pcall(function()
+            local old1 = cand:FindFirstChild(HUD_GUI_NAME)
+            if old1 then pcall(old1.Destroy, old1) end
+            local old2 = cand:FindFirstChild("DK2_HUD")
+            if old2 then pcall(old2.Destroy, old2) end
+            gui.Parent = cand
+            return gui.Parent == cand
+        end)
+        if okAttach and attached then
+            return true
+        end
+    end
+    return false
 end
 
 local function MakeRowLabel(parent, name, yPos, color)
@@ -5042,10 +5066,9 @@ local function MakeRowLabel(parent, name, yPos, color)
 end
 
 local function BuildHud()
-    local parent = HudParent()
-    if not parent then return false end
     local gui = Instance.new("ScreenGui")
-    gui.Name = "DK2_HUD"
+    gui.Name = HUD_GUI_NAME
+    gui.Enabled = true
     gui.ResetOnSpawn = false
     gui.IgnoreGuiInset = true
     gui.DisplayOrder = 50
@@ -5112,7 +5135,11 @@ local function BuildHud()
         end)
     end
     ApplyHudCollapsedState()
-    gui.Parent = parent
+    if not AttachHudParent(gui) then
+        pcall(gui.Destroy, gui)
+        DestroyHud()
+        return false
+    end
     return true
 end
 
@@ -5129,10 +5156,20 @@ function MW.StepHud()
     local lbScore = ReadLeaderboardSnapshot()
     UpdateEventPoints(ReadEventPoints(lbScore))
 
-    if not MW.Gui or not MW.Gui.Parent then
+    local hasGui = false
+    if MW.Gui then
+        local okPar, par = pcall(function() return MW.Gui.Parent end)
+        hasGui = (okPar and par ~= nil)
+    end
+    if not hasGui then
         DestroyHud()
         if not BuildHud() then return false end
     end
+    pcall(function()
+        if MW.Gui and MW.Gui.Enabled == false then
+            MW.Gui.Enabled = true
+        end
+    end)
 
     local goalTag = DK2.IsBxhGoal() and "BXH" or "HUGE"
     local titleText
