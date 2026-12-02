@@ -3805,7 +3805,10 @@ local function TapTarget(hrpPos)
     local start = (SQ.TapIdx % n) + 1
     local maxQuota = burst and mmin(6, n) or 1
     local extraQuota = (tappedUid ~= nil and burst) and mmax(0, maxQuota - 1) or maxQuota
-    local function tryTapRange(lo, hi)
+    local passes = (start > 1) and 2 or 1
+    for pass = 1, passes do
+        local lo = (pass == 1) and start or 1
+        local hi = (pass == 1) and n or (start - 1)
         for idx = lo, hi do
             local e = targets[idx]
             local em = e.model
@@ -3826,15 +3829,12 @@ local function TapTarget(hrpPos)
                     tappedUid = tappedUid or e.uid
                     extraQuota = extraQuota - 1
                     if extraQuota <= 0 then
-                        return true
+                        return didTap
                     end
                 end
             end
         end
-        return false
     end
-    if tryTapRange(start, n) then return didTap end
-    if start > 1 then tryTapRange(1, start - 1) end
     return didTap
 end
 
