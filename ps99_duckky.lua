@@ -20,7 +20,7 @@
 local DK2_BUILD = {
     name = "Duckky",
     version = "1.0.20",
-    revision = "w39",
+    revision = "w43",
     modules = 7,
 }
 local DK2_DEFAULTS = {
@@ -1001,6 +1001,7 @@ local CPU = {
     StripDestroyed = 0,
     ZombieSoundsPurged = false,
     Applied3d = nil,
+    OwnedRepFocus = false,
     StaticApplied = false,
     ClutterHookBound = false,
     CharHookBound = false,
@@ -1279,13 +1280,15 @@ function CPU.MuteRemote(name)
     local hasOwn = false
     for i = 1, #conns do
         local c = conns[i]
-        local okF, fn = pcall(ReadConnFunction, c)
-        if okF and fn ~= nil and CPU.OwnFns[fn] then
-            hasOwn = true
-        elseif c.Enabled ~= false and type(c.Disable) == "function" then
-            if pcall(c.Disable, c) then
-                rec.native = rec.native + 1
-                CPU.DisabledNative = CPU.DisabledNative + 1
+        if c and c.LuaConnection ~= false and not c.ForeignState then
+            local okF, fn = pcall(ReadConnFunction, c)
+            if okF and fn ~= nil and CPU.OwnFns[fn] then
+                hasOwn = true
+            elseif c.Enabled ~= false and type(c.Disable) == "function" then
+                if pcall(c.Disable, c) then
+                    rec.native = rec.native + 1
+                    CPU.DisabledNative = CPU.DisabledNative + 1
+                end
             end
         end
     end
@@ -1364,7 +1367,8 @@ local function ScanVisualLoopSignal(sig, cache, markers, allowMachineHighlights)
     if not okC or type(conns) ~= "table" then return end
     for i = 1, #conns do
         local c = conns[i]
-        if c and not DK2.OwnConnSet[c] and c.Connected ~= false and c.Enabled ~= false and type(c.Disable) == "function" then
+        if c and not DK2.OwnConnSet[c] and c.LuaConnection ~= false and not c.ForeignState
+            and c.Connected ~= false and c.Enabled ~= false and type(c.Disable) == "function" then
             local okF, fn = pcall(ReadConnFunction, c)
             if okF and fn ~= nil and not CPU.OwnFns[fn] and MatchLoopMarkers(fn, cache, markers, allowMachineHighlights) then
                 if pcall(c.Disable, c) then
@@ -1437,7 +1441,8 @@ local function ScanStoreUnusedLoops(sig)
     if not okC or type(conns) ~= "table" then return end
     for i = 1, #conns do
         local c = conns[i]
-        if c and not DK2.OwnConnSet[c] and c.Connected ~= false and c.Enabled ~= false and type(c.Disable) == "function" then
+        if c and not DK2.OwnConnSet[c] and c.LuaConnection ~= false and not c.ForeignState
+            and c.Connected ~= false and c.Enabled ~= false and type(c.Disable) == "function" then
             local okF, fn = pcall(ReadConnFunction, c)
             if okF and fn ~= nil and not CPU.OwnFns[fn]
                 and MatchLoopMarkers(fn, CPU.CheckedStoreLoopFns, STORE_UNUSED_LOOP_MARKERS, false)
@@ -1520,6 +1525,34 @@ function CPU.Want3D()
     return not (Config.Disable3D ~= false and Config.CPUSaver ~= false)
 end
 
+local function SetRepFocus(lp, focus)
+    lp.ReplicationFocus = focus
+end
+
+local function SyncReplicationFocus()
+    local lp = DK2.LP
+    if not lp then return end
+    if CPU.Want3D() then
+        if CPU.OwnedRepFocus then
+            CPU.OwnedRepFocus = false
+            pcall(SetRepFocus, lp, nil)
+        end
+        return
+    end
+    local ws = Svc.Workspace
+    if not ws or ws.StreamingEnabled ~= true then return end
+    local hrp = DK2.HRP()
+    if not hrp then return end
+    local cur = lp.ReplicationFocus
+    if cur == nil or CPU.OwnedRepFocus then
+        if cur ~= hrp then
+            if pcall(SetRepFocus, lp, hrp) then
+                CPU.OwnedRepFocus = true
+            end
+        end
+    end
+end
+
 function CPU.Apply3D(force)
     local want = CPU.Want3D()
     if not force and CPU.Applied3d == want then return end
@@ -1527,6 +1560,7 @@ function CPU.Apply3D(force)
     if rs and pcall(rs.Set3dRenderingEnabled, rs, want) then
         CPU.Applied3d = want
     end
+    SyncReplicationFocus()
 end
 
 function CPU.ApplyFpsCap()
@@ -2136,6 +2170,7 @@ function CPU.Step()
     end
     local now = clock()
     CPU.Apply3D(false)
+    SyncReplicationFocus()
     CPU.ApplyFpsCap()
     CPU.ApplyStaticRender()
     CPU.BindClutterHook()
@@ -2159,9 +2194,13 @@ DK2.OnTeardown(function(reason)
     CPU.RestoreGameFxHooks()
     if reason ~= "reload" then
         SyncCoreGui(false)
+        if CPU.OwnedRepFocus and DK2.LP then
+            pcall(SetRepFocus, DK2.LP, nil)
+        end
         local rs = Svc.RunService
         if rs then pcall(rs.Set3dRenderingEnabled, rs, true) end
     end
+    CPU.OwnedRepFocus = false
     if CPU.SilentSound then
         pcall(CPU.SilentSound.Destroy, CPU.SilentSound)
         CPU.SilentSound = nil
@@ -3074,6 +3113,11 @@ local SQ = {
         bestPrice = 0,
         bestTier = 0,
         bestTrack = nil,
+        padId = nil,
+        padPrice = 0,
+        padTier = 0,
+        padScore = -1,
+        coreFloor = 0,
     },
     BoostCd = {},
     FeatCache = {},
@@ -4216,7 +4260,15 @@ end
 -- Pet dispatch: SW_Latch / SW_Steer / Breakables_JoinPetBulk (reused payloads)
 --------------------------------------------------------------------------------
 local function TargetAlive(e)
-    return e ~= nil and e.model ~= nil and e.model.Parent ~= nil
+    if e == nil then return false end
+    local m = e.model
+    if m == nil then return false end
+    local p = m.Parent
+    if p == nil then return false end
+    if p == SQ.BreakHookFolder then return true end
+    local gp = p.Parent
+    if gp ~= nil and gp.Name == "trash" then return false end
+    return p.Name ~= "trash"
 end
 
 local function ReadPetTarget(pet)
@@ -5161,47 +5213,64 @@ local function SyncUpgradePriceCache(priceFn, rev)
     end
 end
 
+local function FinalizePadCandidate(offer)
+    if offer.bestId ~= nil or offer.padId == nil then return end
+    local cf = offer.coreFloor
+    if cf > 0 and cf <= offer.padPrice * 1.45 then
+        if not offer.hasHold or cf < offer.holdFloor then
+            offer.hasHold = true
+            offer.holdFloor = cf
+        end
+    else
+        offer.bestId = offer.padId
+        offer.bestPrice = offer.padPrice
+        offer.bestTier = offer.padTier
+        offer.bestTrack = "PadSpeed"
+    end
+end
+
 local function PickBestUpgradeOffer(types, cmds, tracks, coins, nextPrice, now, rev, offer)
     SyncUpgradePriceCache(types.Price, rev)
     local strategy = tostring(Config.SquishyUpgradeStrategy or "balanced")
     local bxhGoal = DK2.IsBxhGoal()
     local bestScore = -1
-    offer.unmaxed = false
-    offer.hasMin = false
-    offer.minPrice = 0
-    offer.hasHold = false
-    offer.holdFloor = 0
-    offer.bestId = nil
-    offer.bestPrice = 0
-    offer.bestTier = 0
-    offer.bestTrack = nil
-    local upgIds, upgMaxes, capKeys, caps = SQ.UpgradeIds, SQ.UpgradeMaxTiers, SQ.UpgradeCapKeys, Config.UpgradeMaxTiers
+    offer.unmaxed, offer.hasMin, offer.minPrice = false, false, 0
+    offer.hasHold, offer.holdFloor, offer.bestId, offer.bestTrack = false, 0, nil, nil
+    offer.bestPrice, offer.bestTier, offer.padId, offer.padScore, offer.coreFloor = 0, 0, nil, -1, 0
+    local atMaxLvl = (SQ.Level >= SQ.MAX_LEVEL) and (strategy ~= "cheapest") and (strategy ~= "booth_first")
     for i = 1, #tracks do
         local track = tracks[i]
-        local unmaxed, upgId, cur, price = ResolveTrackOffer(types, cmds, track, upgIds, upgMaxes, capKeys, caps, now)
+        local unmaxed, upgId, cur, price = ResolveTrackOffer(types, cmds, track, SQ.UpgradeIds, SQ.UpgradeMaxTiers, SQ.UpgradeCapKeys, Config.UpgradeMaxTiers, now)
         if unmaxed then offer.unmaxed = true end
         if upgId == nil or price == nil or cur == nil then continue end
         if not offer.hasMin or price < offer.minPrice then
-            offer.hasMin = true
-            offer.minPrice = price
+            offer.hasMin, offer.minPrice = true, price
         end
-        if price > coins then continue end
+        if price > coins then
+            if (track == "CoinYield" or track == "BoxDrops" or track == "BoothSlots")
+                and (offer.coreFloor == 0 or price < offer.coreFloor) then
+                offer.coreFloor = price
+            end
+            continue
+        end
         if nextPrice ~= nil and nextPrice <= price * 1.5 and coins < nextPrice then
             if not offer.hasHold or nextPrice < offer.holdFloor then
-                offer.hasHold = true
-                offer.holdFloor = nextPrice
+                offer.hasHold, offer.holdFloor = true, nextPrice
             end
             continue
         end
         local score = ScoreUpgradeTrack(track, cur, price, strategy, bxhGoal)
+        if atMaxLvl and track == "PadSpeed" and cur >= 6 then
+            if score > offer.padScore then
+                offer.padId, offer.padPrice, offer.padTier, offer.padScore = upgId, price, cur, score
+            end
+            continue
+        end
         if score > bestScore then
-            bestScore = score
-            offer.bestId = upgId
-            offer.bestPrice = price
-            offer.bestTier = cur
-            offer.bestTrack = track
+            bestScore, offer.bestId, offer.bestPrice, offer.bestTier, offer.bestTrack = score, upgId, price, cur, track
         end
     end
+    FinalizePadCandidate(offer)
 end
 
 local function StepUpgrades()
@@ -6563,6 +6632,7 @@ DK2.OnTeardown(function()
     SQ.UpgradeMaxedRev = -1
     SQ.UpgOffer.bestId = nil
     SQ.UpgOffer.bestTrack = nil
+    SQ.UpgOffer.padId = nil
     table.clear(SQ.FeatCache)
     SQ.FeatMsMod = nil
     SQ.BoothMaxAt = -1e9
@@ -8566,6 +8636,8 @@ function MW.StepMail()
     DK2.Dirty.Mail = false
 
     if #RefreshRecipients() == 0 then
+        MW.MailNextAt = now + 60
+        MW.MailFullAt = now
         DK2.LogThrottled("mail_norcpt", 120, "INFO", "AutoMail on but MailUsernames has no valid recipient.")
         return false
     end
@@ -8576,6 +8648,8 @@ function MW.StepMail()
     local fee = MailFee()
     local maxFee = math.max(0, math.floor(tonumber(Config.MailMaxFee) or 0))
     if maxFee > 0 and fee > maxFee then
+        MW.MailNextAt = now + 60
+        MW.MailFullAt = now
         DK2.LogThrottled("mail_fee", 120, "INFO", "AutoMail paused: fee %s > MailMaxFee %s.", DK2.FormatShort(fee), DK2.FormatShort(maxFee))
         return false
     end
@@ -8583,6 +8657,8 @@ function MW.StepMail()
     for _ = 1, 3 do
         local found = FindCandidate(save, cand, now)
         if found and DK2.Currency("Diamonds") < fee then
+            MW.MailNextAt = now + 60
+            MW.MailFullAt = now
             DK2.LogThrottled("mail_fee_low", 120, "INFO", "AutoMail paused: need %s Diamonds for fee.", DK2.FormatShort(fee))
             break
         end
@@ -8809,11 +8885,13 @@ function MW.StepWebhook()
             end
         end
     end
+    local now = clock()
     if not fallbackUrl and not hasAnyCat then
+        MW.HookNextAt = now + 60
+        MW.HookFullAt = now
         DK2.LogThrottled("hook_url", 300, "WARN", "WebhookEnabled but WebhookUrl is not a valid Discord webhook.")
         return false
     end
-    local now = clock()
     if now >= MW.HookNextAt and (DK2.Dirty.Webhook or (now - MW.HookFullAt) >= 30) then
         MW.HookNextAt = now + 6
         MW.HookFullAt = now
