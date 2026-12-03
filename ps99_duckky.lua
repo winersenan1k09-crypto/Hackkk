@@ -20,6 +20,7 @@
 local DK2_BUILD = {
     name = "Duckky",
     version = "1.0.20",
+    revision = "w36",
     modules = 7,
 }
 local DK2_DEFAULTS = {
@@ -41,6 +42,7 @@ local DK2_DEFAULTS = {
     AutoPotatoSettings = true,
     MuteRemotesExtra = {},
     PreferWorld1 = true,
+    TargetWorld = 0,
     WorldSpread = false,
     WorldSpreadList = {
         1,
@@ -88,6 +90,7 @@ local DK2_DEFAULTS = {
     SquishyAutoBoosts = true,
     SquishyBoostBufferSec = 1800,
     SquishyStackAllBoosts = false,
+    SquishyAllowedBoosts = {},
     AutoBoosts = {
         "Box Drops Boost",
         "Customer Rarity Boost",
@@ -96,6 +99,7 @@ local DK2_DEFAULTS = {
     Lootbox = {
         "Squishy Gift",
     },
+    AutoOpenBags = true,
     AutoOpen = {
         "Gift Bag",
         "Large Gift Bag",
@@ -304,6 +308,7 @@ end
 
 DK2 = {
     Version = tostring(DK2_BUILD.version),
+    Revision = tostring(DK2_BUILD.revision or ""),
     Nonce = sessionNonce,
     RetiredLegacy = retiredLegacy,
     Genv = genv,
@@ -393,23 +398,54 @@ function DK2.EnsureIdentity()
     end
 end
 
-local function FinishIdentityCall(prev, switched, ok, a, b, c)
-    if switched and type(prev) == "number" then
-        pcall(setthreadidentity, prev)
-    end
-    return ok, a, b, c
-end
-
--- Temporarily switch to game script identity (2) when invoking/requiring non-RobloxScript PS99 modules.
-function DK2.CallAsGame(fn, ...)
-    if type(fn) ~= "function" then return false, "not_function" end
+local function BeginGameIdentity()
     local prev = nil
     if type(getthreadidentity) == "function" then
         local okI, cur = pcall(getthreadidentity)
         if okI and type(cur) == "number" then prev = cur end
     end
     local switched = type(setthreadidentity) == "function" and prev ~= 2 and (pcall(setthreadidentity, 2) == true)
-    return FinishIdentityCall(prev, switched, pcall(fn, ...))
+    return prev, switched
+end
+
+local function EndGameIdentity(prev, switched)
+    if switched and type(prev) == "number" then
+        pcall(setthreadidentity, prev)
+    end
+end
+
+-- Zero-vararg identity wrappers for 0/1/2-arg PS99 game calls (-O2 inlining friendly).
+function DK2.CallAsGame0(fn)
+    if type(fn) ~= "function" then return false, "not_function" end
+    local prev, switched = BeginGameIdentity()
+    local ok, a, b, c = pcall(fn)
+    EndGameIdentity(prev, switched)
+    return ok, a, b, c
+end
+
+function DK2.CallAsGame1(fn, arg1)
+    if type(fn) ~= "function" then return false, "not_function" end
+    local prev, switched = BeginGameIdentity()
+    local ok, a, b, c = pcall(fn, arg1)
+    EndGameIdentity(prev, switched)
+    return ok, a, b, c
+end
+
+function DK2.CallAsGame2(fn, arg1, arg2)
+    if type(fn) ~= "function" then return false, "not_function" end
+    local prev, switched = BeginGameIdentity()
+    local ok, a, b, c = pcall(fn, arg1, arg2)
+    EndGameIdentity(prev, switched)
+    return ok, a, b, c
+end
+
+-- Temporarily switch to game script identity (2) when invoking/requiring non-RobloxScript PS99 modules.
+function DK2.CallAsGame(fn, ...)
+    if type(fn) ~= "function" then return false, "not_function" end
+    local prev, switched = BeginGameIdentity()
+    local ok, a, b, c = pcall(fn, ...)
+    EndGameIdentity(prev, switched)
+    return ok, a, b, c
 end
 
 -- Own-connection registry: the ONLY connections Teardown is allowed to touch.
@@ -671,6 +707,40 @@ local function BuildSet(tbl)
     return any and set or nil
 end
 
+local function NormalizeBoostRule(val)
+    if val == true then return true, true end
+    if type(val) ~= "table" then return false, false end
+    local t1 = (val.Tier1 ~= nil and val.Tier1 == true) or (val[1] == true)
+    local t2 = (val.Tier2 ~= nil and val.Tier2 == true) or (val[2] == true)
+    return t1, t2
+end
+
+local function BuildBoostAllow(autoBoosts, squishyAllowed)
+    local src = (type(squishyAllowed) == "table" and next(squishyAllowed) ~= nil) and squishyAllowed or autoBoosts
+    if type(src) ~= "table" then return nil, nil end
+    local allowSet, allowTiers, any = {}, {}, false
+    for k, v in pairs(src) do
+        if type(k) == "number" and type(v) == "string" and v ~= "" then
+            allowSet[v] = true
+            allowTiers[v] = { true, true }
+            any = true
+        elseif type(k) == "string" then
+            local t1, t2 = NormalizeBoostRule(v)
+            if t1 or t2 then
+                allowSet[k] = true
+                allowTiers[k] = { t1, t2 }
+                any = true
+            elseif v == false then
+                allowSet[k] = false
+                allowTiers[k] = { false, false }
+                any = true
+            end
+        end
+    end
+    if not any then return nil, nil end
+    return allowSet, allowTiers
+end
+
 local function NormalizeSquishyTrading(cfg, userKeys)
     local st = cfg.SquishyTrading
     if type(st) ~= "table" then return end
@@ -759,7 +829,7 @@ local function NormalizeConfig(cfg, userKeys)
     cfg.ConfigPollSec = math.max(5, tonumber(cfg.ConfigPollSec) or 5)
 
     NormalizeSquishyTrading(cfg, userKeys)
-    cfg.BoostAllowSet = BuildSet(cfg.AutoBoosts)
+    cfg.BoostAllowSet, cfg.BoostAllowTiers = BuildBoostAllow(cfg.AutoBoosts, cfg.SquishyAllowedBoosts)
     cfg.CustomEnchantSet = BuildSet(cfg.Enchants)
     cfg.OpenLootboxSet = BuildSet(cfg.Lootbox)
     cfg.OpenMiscSet = BuildSet(cfg.AutoOpen)
@@ -912,6 +982,9 @@ local CPU = {
     DisabledActorCount = 0,
     CheckedLoopFns = setmetatable({}, { __mode = "ks" }),
     CheckedHbFns = setmetatable({}, { __mode = "ks" }),
+    CheckedStoreLoopFns = setmetatable({}, { __mode = "ks" }),
+    StoreDisabledLoops = {},
+    LastLoopInStore = nil,
     ExtraMutes = {},
     OwnFns = setmetatable({}, { __mode = "ks" }),
     LastMuteSyncAt = -1e9,
@@ -1062,6 +1135,7 @@ local VISUAL_LOOP_MARKERS = {
     "Scripts.Game.Events.Farming.FarmGifting",
     "Library.Client.WingsCmds",
     "Library.Client.PSXRebornCmds.Hall",
+    "Scripts.Core.Mobile",
 }
 
 -- Verified pure UI/visual Heartbeat callbacks (never matches Turing, SoftShutdown, PetNetworking, or farm loops).
@@ -1073,6 +1147,12 @@ local HEARTBEAT_VISUAL_MARKERS = {
     "Scripts.Game.Machines.Daily Quests Machine",
     "MysteryStoreCmds.Keeper",
     "MysteryStoreCmds.Rare",
+}
+
+-- Non-MysteryStore event loops safe to pause while inside MysteryStore and restore on exit.
+local STORE_UNUSED_LOOP_MARKERS = {
+    "Library.Client.EventFishingCmds",
+    "Library.Client.ToolCmds.BlockWorldClient",
 }
 
 local DEBRIS_STRIP_FOLDERS = {
@@ -1350,6 +1430,46 @@ local function SyncParallelActors(rs)
     return changed
 end
 
+local function ScanStoreUnusedLoops(sig)
+    if not sig or type(getconnections) ~= "function" then return end
+    local okC, conns = pcall(getconnections, sig)
+    if not okC or type(conns) ~= "table" then return end
+    for i = 1, #conns do
+        local c = conns[i]
+        if c and not DK2.OwnConnSet[c] and c.Connected ~= false and c.Enabled ~= false and type(c.Disable) == "function" then
+            local okF, fn = pcall(ReadConnFunction, c)
+            if okF and fn ~= nil and not CPU.OwnFns[fn]
+                and MatchLoopMarkers(fn, CPU.CheckedStoreLoopFns, STORE_UNUSED_LOOP_MARKERS, false)
+            then
+                if pcall(c.Disable, c) then
+                    CPU.DisabledLoopCount = CPU.DisabledLoopCount + 1
+                    CPU.StoreDisabledLoops[#CPU.StoreDisabledLoops + 1] = c
+                end
+            end
+        end
+    end
+end
+
+local function SyncStoreUnusedLoops(rs)
+    local inStore = (DK2.Squishy ~= nil and DK2.Squishy.InStore == true)
+    CPU.LastLoopInStore = inStore
+    if inStore then
+        if type(getconnections) ~= "function" then return end
+        if rs.RenderStepped then ScanStoreUnusedLoops(rs.RenderStepped) end
+        if rs.Stepped then ScanStoreUnusedLoops(rs.Stepped) end
+        if rs.Heartbeat then ScanStoreUnusedLoops(rs.Heartbeat) end
+    elseif #CPU.StoreDisabledLoops > 0 then
+        local paused = CPU.StoreDisabledLoops
+        for i = 1, #paused do
+            local c = paused[i]
+            if c and c.Connected ~= false and type(c.Enable) == "function" then
+                pcall(c.Enable, c)
+            end
+        end
+        tclear(paused)
+    end
+end
+
 function CPU.SyncVisualLoops()
     if Config.CPUSaver == false or Config.MuteVisualRemotes == false or Config.DisableVisualLoops == false or CPU.Want3D() then
         return false
@@ -1363,6 +1483,7 @@ function CPU.SyncVisualLoops()
         if rs.Stepped then ScanVisualLoopSignal(rs.Stepped, CPU.CheckedLoopFns, VISUAL_LOOP_MARKERS, false) end
         if rs.Heartbeat then ScanVisualLoopSignal(rs.Heartbeat, CPU.CheckedHbFns, HEARTBEAT_VISUAL_MARKERS, false) end
     end
+    SyncStoreUnusedLoops(rs)
     local unbound = SyncBindRenderSteps(rs)
     local pausedActors = SyncParallelActors(rs)
     return (CPU.DisabledLoopCount > before) or unbound or pausedActors
@@ -1587,6 +1708,8 @@ local function DestroyStripItem(inst)
     end
 end
 
+local LEAF_SCAN_FOLDERS = { "PetsHidden", "Plots", "CustomEggs", "InfinityEggs", "RenderedEggs" }
+
 local function RunStripPass()
     local queue = CPU.StripQueue
     table.clear(queue)
@@ -1599,7 +1722,9 @@ local function RunStripPass()
         for i = 1, #THINGS_STATIC do
             QueueChildren(queue, things:FindFirstChild(THINGS_STATIC[i]), AlwaysTrue)
         end
-        QueueLeafVfx(queue, things:FindFirstChild("PetsHidden"), false)
+        for i = 1, #LEAF_SCAN_FOLDERS do
+            QueueLeafVfx(queue, things:FindFirstChild(LEAF_SCAN_FOLDERS[i]), false)
+        end
         local instCont = things:FindFirstChild("__INSTANCE_CONTAINER")
         local activeInst = instCont and instCont:FindFirstChild("Active")
         local msModel = activeInst and activeInst:FindFirstChild("MysteryStore")
@@ -2021,7 +2146,8 @@ function CPU.Step()
         fxHooked = SyncGameFxHooks()
     end
     local muted = CPU.SyncMutes(false)
-    if (now - CPU.LastLoopSyncAt) >= 15 then
+    local inStoreNow = (DK2.Squishy ~= nil and DK2.Squishy.InStore == true)
+    if (now - CPU.LastLoopSyncAt) >= 15 or CPU.LastLoopInStore ~= inStoreNow then
         muted = CPU.SyncVisualLoops() or muted
     end
     local stripped = CPU.StepStrip()
@@ -2046,6 +2172,9 @@ DK2.OnTeardown(function(reason)
     CPU.DisabledActorCount = 0
     CPU.SoundPurged = 0
     CPU.ZombieSoundsPurged = false
+    CPU.LastLoopInStore = nil
+    tclear(CPU.StoreDisabledLoops)
+    tclear(CPU.CheckedStoreLoopFns)
     tclear(CPU.StripQueued)
     tclear(CPU.MutedRemotes)
     tclear(CPU.ExtraMutes)
@@ -2165,7 +2294,7 @@ local function TryRequire(inst)
     if not inst then return nil end
     local ok, mod = pcall(require, inst)
     if ok and mod ~= nil then return mod end
-    local okGame, gameMod = DK2.CallAsGame(require, inst)
+    local okGame, gameMod = DK2.CallAsGame1(require, inst)
     if okGame and gameMod ~= nil then return gameMod end
     return nil
 end
@@ -2535,7 +2664,7 @@ function DK2.SafeTeleport(target, settleSec, skipStream)
     local curPos = (hrp.CFrame and hrp.CFrame.Position) or hrp.Position
     if not skipStream and curPos and (DK2.HorizontalDist(curPos, pos) > 30 or math.abs(curPos.Y - pos.Y) > 25) then
         didStream = true
-        Net.Fire("RequestStreaming", pos)
+        Net.Fire1("RequestStreaming", pos)
         local lp = DK2.LP
         if lp and type(lp.RequestStreamAroundAsync) == "function" then
             DK2.CallAsGame(lp.RequestStreamAroundAsync, lp, pos, 5)
@@ -2588,7 +2717,7 @@ function DK2.ListCustomEggs(filterPrefix, includeUnready)
     local out = DK2.Buf("custom_eggs")
     local cec = DK2.Mod("CustomEggsCmds")
     if not cec or type(cec.All) ~= "function" then return out end
-    local okAll, all = DK2.CallAsGame(cec.All)
+    local okAll, all = DK2.CallAsGame0(cec.All)
     if not okAll or type(all) ~= "table" then return out end
 
     local needle = (type(filterPrefix) == "string" and filterPrefix ~= "") and string.lower(filterPrefix) or nil
@@ -2624,12 +2753,12 @@ function DK2.ResolveCustomEggPriceAndMax(dir)
     local price, maxHatch = 0, 1
     local calc = DK2.Mod("CalcEggPricePlayer")
     if type(calc) == "function" and dir ~= nil then
-        local okP, p = DK2.CallAsGame(calc, dir)
+        local okP, p = DK2.CallAsGame1(calc, dir)
         if okP and type(p) == "number" and p >= 0 then price = p end
     end
     local ec = DK2.Mod("EggCmds")
     if ec and type(ec.GetMaxHatch) == "function" then
-        local okM, m = DK2.CallAsGame(ec.GetMaxHatch, dir)
+        local okM, m = DK2.CallAsGame1(ec.GetMaxHatch, dir)
         if okM and type(m) == "number" and m >= 1 then maxHatch = math.floor(m) end
     end
     return price, maxHatch
@@ -2832,6 +2961,7 @@ local SQ = {
     AreaTag = nil,
     AreaSuffix = nil,
     Level = 1,
+    LevelPlotId = nil,
     Coins = 0,
     NextEnterAt = 0,
     NextWorldTpAt = 0,
@@ -2902,6 +3032,7 @@ local SQ = {
     BoxesRev = 0,
     Booth = { maxSlots = 6, occupied = 0, free = 6, tier = { 0, 0, 0, 0, 0 }, slotTier = {} },
     BoothMaxSlots = 6,
+    BoothSlotsMaxed = false,
     BoothMaxAt = -1e9,
     LockMapAt = -1e9,
 
@@ -2915,6 +3046,8 @@ local SQ = {
     UpgradeIds = {},
     UpgradeCapKeys = {},
     UpgradeMaxTiers = {},
+    UpgradeMaxed = {},
+    UpgradeMaxedRev = -1,
     UpgradePriceFn = nil,
     UpgradePriceRev = -1,
     UpgradePriceLevel = -1,
@@ -2924,6 +3057,17 @@ local SQ = {
     UpgradeMaxUntil = 0,
     UpgradeMinPrice = 0,
     UpgradeReprobeAt = 0,
+    UpgOffer = {
+        unmaxed = false,
+        hasMin = false,
+        minPrice = 0,
+        hasHold = false,
+        holdFloor = 0,
+        bestId = nil,
+        bestPrice = 0,
+        bestTier = 0,
+        bestTrack = nil,
+    },
     BoostCd = {},
     FeatCache = {},
     FeatMsMod = nil,
@@ -2999,10 +3143,16 @@ local function IsInStore()
 end
 SQ.IsInStore = IsInStore
 
-local function CallMethod(obj, method, ...)
+local function Call0(obj, method)
     local fn = obj and obj[method]
     if type(fn) ~= "function" then return false, nil end
-    return pcall(fn, obj, ...)
+    return pcall(fn, obj)
+end
+
+local function Call1(obj, method, a1)
+    local fn = obj and obj[method]
+    if type(fn) ~= "function" then return false, nil end
+    return pcall(fn, obj, a1)
 end
 
 local function GetLocalPlot()
@@ -3010,28 +3160,38 @@ local function GetLocalPlot()
     if not cp or type(cp.GetLocal) ~= "function" then return nil, nil end
     local ok, plot = pcall(cp.GetLocal, SQ.INSTANCE_ID)
     if not ok or not plot then return nil, nil end
-    local okD, destroyed = CallMethod(plot, "IsDestroyed")
+    local okD, destroyed = Call0(plot, "IsDestroyed")
     if okD and destroyed == true then return nil, nil end
-    local okM, model = CallMethod(plot, "GetModel")
+    local okM, model = Call0(plot, "GetModel")
     if not okM or not model then return nil, nil end
     return plot, model
 end
 
 local function GetPlotId(plot)
-    local ok, id = CallMethod(plot, "GetId")
+    local ok, id = Call0(plot, "GetId")
     if ok and id ~= nil then return id end
     return plot and plot.Id
 end
 
 local function ReadStoreLevel(plot)
-    local okS, raw = CallMethod(plot, "Save", "Level")
+    if SQ.Level >= SQ.MAX_LEVEL and SQ.LevelPlotId ~= nil and SQ.LevelPlotId == SQ.PlotId then
+        return SQ.Level
+    end
+    local okS, raw = Call1(plot, "Save", "Level")
     raw = okS and raw or nil
+    local lvl = nil
     local btn = DK2.Mod("MSButtons")
     if btn and type(btn.Level) == "function" then
-        local ok, lvl = pcall(btn.Level, raw)
-        if ok and type(lvl) == "number" then return lvl end
+        local ok, resLvl = pcall(btn.Level, raw)
+        if ok and type(resLvl) == "number" then lvl = resLvl end
     end
-    return math.clamp(math.floor(tonumber(raw) or 1), 1, SQ.MAX_LEVEL)
+    if lvl == nil then
+        lvl = math.clamp(math.floor(tonumber(raw) or 1), 1, SQ.MAX_LEVEL)
+    end
+    if lvl >= SQ.MAX_LEVEL and SQ.PlotId ~= nil then
+        SQ.LevelPlotId = SQ.PlotId
+    end
+    return lvl
 end
 
 local function NextLevelPrice(nextLvl)
@@ -3043,18 +3203,13 @@ local function NextLevelPrice(nextLvl)
     return SQ.LEVEL_PRICES[nextLvl]
 end
 
-local function PlotInvoke(plot, name, ...)
-    local key = PLOT_KEYS[name] or name
-    if not Net.Allowed(key) then return false, "backoff" end
-    local fn = plot and plot.Invoke
-    if type(fn) ~= "function" then return false, "no_plot" end
-    local ok, res, err = pcall(fn, plot, name, ...)
+local function FinishPlotInvoke(name, key, ok, res, err)
     if ok and res == true then
         Net.ReportOk(key)
         return true, res
     end
     if ok and res == false and name == "BX_Recall" and type(err) == "string" then
-        local es = string.lower(err)
+        local es = string.lower(tostring(err))
         if string.find(es, "buying", 1, true) or string.find(es, "brows", 1, true)
             or string.find(es, "customer", 1, true) or string.find(es, "unknown", 1, true)
             or string.find(es, "empty", 1, true) or string.find(es, "fast", 1, true)
@@ -3066,6 +3221,24 @@ local function PlotInvoke(plot, name, ...)
     end
     Net.ReportFail(key)
     return false, err or res
+end
+
+local function PlotInvoke1(plot, name, a1)
+    local key = PLOT_KEYS[name] or name
+    if not Net.Allowed(key) then return false, "backoff" end
+    local fn = plot and plot.Invoke
+    if type(fn) ~= "function" then return false, "no_plot" end
+    local ok, res, err = pcall(fn, plot, name, a1)
+    return FinishPlotInvoke(name, key, ok, res, err)
+end
+
+local function PlotInvoke2(plot, name, a1, a2)
+    local key = PLOT_KEYS[name] or name
+    if not Net.Allowed(key) then return false, "backoff" end
+    local fn = plot and plot.Invoke
+    if type(fn) ~= "function" then return false, "no_plot" end
+    local ok, res, err = pcall(fn, plot, name, a1, a2)
+    return FinishPlotInvoke(name, key, ok, res, err)
 end
 
 local function MSFeature(name)
@@ -3387,10 +3560,32 @@ local function LoadCachedWorldServers(placeId, wallNow)
     return pool
 end
 
+local function ReadBridgePeerHb(dirPath, myUid, myJob, myPlace, wallNow, livePlayers, peerJobs, sameServer)
+    local hb = ReadJsonFile(dirPath .. "/heartbeat.json")
+    if not hb then return false end
+    local peerUid = tostring(hb.user_id or "")
+    local peerJob = tostring(hb.job_id or "")
+    local peerPlace = tonumber(hb.place_id) or 0
+    local peerTs = tonumber(hb.ts) or 0
+    if peerUid ~= "" and peerUid ~= myUid and peerJob ~= "" then
+        if math.abs(wallNow - peerTs) <= 60 then
+            peerJobs[peerJob] = true
+        end
+        if livePlayers[peerUid] then
+            if hb.teleporting == true and math.abs(wallNow - (tonumber(hb.teleport_ts) or 0)) <= 20
+                and peerPlace == myPlace and peerJob == myJob then
+                return true
+            end
+            table.insert(sameServer, { uid = peerUid, num = tonumber(peerUid) or 0 })
+        end
+    end
+    return false
+end
+
 local function ScanBridgePeers(myUid, myJob, myPlace, wallNow)
     local dirs = DK2.FS and DK2.FS.ListFiles("oc_bridge")
     if not dirs then
-        return nil, nil, false
+        return nil, nil, false, nil, nil
     end
     local livePlayers = DK2.Buf("sq_live_plrs")
     local pls = Svc.Players
@@ -3407,32 +3602,25 @@ local function ScanBridgePeers(myUid, myJob, myPlace, wallNow)
         end
     end
 
-    local peerJobs, sameServer = DK2.Buf("sq_peer_jobs"), DK2.Buf("sq_same_srv")
+    local peerJobs, sameServer, restDirs = DK2.Buf("sq_peer_jobs"), DK2.Buf("sq_same_srv"), DK2.Buf("sq_rest_dirs")
     sameServer[1] = { uid = myUid, num = tonumber(myUid) or 0 }
     local peerLeaving = false
-    for _, dirPath in ipairs(dirs) do
-        local hb = ReadJsonFile(tostring(dirPath) .. "/heartbeat.json")
-        if hb then
-            local peerUid = tostring(hb.user_id or "")
-            local peerJob = tostring(hb.job_id or "")
-            local peerPlace = tonumber(hb.place_id) or 0
-            local peerTs = tonumber(hb.ts) or 0
-            if peerUid ~= "" and peerUid ~= myUid and peerJob ~= "" then
-                if math.abs(wallNow - peerTs) <= 60 then
-                    peerJobs[peerJob] = true
-                end
-                if livePlayers[peerUid] then
-                    if hb.teleporting == true and math.abs(wallNow - (tonumber(hb.teleport_ts) or 0)) <= 20
-                        and peerPlace == myPlace and peerJob == myJob then
+    for _, rawEntry in ipairs(dirs) do
+        local dirPath = string.gsub(tostring(rawEntry), "[/\\]+$", "")
+        if string.sub(dirPath, -5) ~= ".json" then
+            local dirUid = string.match(dirPath, "([^/\\]+)$")
+            if dirUid and dirUid ~= "" and dirUid ~= myUid then
+                if livePlayers[dirUid] or not tonumber(dirUid) then
+                    if ReadBridgePeerHb(dirPath, myUid, myJob, myPlace, wallNow, livePlayers, peerJobs, sameServer) then
                         peerLeaving = true
-                    else
-                        table.insert(sameServer, { uid = peerUid, num = tonumber(peerUid) or 0 })
                     end
+                else
+                    restDirs[#restDirs + 1] = dirPath
                 end
             end
         end
     end
-    return peerJobs, sameServer, peerLeaving
+    return peerJobs, sameServer, peerLeaving, restDirs, livePlayers
 end
 
 local EMPTY_SRV_CACHE = table.freeze({ ts = 0, servers = table.freeze({}) })
@@ -3587,7 +3775,7 @@ local function StepUniqueServer(now)
     if myUid == "" or myJob == "" or not (DK2.FS and DK2.FS.CanList()) then return false end
 
     local wallNow = os.time()
-    local peerJobs, sameServer, peerLeaving = ScanBridgePeers(myUid, myJob, curPlace, wallNow)
+    local peerJobs, sameServer, peerLeaving, restDirs, livePlayers = ScanBridgePeers(myUid, myJob, curPlace, wallNow)
     if not sameServer then return false end
     if #sameServer <= 1 then
         if peerLeaving then
@@ -3629,6 +3817,11 @@ local function StepUniqueServer(now)
 
     local ts = Svc.TeleportService
     if not ts or not DK2.LP then return false end
+    if restDirs and #restDirs > 0 then
+        for i = 1, #restDirs do
+            ReadBridgePeerHb(restDirs[i], myUid, myJob, curPlace, wallNow, livePlayers, peerJobs, sameServer)
+        end
+    end
 
     SQ.UniqueHopUntil = now + 28
     SQ.NextServerCheckAt = now + 28
@@ -3731,7 +3924,7 @@ local function StepEnsureStore()
     if type(ic.HeldModel) == "function" then
         local okH, held = pcall(ic.HeldModel, SQ.INSTANCE_ID)
         if not (okH and held ~= nil) then
-            Net.Fire("Instancing_PrepareEnter", SQ.INSTANCE_ID)
+            Net.Fire1("Instancing_PrepareEnter", SQ.INSTANCE_ID)
         end
     end
     local okE, res, err = pcall(ic.Enter, SQ.INSTANCE_ID, true)
@@ -4401,7 +4594,7 @@ local TIER_KEYS = { "1", "2", "3", "4", "5" }
 local function ReadBooth(plot)
     local booth = SQ.Booth
     local now = clock()
-    if (now - SQ.BoothMaxAt) >= 15 then
+    if not SQ.BoothSlotsMaxed and (now - SQ.BoothMaxAt) >= 15 then
         SQ.BoothMaxAt = now
         local power = 0
         local upgUtil = DK2.Mod("MSUpgradesUtil")
@@ -4410,6 +4603,9 @@ local function ReadBooth(plot)
             if ok and type(p) == "number" then power = p end
         end
         SQ.BoothMaxSlots = mclamp(6 + mfloor(power), 6, 12)
+        if SQ.BoothMaxSlots >= 12 then
+            SQ.BoothSlotsMaxed = true
+        end
     end
     booth.maxSlots = SQ.BoothMaxSlots
     local raw = nil
@@ -4419,7 +4615,7 @@ local function ReadBooth(plot)
         if ok and type(b) == "table" then raw = b end
     end
     if not raw then
-        local okS, b2 = CallMethod(plot, "Save", "Booth")
+        local okS, b2 = Call1(plot, "Save", "Booth")
         if okS and type(b2) == "table" then raw = b2 end
     end
     local tiers = booth.tier
@@ -4451,7 +4647,7 @@ local function ReadLockMap()
     if ms and type(ms.Instance) == "function" then
         local ok, inst = pcall(ms.Instance)
         if ok and inst then
-            local okV, tbl = CallMethod(inst, "GetSavedValue", "BoxLocks")
+            local okV, tbl = Call1(inst, "GetSavedValue", "BoxLocks")
             if okV and type(tbl) == "table" then return tbl end
         end
     end
@@ -4535,7 +4731,7 @@ local function StepCombine(plot)
             local rec = stacks[s]
             local n = math.min(sets, math.floor(rec.amount / SQ.COMBINE_RATIO), 1000)
             if n >= 1 then
-                local ok = PlotInvoke(plot, "BX_Merge", rec.uid, n)
+                local ok = PlotInvoke2(plot, "BX_Merge", rec.uid, n)
                 merges = merges + 1
                 if not ok then break end
                 rec.amount = rec.amount - n * SQ.COMBINE_RATIO
@@ -4599,7 +4795,7 @@ local function StepLocks(plot, lockMap)
             wantLock = not needNow
         end
         if IsTierLocked(lockMap, tier) ~= wantLock then
-            local ok, err = PlotInvoke(plot, "BX_Hold", tier, wantLock)
+            local ok, err = PlotInvoke2(plot, "BX_Hold", tier, wantLock)
             if ok then
                 if type(lockMap) == "table" then
                     lockMap[tostring(tier)] = wantLock
@@ -4631,12 +4827,18 @@ local function ApplyBxhStockSchedule(totals, booth, lockMap, needsShelf, hasOrde
         or (totals[4] >= k4 + SQ.COMBINE_RATIO)
     local hasBox5Ready = (totals[5] > 0) and (booth.free >= 2) and not IsTierLocked(lockMap, 5)
     local hasExcessBox4 = (totals[4] > k4) and (booth.free >= 2) and not IsTierLocked(lockMap, 4)
+    local wantShelfVip4 = (totals[4] >= 1) and (booth.tier[4] < 2) and (booth.free >= 2) and not IsTierLocked(lockMap, 4)
+    local hasSurplusFloor = (not hasMergePending) and (booth.tier[5] == 0) and (booth.free >= 4)
+        and (booth.occupied < math.min(6, booth.maxSlots - 2))
+        and (totals[4] >= 1 or (totals[3] > k3 and not IsTierLocked(lockMap, 3))
+            or (totals[2] >= 1 and not IsTierLocked(lockMap, 2)) or totals[1] >= 1)
     local boothStarved = (booth.occupied <= 3 and (totals[5] > 0 or totals[4] > 0 or not hasMergePending))
         or (needsShelf and booth.occupied <= 5)
-    if hasMergePending and not hasOrderNeed and not forced and not (hasBox5Ready or boothStarved) then
+    if hasMergePending and not hasOrderNeed and not forced and not (hasBox5Ready or boothStarved or wantShelfVip4) then
         return
     end
-    local urgentDemand = needsShelf or hasOrderNeed or hasBox5Ready or hasExcessBox4 or (booth.occupied <= 2) or forced
+    local urgentDemand = needsShelf or hasOrderNeed or hasBox5Ready or hasExcessBox4
+        or wantShelfVip4 or hasSurplusFloor or (booth.occupied <= 2) or forced
     local hasPassiveLow = (not hasMergePending) and (booth.tier[4] + booth.tier[5] == 0)
         and booth.occupied <= 3 and now >= (SQ.NextPassiveStockAt or 0)
     if not (urgentDemand or hasPassiveLow) then
@@ -4752,7 +4954,7 @@ local function StepLevelUp(plot)
     local price = NextLevelPrice(nextLvl)
     if not price or SQ.Coins < price then return false end
     SQ.Timers.LevelUp = now + 1.5
-    local ok, err = PlotInvoke(plot, "GL_Ascend", nextLvl)
+    local ok, err = PlotInvoke1(plot, "GL_Ascend", nextLvl)
     if ok then
         SQ.Level = nextLvl
         SQ.Timers.Upgrades = 0
@@ -4797,6 +4999,7 @@ local function ScoreUpgradeTrack(track, cur, price, strategy, bxhGoal)
 end
 
 local function ResolveTrackOffer(types, cmds, track, upgIds, upgMaxes, capKeys, caps, now)
+    if SQ.UpgradeMaxed[track] then return false end
     local upgId = upgIds[track]
     if upgId == nil then
         local okId, resId = pcall(types.Id, track)
@@ -4815,7 +5018,10 @@ local function ResolveTrackOffer(types, cmds, track, upgIds, upgMaxes, capKeys, 
         local okT, t = pcall(cmds.GetTier, upgId)
         if okT and type(t) == "number" then cur = t end
     end
-    if cur >= effMax then return false end
+    if cur >= effMax then
+        SQ.UpgradeMaxed[track] = true
+        return false
+    end
     if now < (SQ.UpgradeFailUntil[upgId] or 0) then return true end
     local priceTier = SQ.UpgradePriceTier
     local price = (priceTier[upgId] == cur) and SQ.UpgradePriceVal[upgId] or nil
@@ -4829,17 +5035,21 @@ local function ResolveTrackOffer(types, cmds, track, upgIds, upgMaxes, capKeys, 
     return true, upgId, cur, price
 end
 
-local function CommitUpgradeDecision(cmds, coins, rev, now, anyUnmaxed, minTrackPrice, holdFloor, bestId, bestPrice, bestTier, bestTrack)
+local function CommitUpgradeDecision(cmds, coins, rev, now, offer)
+    local bestId = offer.bestId
     if not bestId then
-        if not anyUnmaxed then
-            SQ.UpgradeMaxRev, SQ.UpgradeMaxUntil, SQ.UpgradeMinPrice = rev, now + 20, 0
-        elseif minTrackPrice and minTrackPrice > coins then
-            SQ.UpgradeMinPrice, SQ.UpgradeReprobeAt = minTrackPrice, now + 20
-        elseif holdFloor and holdFloor > coins then
-            SQ.UpgradeMinPrice, SQ.UpgradeReprobeAt = holdFloor, now + 20
+        if not offer.unmaxed then
+            SQ.UpgradeMaxRev, SQ.UpgradeMaxUntil, SQ.UpgradeMinPrice = rev, now + 1e9, 0
+        elseif offer.hasMin and offer.minPrice > coins then
+            SQ.UpgradeMinPrice, SQ.UpgradeReprobeAt = offer.minPrice, now + 20
+        elseif offer.hasHold and offer.holdFloor > coins then
+            SQ.UpgradeMinPrice, SQ.UpgradeReprobeAt = offer.holdFloor, now + 20
         end
         return false
     end
+    local bestPrice = offer.bestPrice
+    local bestTier = offer.bestTier
+    local bestTrack = offer.bestTrack
     local ok, res, err = pcall(cmds.Purchase, bestId)
     if ok and res == true then
         SQ.Coins = mmax(0, coins - bestPrice)
@@ -4855,8 +5065,11 @@ local function CommitUpgradeDecision(cmds, coins, rev, now, anyUnmaxed, minTrack
     return false
 end
 
-local function PickBestUpgradeOffer(types, cmds, tracks, coins, nextPrice, now, rev)
-    local priceFn = types.Price
+local function SyncUpgradePriceCache(priceFn, rev)
+    if SQ.UpgradeMaxedRev ~= rev or SQ.UpgradePriceLevel ~= SQ.Level then
+        table.clear(SQ.UpgradeMaxed)
+        SQ.UpgradeMaxedRev = rev
+    end
     if SQ.UpgradePriceFn ~= priceFn or SQ.UpgradePriceRev ~= rev or SQ.UpgradePriceLevel ~= SQ.Level or next(SQ.UpgradeMaxTiers) == nil then
         table.clear(SQ.UpgradePriceTier)
         table.clear(SQ.UpgradePriceVal)
@@ -4864,28 +5077,49 @@ local function PickBestUpgradeOffer(types, cmds, tracks, coins, nextPrice, now, 
         SQ.UpgradePriceRev = rev
         SQ.UpgradePriceLevel = SQ.Level
     end
+end
+
+local function PickBestUpgradeOffer(types, cmds, tracks, coins, nextPrice, now, rev, offer)
+    SyncUpgradePriceCache(types.Price, rev)
     local strategy = tostring(Config.SquishyUpgradeStrategy or "balanced")
     local bxhGoal = DK2.IsBxhGoal()
-    local bestId, bestPrice, bestScore, bestTier, bestTrack = nil, 0, -1, 0, nil
-    local anyUnmaxed, minTrackPrice, holdFloor = false, nil, nil
+    local bestScore = -1
+    offer.unmaxed = false
+    offer.hasMin = false
+    offer.minPrice = 0
+    offer.hasHold = false
+    offer.holdFloor = 0
+    offer.bestId = nil
+    offer.bestPrice = 0
+    offer.bestTier = 0
+    offer.bestTrack = nil
     local upgIds, upgMaxes, capKeys, caps = SQ.UpgradeIds, SQ.UpgradeMaxTiers, SQ.UpgradeCapKeys, Config.UpgradeMaxTiers
     for i = 1, #tracks do
         local track = tracks[i]
         local unmaxed, upgId, cur, price = ResolveTrackOffer(types, cmds, track, upgIds, upgMaxes, capKeys, caps, now)
-        if unmaxed then anyUnmaxed = true end
+        if unmaxed then offer.unmaxed = true end
         if upgId == nil or price == nil or cur == nil then continue end
-        if minTrackPrice == nil or price < minTrackPrice then minTrackPrice = price end
+        if not offer.hasMin or price < offer.minPrice then
+            offer.hasMin = true
+            offer.minPrice = price
+        end
         if price > coins then continue end
         if nextPrice ~= nil and nextPrice <= price * 1.5 and coins < nextPrice then
-            if holdFloor == nil or nextPrice < holdFloor then holdFloor = nextPrice end
+            if not offer.hasHold or nextPrice < offer.holdFloor then
+                offer.hasHold = true
+                offer.holdFloor = nextPrice
+            end
             continue
         end
         local score = ScoreUpgradeTrack(track, cur, price, strategy, bxhGoal)
         if score > bestScore then
-            bestScore, bestId, bestPrice, bestTier, bestTrack = score, upgId, price, cur, track
+            bestScore = score
+            offer.bestId = upgId
+            offer.bestPrice = price
+            offer.bestTier = cur
+            offer.bestTrack = track
         end
     end
-    return anyUnmaxed, minTrackPrice, holdFloor, bestId, bestPrice, bestTier, bestTrack
 end
 
 local function StepUpgrades()
@@ -4908,9 +5142,9 @@ local function StepUpgrades()
     local coins = SQ.Coins
     local nextPrice = (Config.SquishyAutoLevelUp ~= false and SQ.Level < SQ.MAX_LEVEL) and NextLevelPrice(SQ.Level + 1) or nil
     local tracks = (type(types.TRACKS) == "table") and types.TRACKS or SQ.UPGRADE_TRACKS
-    local anyUnmaxed, minTrackPrice, holdFloor, bestId, bestPrice, bestTier, bestTrack =
-        PickBestUpgradeOffer(types, cmds, tracks, coins, nextPrice, now, rev)
-    return CommitUpgradeDecision(cmds, coins, rev, now, anyUnmaxed, minTrackPrice, holdFloor, bestId, bestPrice, bestTier, bestTrack)
+    local offer = SQ.UpgOffer
+    PickBestUpgradeOffer(types, cmds, tracks, coins, nextPrice, now, rev, offer)
+    return CommitUpgradeDecision(cmds, coins, rev, now, offer)
 end
 
 --------------------------------------------------------------------------------
@@ -4949,6 +5183,7 @@ local function StepBoosts()
         return false
     end
     local used = false
+    local allowTiers = Config.BoostAllowTiers
     local allow = Config.BoostAllowSet
     local stackAll = Config.SquishyStackAllBoosts == true
     local bufferSec = math.max(30, tonumber(Config.SquishyBoostBufferSec) or 1800)
@@ -4957,12 +5192,17 @@ local function StepBoosts()
             local okI2, id2 = pcall(mb.Id, axis, 2)
             local okI1, id1 = pcall(mb.Id, axis, 1)
             local item = mb.ITEMS[axis]
-            if okI2 and okI1 and type(item) == "string" and (not allow or allow[item]) then
+            local allowRule = allowTiers and allowTiers[item]
+            local itemEnabled = (allowTiers == nil and (not allow or allow[item]))
+                or (allowTiers ~= nil and allowRule ~= nil and (allowRule[1] or allowRule[2]))
+            if okI2 and okI1 and type(item) == "string" and itemEnabled then
+                local allowT1 = (allowRule == nil) or (allowRule[1] == true)
+                local allowT2 = (allowRule == nil) or (allowRule[2] == true)
                 local t2 = BoostTimer(bc, id2)
                 local t1 = BoostTimer(bc, id1)
-                local uid2 = (t2 < bufferSec) and FindConsumableUid(item, 2) or nil
+                local uid2 = (allowT2 and t2 < bufferSec) and FindConsumableUid(item, 2) or nil
                 -- Boosts_PauseLowerTiers pauses Tier 1 while Tier 2 runs, so only pop Tier 1 when Tier 2 is absent/empty (unless stackAll).
-                local uid1 = (t1 < bufferSec and (stackAll or (not uid2 and t2 <= 30))) and FindConsumableUid(item, 1) or nil
+                local uid1 = (allowT1 and t1 < bufferSec and (stackAll or (not uid2 and t2 <= 30))) and FindConsumableUid(item, 1) or nil
                 if uid2 then
                     SQ.BoostCd[axis] = now
                     local ok2, res2 = Net.Invoke("Consumables_Consume", uid2, 1)
@@ -5020,9 +5260,9 @@ local function StepGifts()
     local okL, list = pcall(FindGifts, items)
     if not okL or type(list) ~= "table" then return false end
     for _, gift in ipairs(list) do
-        local okLk, locked = CallMethod(gift, "IsLocked")
+        local okLk, locked = Call0(gift, "IsLocked")
         if not (okLk and locked == true) then
-            local okA, amt = CallMethod(gift, "GetAmount")
+            local okA, amt = Call0(gift, "GetAmount")
             amt = (okA and type(amt) == "number") and math.floor(amt) or 1
             if amt >= 1 then
                 local qty = math.clamp(amt, 1, 8)
@@ -5549,7 +5789,7 @@ function ECO.StepRecall(plot, model, lockMap)
         attempts = attempts + 1
         local bestSlot = PickRecallSlot(plot, booth, cap, skipMap, tNow)
         if not bestSlot then break end
-        local ok, err = PlotInvoke(plot, "BX_Recall", bestSlot)
+        local ok, err = PlotInvoke1(plot, "BX_Recall", bestSlot)
         if not ok then
             if ClassifyRecallFailure(skipMap, bestSlot, tNow, err) then break end
             continue
@@ -5671,7 +5911,7 @@ local function ReadPlaced(plot, out)
         end
     end
     if next(out) == nil then
-        local okS, raw = CallMethod(plot, "Save", "Plinths")
+        local okS, raw = Call1(plot, "Save", "Plinths")
         if okS and type(raw) == "table" then
             for k, v in pairs(raw) do
                 local idx = tonumber(k)
@@ -5891,7 +6131,7 @@ function ECO.StepEquipDecor(plot)
         if placed[slot] == nil then
             local item = items[idx]
             ops = ops + 1
-            local ok, err = PlotInvoke(plot, "DP_Arrange", slot, item.id)
+            local ok, err = PlotInvoke2(plot, "DP_Arrange", slot, item.id)
             if not ok then
                 DK2.LogThrottled("sq_decor_" .. slot, 30, "WARN", "Decor place on plinth %d failed: %s", slot, tostring(err))
                 break
@@ -5910,11 +6150,11 @@ function ECO.StepEquipDecor(plot)
         local old = placed[minSlot]
         if old ~= nil then
             ops = ops + 1
-            if not PlotInvoke(plot, "DP_Arrange", minSlot, nil) then break end
+            if not PlotInvoke2(plot, "DP_Arrange", minSlot, nil) then break end
             placed[minSlot] = nil
         end
         ops = ops + 1
-        if not PlotInvoke(plot, "DP_Arrange", minSlot, best.id) then break end
+        if not PlotInvoke2(plot, "DP_Arrange", minSlot, best.id) then break end
         placed[minSlot] = best.id
         idx = idx + 1
         changed = true
@@ -6074,6 +6314,8 @@ function SQ.StepMedium()
             SQ.AreaSuffix = "_" .. tostring(plotId)
             SQ.TargetsAt = -1e9
             SQ.BoothMaxAt = -1e9
+            SQ.LevelPlotId = nil
+            SQ.BoothSlotsMaxed = false
             table.clear(SQ.RecallSkipUntil)
         end
         SQ.Plot = plot
@@ -6188,9 +6430,15 @@ DK2.OnTeardown(function()
     table.clear(SQ.UpgradeCapKeys)
     table.clear(SQ.UpgradePriceTier)
     table.clear(SQ.UpgradePriceVal)
+    table.clear(SQ.UpgradeMaxed)
+    SQ.UpgradeMaxedRev = -1
+    SQ.UpgOffer.bestId = nil
+    SQ.UpgOffer.bestTrack = nil
     table.clear(SQ.FeatCache)
     SQ.FeatMsMod = nil
     SQ.BoothMaxAt = -1e9
+    SQ.LevelPlotId = nil
+    SQ.BoothSlotsMaxed = false
     SQ.LastDispatchAt = 0
     local pp = DK2.Mod("PlayerPet")
     if pp and type(pp.GetByPlayer) == "function" then
@@ -6246,6 +6494,8 @@ local CC = {
     PendingPotion = {},
 
     GiftsNextAt = 0,
+    GiftsDone = false,
+    GiftsLastPlaytime = -1,
     GiftFailUntil = {},
     PackNextAt = 0,
     PackFailUntil = {},
@@ -6271,6 +6521,7 @@ local CC = {
 
     RankNextAt = 0,
     RankFailUntil = 0,
+    RankDoneSig = "",
     FlagNextAt = 0,
     FlagBlockedUntil = {},
     SprinkNextAt = 0,
@@ -6327,9 +6578,9 @@ end
 local function CraftCost(spec)
     local m = DK2.Mod("MasteryCmds")
     if m and type(m.HasPerk) == "function" and type(m.GetPerkPower) == "function" then
-        local okH, has = DK2.CallAsGame(m.HasPerk, "Pets", spec.perk)
+        local okH, has = DK2.CallAsGame2(m.HasPerk, "Pets", spec.perk)
         if okH and has then
-            local okP, power = DK2.CallAsGame(m.GetPerkPower, "Pets", spec.perk)
+            local okP, power = DK2.CallAsGame2(m.GetPerkPower, "Pets", spec.perk)
             if okP and type(power) == "number" then
                 return math.max(1, 10 - math.floor(power))
             end
@@ -6639,7 +6890,7 @@ function CC.StepFruits()
 
     local target = math.clamp(math.floor(tonumber(Config.FruitTargetStack) or 20), 1, 30)
     if type(fc.ComputeFruitQueueLimit) == "function" then
-        local okL, lim = DK2.CallAsGame(fc.ComputeFruitQueueLimit)
+        local okL, lim = DK2.CallAsGame0(fc.ComputeFruitQueueLimit)
         if okL and type(lim) == "number" and lim >= 1 then target = math.min(target, math.floor(lim)) end
     end
     local minMissing = math.max(1, math.floor(tonumber(Config.FruitMinMissing) or 4))
@@ -6727,7 +6978,7 @@ local function TryConsumeBestPotion(potCmds, active, potId, bestUid, bestTier, b
         local okC, resC = pcall(potCmds.Consume, bestUid)
         used = okC and resC ~= false
     else
-        used = Net.Fire("Potions: Consume", bestUid)
+        used = Net.Fire1("Potions: Consume", bestUid)
     end
     CC.PotionCooldown[potId] = clock() + (used and 30 or 90)
     if not used then
@@ -6811,11 +7062,23 @@ end
 --------------------------------------------------------------------------------
 local function StepFreeGifts(now)
     if Config.AutoFreeGifts == false or now < CC.GiftsNextAt then return false end
-    CC.GiftsNextAt = now + 20
     local save = DK2.SaveGet(false)
     local directory = DK2.Mod("Directory")
     local gifts = directory and directory.FreeGifts
-    if not save or type(gifts) ~= "table" then return false end
+    if not save or type(gifts) ~= "table" then
+        CC.GiftsNextAt = now + 20
+        return false
+    end
+    local playtime = (tonumber(save.FreeGiftsTime) or 0) + math.max(0, os.time() - DK2.StartTime)
+    if playtime < CC.GiftsLastPlaytime then
+        CC.GiftsDone = false
+    end
+    CC.GiftsLastPlaytime = playtime
+    if CC.GiftsDone then
+        CC.GiftsNextAt = now + 180
+        return false
+    end
+    CC.GiftsNextAt = now + 20
     local redeemed = DK2.Buf("dk2_redeemed")
     if type(save.FreeGiftsRedeemed) == "table" then
         for k, v in pairs(save.FreeGiftsRedeemed) do
@@ -6827,23 +7090,30 @@ local function StepFreeGifts(now)
             end
         end
     end
-    local playtime = (tonumber(save.FreeGiftsTime) or 0) + math.max(0, os.time() - DK2.StartTime)
+    local remaining = 0
     for giftId = 1, 12 do
-        if not redeemed[giftId] and now >= (CC.GiftFailUntil[giftId] or 0) then
-            local entry = DK2.DirLookup(gifts, tostring(giftId)) or DK2.DirLookup(gifts, giftId)
-            local req = (type(entry) == "table" and tonumber(entry.waitTime or entry.WaitTime or entry.Seconds))
-                or ((giftId == 1) and 0 or 999999)
-            if playtime >= req then
-                local ok, res = Net.Invoke("Redeem Free Gift", giftId)
-                if ok and res ~= false then
-                    DK2.Log("INFO", "Claimed Playtime Free Gift #%d.", giftId)
-                    DK2.MarkDirty()
-                    return true
+        if not redeemed[giftId] then
+            remaining = remaining + 1
+            if now >= (CC.GiftFailUntil[giftId] or 0) then
+                local entry = DK2.DirLookup(gifts, tostring(giftId)) or DK2.DirLookup(gifts, giftId)
+                local req = (type(entry) == "table" and tonumber(entry.waitTime or entry.WaitTime or entry.Seconds))
+                    or ((giftId == 1) and 0 or 999999)
+                if playtime >= req then
+                    local ok, res = Net.Invoke("Redeem Free Gift", giftId)
+                    if ok and res ~= false then
+                        DK2.Log("INFO", "Claimed Playtime Free Gift #%d.", giftId)
+                        DK2.MarkDirty()
+                        return true
+                    end
+                    CC.GiftFailUntil[giftId] = now + 45
+                    return false
                 end
-                CC.GiftFailUntil[giftId] = now + 45
-                return false
             end
         end
+    end
+    if remaining == 0 then
+        CC.GiftsDone = true
+        CC.GiftsNextAt = now + 180
     end
     return false
 end
@@ -7061,14 +7331,14 @@ local function EquipEnchantUid(encCmds, uid)
         local ok, res = pcall(encCmds.Equip, uid)
         if ok and res ~= false then return true end
     end
-    return Net.Fire("Enchants_Equip", uid)
+    return Net.Fire1("Enchants_Equip", uid)
 end
 
 local function UnequipEnchantSlot(encCmds, slotKey, uid)
     local slotNum = tonumber(slotKey)
     local cleared = false
     if slotNum and Net.Remote("Enchants_ClearSlot") then
-        cleared = Net.Fire("Enchants_ClearSlot", slotNum)
+        cleared = Net.Fire1("Enchants_ClearSlot", slotNum)
     elseif encCmds and type(encCmds.Unequip) == "function" then
         local okU, resU = pcall(encCmds.Unequip, slotNum or uid)
         cleared = okU and resU ~= false
@@ -7401,13 +7671,13 @@ local function ReadUpgradeCost(cost)
     if type(cost) ~= "table" then return nil, nil end
     local curId, amt = nil, nil
     if type(cost.GetId) == "function" then
-        local okId, v = DK2.CallAsGame(cost.GetId, cost)
+        local okId, v = DK2.CallAsGame1(cost.GetId, cost)
         if okId and type(v) == "string" then curId = v end
     else
         curId = cost.id or (type(cost._data) == "table" and cost._data.id) or nil
     end
     if type(cost.GetAmount) == "function" then
-        local okA, v = DK2.CallAsGame(cost.GetAmount, cost)
+        local okA, v = DK2.CallAsGame1(cost.GetAmount, cost)
         if okA and type(v) == "number" then amt = v end
     else
         amt = tonumber(cost._am or cost.amount or (type(cost._data) == "table" and cost._data._am))
@@ -7441,7 +7711,7 @@ function DK2.BuyEventUpgrades(prefixFilter, maxPurchases)
             if type(id) == "string" and type(up) == "table" and type(up.TierCosts) == "table"
                 and now >= (CC.EventUpgFailUntil[id] or 0)
                 and (not pfx or string.find(string.lower(id), pfx, 1, true) == 1) then
-                local okT, rawTier = DK2.CallAsGame(euc.GetTier, id)
+                local okT, rawTier = DK2.CallAsGame1(euc.GetTier, id)
                 local tier = (okT and type(rawTier) == "number") and math.max(0, math.floor(rawTier)) or 0
                 local curId, amt = ReadUpgradeCost(up.TierCosts[tier + 1])
                 if curId and amt then
@@ -7457,7 +7727,7 @@ function DK2.BuyEventUpgrades(prefixFilter, maxPurchases)
             end
         end
         if not bestId then break end
-        local okP, resP = DK2.CallAsGame(euc.Purchase, bestId)
+        local okP, resP = DK2.CallAsGame1(euc.Purchase, bestId)
         if okP and resP ~= false then
             bought = bought + 1
             balCache[bestCur] = math.max(0, (balCache[bestCur] or 0) - bestCost)
@@ -7531,22 +7801,31 @@ local function StepRankRewards(now)
     CC.RankNextAt = now + 45
     local save = DK2.SaveGet(false)
     if type(save) ~= "table" then return false end
+    local curRank = tonumber(save.Rank) or 1
+    local stars = tonumber(save.RankStars) or 0
+    local rankSig = tostring(curRank) .. ":" .. tostring(stars)
+    if CC.RankDoneSig == rankSig then
+        CC.RankNextAt = now + 180
+        return false
+    end
     local rc = DK2.Mod("RankCmds")
     if rc and type(rc.AllRewardsRedeemed) == "function" then
-        local okR, done = DK2.CallAsGame(rc.AllRewardsRedeemed)
-        if okR and done == true then return false end
+        local okR, done = DK2.CallAsGame0(rc.AllRewardsRedeemed)
+        if okR and done == true then
+            CC.RankDoneSig = rankSig
+            CC.RankNextAt = now + 180
+            return false
+        end
     end
     local readyIdxs = DK2.Buf("dk2_rankready")
     local dir = DK2.Mod("Directory")
     local ranks = type(dir) == "table" and dir.Ranks or nil
     local rkUtil = DK2.Mod("RanksUtil")
-    local curRank = tonumber(save.Rank) or 1
     local rkId = (rkUtil and type(rkUtil.RankIDFromNumber) == "function")
-        and select(2, DK2.CallAsGame(rkUtil.RankIDFromNumber, curRank))
+        and select(2, DK2.CallAsGame1(rkUtil.RankIDFromNumber, curRank))
         or ("Rank " .. tostring(curRank))
     local rkDef = (type(ranks) == "table" and rkId) and (ranks[rkId] or ranks[curRank]) or nil
     if type(rkDef) == "table" and type(rkDef.Rewards) == "table" then
-        local stars = tonumber(save.RankStars) or 0
         local redeemed = type(save.RedeemedRankRewards) == "table" and save.RedeemedRankRewards or {}
         local cumul = 0
         for idx, rew in ipairs(rkDef.Rewards) do
@@ -7558,12 +7837,16 @@ local function StepRankRewards(now)
             end
         end
     elseif rc and type(rc.AllRewardsReady) == "function" then
-        local okReady, ready = DK2.CallAsGame(rc.AllRewardsReady)
+        local okReady, ready = DK2.CallAsGame0(rc.AllRewardsReady)
         if okReady and ready == true then
             readyIdxs[1] = 0
         end
     end
-    if #readyIdxs == 0 then return false end
+    if #readyIdxs == 0 then
+        CC.RankDoneSig = rankSig
+        CC.RankNextAt = now + 180
+        return false
+    end
     local claimed = false
     if (#readyIdxs > 1 or readyIdxs[1] == 0) and Net.Remote("Ranks_ClaimAll") then
         if Net.Fire1("Ranks_ClaimAll") then
@@ -7592,7 +7875,7 @@ end
 local function CheckFeatureFlag(ffKey)
     local ff = DK2.Mod("FFlags")
     if ff and type(ff.Get) == "function" and type(ff.Keys) == "table" and ff.Keys[ffKey] ~= nil then
-        local okF, enabled = DK2.CallAsGame(ff.Get, ff.Keys[ffKey])
+        local okF, enabled = DK2.CallAsGame1(ff.Get, ff.Keys[ffKey])
         if okF and enabled == false then return false end
     end
     return true
@@ -7601,7 +7884,7 @@ end
 local function InDottedBox()
     local mc = DK2.Mod("MapCmds")
     if mc and type(mc.IsInDottedBox) == "function" then
-        local okB, inside = DK2.CallAsGame(mc.IsInDottedBox)
+        local okB, inside = DK2.CallAsGame0(mc.IsInDottedBox)
         return okB and inside == true
     end
     return true
@@ -7612,9 +7895,9 @@ local function CallGameCheck(mod, method, arg, truthyOnly)
     if type(fn) ~= "function" then return false end
     local ok, res
     if arg ~= nil then
-        ok, res = DK2.CallAsGame(fn, arg)
+        ok, res = DK2.CallAsGame1(fn, arg)
     else
-        ok, res = DK2.CallAsGame(fn)
+        ok, res = DK2.CallAsGame0(fn)
     end
     if not ok then return false end
     if truthyOnly then return res ~= nil and res ~= false end
@@ -7625,7 +7908,7 @@ local function ResolveFlagMaxPlace(ffCmds, flagId)
     local fn = (type(ffCmds.GetMaxPlaceAutomaticContext) == "function" and ffCmds.GetMaxPlaceAutomaticContext)
         or (type(ffCmds.GetMaxPlace) == "function" and ffCmds.GetMaxPlace)
     if not fn then return 1 end
-    local okM, mp = DK2.CallAsGame(fn, flagId)
+    local okM, mp = DK2.CallAsGame1(fn, flagId)
     return (okM and type(mp) == "number") and mfloor(mp) or 1
 end
 
@@ -7634,7 +7917,7 @@ local function StepFlags(now)
     CC.FlagNextAt = now + 10
     if not CheckFeatureFlag("Item_Flags") or not InDottedBox() then return false end
     local ic = DK2.Mod("InstancingCmds")
-    local instInfo = (ic and type(ic.Get) == "function") and select(2, DK2.CallAsGame(ic.Get)) or nil
+    local instInfo = (ic and type(ic.Get) == "function") and select(2, DK2.CallAsGame0(ic.Get)) or nil
     if type(instInfo) == "table" and type(instInfo.config) == "table" and instInfo.config.DisableZoneFlags == true then
         return false
     end
@@ -7725,6 +8008,9 @@ DK2.RegisterStep("Slow", "potions", CC.StepPotions)
 DK2.RegisterStep("Slow", "enchants", CC.StepEnchants)
 DK2.RegisterStep("Slow", "misc_consumables", CC.StepMisc)
 DK2.OnTeardown(function()
+    CC.GiftsDone = false
+    CC.GiftsLastPlaytime = -1
+    CC.RankDoneSig = ""
     SyncEggOpeningFrontend(false)
 end)
 end
@@ -8071,14 +8357,14 @@ function MW.StepMail()
     if not save then return false end
     local cand = DK2.Buf("dk2_mailcand")
     local sent = 0
+    local fee = MailFee()
+    local maxFee = math.max(0, math.floor(tonumber(Config.MailMaxFee) or 0))
+    if maxFee > 0 and fee > maxFee then
+        DK2.LogThrottled("mail_fee", 120, "INFO", "AutoMail paused: fee %s > MailMaxFee %s.", DK2.FormatShort(fee), DK2.FormatShort(maxFee))
+        return false
+    end
     local delay = math.max(0.5, tonumber(Config.MailSendDelay) or 2.5)
     for _ = 1, 3 do
-        local fee = MailFee()
-        local maxFee = math.max(0, math.floor(tonumber(Config.MailMaxFee) or 0))
-        if maxFee > 0 and fee > maxFee then
-            DK2.LogThrottled("mail_fee", 120, "INFO", "AutoMail paused: fee %s > MailMaxFee %s.", DK2.FormatShort(fee), DK2.FormatShort(maxFee))
-            break
-        end
         local found = FindCandidate(save, cand, now)
         if found and DK2.Currency("Diamonds") < fee then
             DK2.LogThrottled("mail_fee_low", 120, "INFO", "AutoMail paused: need %s Diamonds for fee.", DK2.FormatShort(fee))
@@ -8202,12 +8488,12 @@ local function SendWebhookWorker(entry, url, body)
             local attempts = (entry.attempts or 0) + 1
             local waitSec = ParseRetryAfter(resp, attempts)
             MW.HookRetryUntil = clock() + waitSec
-            if attempts <= 6 and #MW.HookQueue < 15 then
+            if Config.WebhookEnabled == true and attempts <= 6 and #MW.HookQueue < 15 then
                 entry.attempts = attempts
                 table.insert(MW.HookQueue, 1, entry)
                 DK2.LogThrottled("hook_retry", 15, "WARN", "Webhook HTTP %s; requeued (%d/6, wait %.1fs).",
                     tostring(code or (ok and resp and resp.StatusMessage) or resp), attempts, waitSec)
-            else
+            elseif Config.WebhookEnabled == true then
                 DK2.LogThrottled("hook_fail", 60, "WARN", "Webhook dropped after %d attempts: %s",
                     attempts, tostring(code or resp))
             end
@@ -8291,7 +8577,12 @@ local function ResolveWebhookUrl(cat)
 end
 
 function MW.StepWebhook()
-    if Config.WebhookEnabled ~= true or not DK2.IsAlive() then return false end
+    if Config.WebhookEnabled ~= true then
+        if #MW.HookQueue > 0 then table.clear(MW.HookQueue) end
+        MW.HookRetryUntil = 0
+        return false
+    end
+    if not DK2.IsAlive() then return false end
     local fallbackUrl = NormalizeWebhook(Config.WebhookUrl)
     local hasAnyCat = false
     if type(Config.WebhookUrls) == "table" then
@@ -8763,12 +9054,16 @@ function MW.StepHud()
     end
 
     local goalTag = DK2.IsBxhGoal() and "BXH" or "HUGE"
-    local titleText
     if MW.Collapsed then
-        titleText = string.format(" Duckky[%s] | %s pts", goalTag, DK2.FormatShort(MW.PtsTotal))
-    else
-        titleText = string.format(" Duckky v%s [%s] | %s", DK2.Version, goalTag, tostring(DK2.Stats.Phase))
+        local titleText = string.format(" Duckky[%s] | %s pts", goalTag, DK2.FormatShort(MW.PtsTotal))
+        if titleText ~= MW.HudTitle then
+            MW.HudTitle = titleText
+            MW.HeaderLbl.Text = titleText
+            return true
+        end
+        return false
     end
+    local titleText = string.format(" Duckky v%s [%s] | %s", DK2.Version, goalTag, tostring(DK2.Stats.Phase))
 
     local line1 = string.format("Diem Event: %s (+%s)", FormatComma(MW.PtsTotal), DK2.FormatShort(MW.PtsStartGain))
     local line2 = FormatRankLine()
@@ -8879,16 +9174,18 @@ local function RunTier(tier)
     local tierBase = tier.base
     local stats = DK2.Stats
     local isAlive = DK2.IsAlive
+    local pcallFn, clockFn, twaitFn, enabledFn = pcall, clock, twait, nil
     local idle = 0
     while isAlive() do
-        if Config.Enabled ~= false then
-            local now = clock()
+        enabledFn = Config.Enabled
+        if enabledFn ~= false then
+            local now = clockFn()
             local worked = false
             local stepCount = #steps
             for i = 1, stepCount do
                 local st = steps[i]
                 if now >= st.nextAt then
-                    local ok, res = pcall(st.fn)
+                    local ok, res = pcallFn(st.fn)
                     st.runs = st.runs + 1
                     if ok then
                         st.fails = 0
@@ -8901,7 +9198,7 @@ local function RunTier(tier)
                         st.errors = st.errors + 1
                         stats.Errors = stats.Errors + 1
                         local back = mmin(60, 2 ^ mmin(st.fails, 6))
-                        st.nextAt = clock() + back
+                        st.nextAt = clockFn() + back
                         DK2.LogThrottled("step_" .. st.name, 30, "WARN", "Step %s error #%d (retry in %ds): %s",
                             st.name, st.fails, back, tostring(res))
                     end
@@ -8922,7 +9219,7 @@ local function RunTier(tier)
             stats.Phase = "Paused"
             waitSec = 1.0
         end
-        twait(waitSec)
+        twaitFn(waitSec)
     end
 end
 
@@ -8979,7 +9276,7 @@ local function StepCore()
         local now = clock()
         if (now - Boot.LastAfkPulseAt) >= mmax(30, tonumber(Config.AntiAFKPulseSec) or 120) then
             Boot.LastAfkPulseAt = now
-            Net.Fire("Idle Tracking: Stop Timer", IsTouchOnly() and 7 or 0)
+            Net.Fire1("Idle Tracking: Stop Timer", IsTouchOnly() and 7 or 0)
             SendIdleKeyPulse()
         end
     end
