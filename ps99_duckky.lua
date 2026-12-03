@@ -35,6 +35,7 @@ local DK2_DEFAULTS = {
     StripFrameBudgetSec = 0.004,
     StripIntervalSec = 20,
     MuteResyncSec = 45,
+    MuteVisualRemotes = true,
     DisableVisualLoops = true,
     DisableCharacterScripts = true,
     AutoPotatoSettings = true,
@@ -737,6 +738,9 @@ local function NormalizeConfig(cfg, userKeys)
     if type(cfg.MailUsernames) == "string" then
         cfg.MailUsernames = { cfg.MailUsernames }
     end
+    if cfg.HeadlessMode == false and not userKeys.Disable3D then
+        cfg.Disable3D = false
+    end
     local rawFps = tonumber(cfg.FPSCap)
     cfg.FPSCap = math.clamp(math.floor(rawFps ~= nil and rawFps or 12), 0, 240)
     cfg.StripChunkOps = math.clamp(math.floor(tonumber(cfg.StripChunkOps) or 60), 10, 60)
@@ -1022,7 +1026,6 @@ local VISUAL_LOOP_MARKERS = {
     "Library.Client.CustomPet",
     "Library.Client.InterfaceScaling",
     "Library.Client.FlyingCmds",
-    "Library.Client.CustomPet.Riding",
     "Library.Client.WorldFX.Arrow3D",
     "Library.Modules.Performance",
     "Scripts.Game.Farming.Farm Hotbar & Inventory",
@@ -1343,7 +1346,7 @@ function CPU.SyncVisualLoops()
 end
 
 function CPU.SyncMutes(force)
-    if Config.CPUSaver == false then return false end
+    if Config.CPUSaver == false or Config.MuteVisualRemotes == false then return false end
     local now = clock()
     local every = mmax(15, tonumber(Config.MuteResyncSec) or 45)
     if not force and (now - CPU.LastMuteSyncAt) < every then return false end
@@ -6283,8 +6286,9 @@ local function RunCraftSpec(spec, invPets, totalOwned, maxEquip)
                 if remaining > 0 and invokes < maxInvokes then task.wait(0.08) end
             else
                 local msg = string.lower(tostring(err or res or ""))
-                if string.find(msg, "%f[%a]own%f[%A]") or string.find(msg, "unlock", 1, true) or string.find(msg, "far", 1, true) then
-                    CC.CraftBlockedUntil[spec.kind] = os.clock() + 180
+                local isOwnUnlock = string.find(msg, "%f[%a]own%f[%A]") ~= nil or string.find(msg, "unlock", 1, true) ~= nil
+                if isOwnUnlock or string.find(msg, "far", 1, true) then
+                    CC.CraftBlockedUntil[spec.kind] = os.clock() + (isOwnUnlock and 1800 or 180)
                     CC.CraftFailStreak[spec.kind] = 0
                 else
                     local streak = math.min(4, (CC.CraftFailStreak[spec.kind] or 0) + 1)
