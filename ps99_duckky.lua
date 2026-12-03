@@ -392,6 +392,13 @@ function DK2.EnsureIdentity()
     end
 end
 
+local function FinishIdentityCall(prev, switched, ok, a, b, c)
+    if switched and type(prev) == "number" then
+        pcall(setthreadidentity, prev)
+    end
+    return ok, a, b, c
+end
+
 -- Temporarily switch to game script identity (2) when invoking/requiring non-RobloxScript PS99 modules.
 function DK2.CallAsGame(fn, ...)
     if type(fn) ~= "function" then return false, "not_function" end
@@ -400,15 +407,8 @@ function DK2.CallAsGame(fn, ...)
         local okI, cur = pcall(getthreadidentity)
         if okI and type(cur) == "number" then prev = cur end
     end
-    local switched = false
-    if type(setthreadidentity) == "function" and prev ~= 2 then
-        switched = pcall(setthreadidentity, 2) == true
-    end
-    local res = table.pack(pcall(fn, ...))
-    if switched and type(prev) == "number" then
-        pcall(setthreadidentity, prev)
-    end
-    return table.unpack(res, 1, res.n)
+    local switched = type(setthreadidentity) == "function" and prev ~= 2 and (pcall(setthreadidentity, 2) == true)
+    return FinishIdentityCall(prev, switched, pcall(fn, ...))
 end
 
 -- Own-connection registry: the ONLY connections Teardown is allowed to touch.
@@ -1301,6 +1301,19 @@ local function SyncBindRenderSteps(rs)
     return changed
 end
 
+local function DisableScriptObj(sc)
+    sc.Disabled = true
+    sc.Enabled = false
+end
+
+local function DisableScriptInst(sc)
+    if sc and (sc:IsA("LocalScript") or sc:IsA("Script")) and sc.Disabled ~= true then
+        pcall(DisableScriptObj, sc)
+        return sc.Disabled == true or sc.Enabled == false
+    end
+    return false
+end
+
 local function SyncParallelActors(rs)
     local lp = DK2.LP
     local pscr = lp and lp:FindFirstChildOfClass("PlayerScripts")
@@ -1314,13 +1327,9 @@ local function SyncParallelActors(rs)
                 UnbindRenderStepName(rs, "TEST_" .. tostring(aid))
             end
             local sc = actor:FindFirstChild("Parallel Pet Controller") or actor:FindFirstChildOfClass("LocalScript")
-            if sc and (sc:IsA("LocalScript") or sc:IsA("Script")) and sc.Disabled ~= true then
-                pcall(function() sc.Disabled = true end)
-                pcall(function() sc.Enabled = false end)
-                if sc.Disabled == true or sc.Enabled == false then
-                    CPU.DisabledActorCount = CPU.DisabledActorCount + 1
-                    changed = true
-                end
+            if DisableScriptInst(sc) then
+                CPU.DisabledActorCount = CPU.DisabledActorCount + 1
+                changed = true
             end
         end
     end
@@ -1408,32 +1417,40 @@ local function SetQualityLowest()
     settings().Rendering.QualityLevel = Enum.QualityLevel.Level01
 end
 
+local function ApplyLightingStatic(lighting)
+    lighting.GlobalShadows = false
+    lighting.FogEnd = 9e9
+end
+
+local function DisableEffect(fx)
+    fx.Enabled = false
+end
+
+local function ApplyTerrainStatic(terrain)
+    terrain.Decoration = false
+    terrain.WaterWaveSize = 0
+    terrain.WaterWaveSpeed = 0
+    terrain.WaterReflectance = 0
+    terrain.WaterTransparency = 0
+end
+
 function CPU.ApplyStaticRender()
     if CPU.StaticApplied or Config.CPUSaver == false then return end
     CPU.StaticApplied = true
     pcall(SetQualityLowest)
     local lighting = Svc.Lighting
     if lighting then
-        pcall(function()
-            lighting.GlobalShadows = false
-            lighting.FogEnd = 9e9
-        end)
+        pcall(ApplyLightingStatic, lighting)
         for _, child in ipairs(lighting:GetChildren()) do
             if child:IsA("PostEffect") then
-                pcall(function() child.Enabled = false end)
+                pcall(DisableEffect, child)
             end
         end
     end
     local ws = Svc.Workspace
     local terrain = ws and ws:FindFirstChildOfClass("Terrain")
     if terrain then
-        pcall(function()
-            terrain.Decoration = false
-            terrain.WaterWaveSize = 0
-            terrain.WaterWaveSpeed = 0
-            terrain.WaterReflectance = 0
-            terrain.WaterTransparency = 0
-        end)
+        pcall(ApplyTerrainStatic, terrain)
     end
 end
 
@@ -1673,11 +1690,7 @@ local function ApplyCharacterPerf(char)
     end
     CPU.HookedChar = char
     for _, sName in ipairs(CHAR_IDLE_SCRIPTS) do
-        local sc = char:FindFirstChild(sName)
-        if sc and (sc:IsA("LocalScript") or sc:IsA("Script")) then
-            pcall(function() sc.Disabled = true end)
-            pcall(function() sc.Enabled = false end)
-        end
+        DisableScriptInst(char:FindFirstChild(sName))
     end
     local hum = char:FindFirstChildOfClass("Humanoid")
     if hum and type(hum.SetStateEnabled) == "function" then
@@ -4674,6 +4687,30 @@ local function ScoreUpgradeTrack(track, cur, price, strategy, bxhGoal)
     return w / denom
 end
 
+local function ResolveTrackOffer(types, cmds, track, upgIds, upgMaxes, caps, now)
+    local upgId = upgIds[track]
+    if upgId == nil then
+        local okId, resId = pcall(types.Id, track)
+        if not okId or resId == nil then return false end
+        upgId = resId
+        upgIds[track] = resId
+    end
+    local maxTier = ReadTrackMaxTier(types, track, upgMaxes)
+    local capTier = type(caps) == "table" and tonumber(caps[tostring(upgId)]) or nil
+    local effMax = maxTier and (capTier and mmin(maxTier, capTier) or maxTier) or nil
+    if not effMax then return true end
+    local cur = 0
+    if type(cmds.GetTier) == "function" then
+        local okT, t = pcall(cmds.GetTier, upgId)
+        if okT and type(t) == "number" then cur = t end
+    end
+    if cur >= effMax then return false end
+    if now < (SQ.UpgradeFailUntil[upgId] or 0) then return true end
+    local okP, price = pcall(types.Price, track, cur + 1)
+    if not okP or type(price) ~= "number" then return true end
+    return true, upgId, cur, price
+end
+
 local function StepUpgrades()
     if Config.SquishyAutoUpgrades == false then return false end
     local now = clock()
@@ -4700,44 +4737,18 @@ local function StepUpgrades()
     local anyUnmaxed, minTrackPrice, holdFloor = false, nil, nil
     local upgIds, upgMaxes, caps = SQ.UpgradeIds, SQ.UpgradeMaxTiers, Config.UpgradeMaxTiers
     for _, track in ipairs(tracks) do
-        local upgId = upgIds[track]
-        if upgId == nil then
-            local okId, resId = pcall(types.Id, track)
-            if okId and resId ~= nil then
-                upgId = resId
-                upgIds[track] = resId
-            end
+        local unmaxed, upgId, cur, price = ResolveTrackOffer(types, cmds, track, upgIds, upgMaxes, caps, now)
+        if unmaxed then anyUnmaxed = true end
+        if upgId == nil or price == nil or cur == nil then continue end
+        if minTrackPrice == nil or price < minTrackPrice then minTrackPrice = price end
+        if price > coins then continue end
+        if nextPrice ~= nil and nextPrice <= price * 1.5 and coins < nextPrice then
+            if holdFloor == nil or nextPrice < holdFloor then holdFloor = nextPrice end
+            continue
         end
-        if upgId ~= nil then
-            local maxTier = ReadTrackMaxTier(types, track, upgMaxes)
-            local capTier = type(caps) == "table" and caps[tostring(upgId)] or nil
-            local effMax = maxTier and (capTier ~= nil and mmin(maxTier, capTier) or maxTier) or nil
-            local cur = 0
-            if type(cmds.GetTier) == "function" then
-                local okT, t = pcall(cmds.GetTier, upgId)
-                if okT and type(t) == "number" then cur = t end
-            end
-            if not effMax then
-                anyUnmaxed = true
-            elseif cur < effMax then
-                anyUnmaxed = true
-                if now >= (SQ.UpgradeFailUntil[upgId] or 0) then
-                    local okP, price = pcall(types.Price, track, cur + 1)
-                    if okP and type(price) == "number" then
-                        if minTrackPrice == nil or price < minTrackPrice then minTrackPrice = price end
-                        if price <= coins then
-                            if nextPrice ~= nil and nextPrice <= price * 1.5 and coins < nextPrice then
-                                if holdFloor == nil or nextPrice < holdFloor then holdFloor = nextPrice end
-                            else
-                                local score = ScoreUpgradeTrack(track, cur, price, strategy, bxhGoal)
-                                if score > bestScore then
-                                    bestScore, bestId, bestPrice, bestTier, bestTrack = score, upgId, price, cur, track
-                                end
-                            end
-                        end
-                    end
-                end
-            end
+        local score = ScoreUpgradeTrack(track, cur, price, strategy, bxhGoal)
+        if score > bestScore then
+            bestScore, bestId, bestPrice, bestTier, bestTrack = score, upgId, price, cur, track
         end
     end
     if not bestId then
@@ -7009,6 +7020,30 @@ local function StepUltimate(now)
     return false
 end
 
+local function FindAnyLootbox(items, id)
+    return items.Lootbox(id):FindAny()
+end
+
+local function OpenLootboxSlot(lc, pc, id, items, now)
+    local okF, list = pcall(FindAnyLootbox, items, id)
+    local obj = (okF and type(list) == "table") and list[1] or nil
+    if not obj then return false, false end
+    local okLk, locked = pcall(obj.IsLocked, obj)
+    if okLk and locked == true then return false, false end
+    local okA, amt = pcall(obj.GetAmount, obj)
+    local qty = math.clamp((okA and type(amt) == "number") and math.floor(amt) or 1, 1, 8)
+    local okO, resO = pcall(lc.Open, obj, qty)
+    if okO and resO ~= false then
+        DK2.Log("INFO", "Opened %dx %s.", qty, id)
+        if pc and type(pc.OpenCurrent) == "function" then
+            task.delay(0.75, function() pcall(pc.OpenCurrent) end)
+        end
+        return true, true
+    end
+    CC.OpenFailUntil[id] = now + 300
+    return true, false
+end
+
 local function StepAutoOpen(now)
     if Config.AutoOpenBags == false or now < CC.OpenNextAt then return false end
     CC.OpenNextAt = now + 12
@@ -7022,31 +7057,13 @@ local function StepAutoOpen(now)
         local lc = DK2.Mod("LootboxCmds")
         local items = DK2.Mod("LibItems")
         if lc and type(lc.Open) == "function" and items and (type(items.Lootbox) == "function" or type(items.Lootbox) == "table") then
+            local pc = DK2.Mod("PresentCmds")
             for id in pairs(lootSet) do
                 if ops >= 4 or not DK2.IsRunning() then break end
-                if id ~= "Squishy Gift" and now >= (CC.OpenFailUntil[id] or 0) then
-                    local okF, list = pcall(function() return items.Lootbox(id):FindAny() end)
-                    local obj = (okF and type(list) == "table") and list[1] or nil
-                    if obj then
-                        local okLk, locked = pcall(obj.IsLocked, obj)
-                        if not (okLk and locked == true) then
-                            local okA, amt = pcall(obj.GetAmount, obj)
-                            local qty = math.clamp((okA and type(amt) == "number") and math.floor(amt) or 1, 1, 8)
-                            local okO, resO = pcall(lc.Open, obj, qty)
-                            ops = ops + 1
-                            if okO and resO ~= false then
-                                opened = true
-                                DK2.Log("INFO", "Opened %dx %s.", qty, id)
-                                local pc = DK2.Mod("PresentCmds")
-                                if pc and type(pc.OpenCurrent) == "function" then
-                                    task.delay(0.75, function() pcall(pc.OpenCurrent) end)
-                                end
-                            else
-                                CC.OpenFailUntil[id] = now + 300
-                            end
-                        end
-                    end
-                end
+                if id == "Squishy Gift" or now < (CC.OpenFailUntil[id] or 0) then continue end
+                local attempted, okOpen = OpenLootboxSlot(lc, pc, id, items, now)
+                if attempted then ops = ops + 1 end
+                if okOpen then opened = true end
             end
         end
     end
@@ -7056,24 +7073,25 @@ local function StepAutoOpen(now)
         if miscInv then
             for uid, e in pairs(miscInv) do
                 if ops >= 4 or not DK2.IsRunning() then break end
-                if type(e) == "table" and e._lk ~= true and type(e.id) == "string" and miscSet[e.id] and now >= (CC.OpenFailUntil[e.id] or 0) then
-                    local amt = math.max(1, math.floor(tonumber(e._am) or 1))
-                    local qty = math.clamp(amt, 1, 8)
-                    local ok, res = Net.Invoke("GiftBag_Open", e.id, qty)
-                    if not (ok and res == true) and qty > 1 then
-                        qty = 1
-                        ok, res = Net.Invoke("GiftBag_Open", e.id, 1)
-                    end
-                    if not (ok and res == true) then
-                        ok, res = Net.Invoke("Consumables_Consume", tostring(uid), qty)
-                    end
-                    ops = ops + 1
-                    if ok and res == true then
-                        opened = true
-                        DK2.Log("INFO", "Opened %dx %s.", qty, e.id)
-                    else
-                        CC.OpenFailUntil[e.id] = now + 300
-                    end
+                if type(e) ~= "table" or e._lk == true or type(e.id) ~= "string"
+                    or not miscSet[e.id] or now < (CC.OpenFailUntil[e.id] or 0) then
+                    continue
+                end
+                local qty = math.clamp(math.max(1, math.floor(tonumber(e._am) or 1)), 1, 8)
+                local ok, res = Net.Invoke("GiftBag_Open", e.id, qty)
+                if not (ok and res == true) and qty > 1 then
+                    qty = 1
+                    ok, res = Net.Invoke("GiftBag_Open", e.id, 1)
+                end
+                if not (ok and res == true) then
+                    ok, res = Net.Invoke("Consumables_Consume", tostring(uid), qty)
+                end
+                ops = ops + 1
+                if ok and res == true then
+                    opened = true
+                    DK2.Log("INFO", "Opened %dx %s.", qty, e.id)
+                else
+                    CC.OpenFailUntil[e.id] = now + 300
                 end
             end
         end
@@ -7293,6 +7311,28 @@ local function InDottedBox()
     return true
 end
 
+local function CallGameCheck(mod, method, arg, truthyOnly)
+    local fn = mod and mod[method]
+    if type(fn) ~= "function" then return false end
+    local ok, res
+    if arg ~= nil then
+        ok, res = DK2.CallAsGame(fn, arg)
+    else
+        ok, res = DK2.CallAsGame(fn)
+    end
+    if not ok then return false end
+    if truthyOnly then return res ~= nil and res ~= false end
+    return res == true
+end
+
+local function ResolveFlagMaxPlace(ffCmds, flagId)
+    local fn = (type(ffCmds.GetMaxPlaceAutomaticContext) == "function" and ffCmds.GetMaxPlaceAutomaticContext)
+        or (type(ffCmds.GetMaxPlace) == "function" and ffCmds.GetMaxPlace)
+    if not fn then return 1 end
+    local okM, mp = DK2.CallAsGame(fn, flagId)
+    return (okM and type(mp) == "number") and mfloor(mp) or 1
+end
+
 local function StepFlags(now)
     if Config.AutoFlags == false or Config.AutoFarm == false or now < CC.FlagNextAt then return false end
     CC.FlagNextAt = now + 10
@@ -7306,19 +7346,9 @@ local function StepFlags(now)
     if now < (CC.FlagBlockedUntil[ctxKey] or 0) then return false end
     local ffCmds = DK2.Mod("FlexibleFlagCmds") or DK2.Mod("ZoneFlagCmds")
     if not ffCmds or type(ffCmds.Consume) ~= "function" then return false end
-    if type(ffCmds.HasActiveFlag) == "function" then
-        local okH, hasAct = DK2.CallAsGame(ffCmds.HasActiveFlag)
-        if okH and hasAct == true then
-            CC.FlagNextAt = now + 20
-            return false
-        end
-    end
-    if type(ffCmds.GetActiveFlag) == "function" then
-        local okA, act = DK2.CallAsGame(ffCmds.GetActiveFlag)
-        if okA and act ~= nil then
-            CC.FlagNextAt = now + 20
-            return false
-        end
+    if CallGameCheck(ffCmds, "HasActiveFlag") or CallGameCheck(ffCmds, "GetActiveFlag", nil, true) then
+        CC.FlagNextAt = now + 20
+        return false
     end
     local inv = DK2.Inventory("Misc")
     if not inv then return false end
@@ -7326,37 +7356,23 @@ local function StepFlags(now)
     local stackGoal = mclamp(mfloor(tonumber(Config.FlagStackCount) or 1), 1, 24)
     for i = 1, #prio do
         local flagId = prio[i]
-        if type(flagId) == "string" and flagId ~= "" then
-            local uid, amt = FindMiscItem(inv, flagId)
-            local avail = tonumber(amt) or 0
-            if uid and avail >= 1 then
-                local maxPlace = 1
-                if type(ffCmds.GetMaxPlaceAutomaticContext) == "function" then
-                    local okM, mp = DK2.CallAsGame(ffCmds.GetMaxPlaceAutomaticContext, flagId)
-                    if okM and type(mp) == "number" then maxPlace = mfloor(mp) end
-                elseif type(ffCmds.GetMaxPlace) == "function" then
-                    local okM, mp = DK2.CallAsGame(ffCmds.GetMaxPlace, flagId)
-                    if okM and type(mp) == "number" then maxPlace = mfloor(mp) end
-                end
-                if maxPlace >= 1 then
-                    local qty = mmin(stackGoal, maxPlace, avail)
-                    local okC, resC, errC = DK2.CallAsGame(ffCmds.Consume, flagId, uid, qty)
-                    if okC and resC ~= false then
-                        CC.FlagNextAt = now + 25
-                        DK2.MarkDirty()
-                        DK2.Log("INFO", "Placed %dx %s (%s).", qty, flagId, ctxKey)
-                        return true
-                    end
-                    local msg = string.lower(tostring(errC or resC or ""))
-                    if string.find(msg, "cannot", 1, true) or string.find(msg, "here", 1, true) or string.find(msg, "disable", 1, true) then
-                        CC.FlagBlockedUntil[ctxKey] = now + 180
-                    else
-                        CC.FlagBlockedUntil[ctxKey] = now + 30
-                    end
-                    return false
-                end
-            end
+        if type(flagId) ~= "string" or flagId == "" then continue end
+        local uid, amt = FindMiscItem(inv, flagId)
+        local avail = tonumber(amt) or 0
+        local maxPlace = (uid and avail >= 1) and ResolveFlagMaxPlace(ffCmds, flagId) or 0
+        if maxPlace < 1 then continue end
+        local qty = mmin(stackGoal, maxPlace, avail)
+        local okC, resC, errC = DK2.CallAsGame(ffCmds.Consume, flagId, uid, qty)
+        if okC and resC ~= false then
+            CC.FlagNextAt = now + 25
+            DK2.MarkDirty()
+            DK2.Log("INFO", "Placed %dx %s (%s).", qty, flagId, ctxKey)
+            return true
         end
+        local msg = string.lower(tostring(errC or resC or ""))
+        local isDenied = string.find(msg, "cannot", 1, true) or string.find(msg, "here", 1, true) or string.find(msg, "disable", 1, true)
+        CC.FlagBlockedUntil[ctxKey] = now + (isDenied and 180 or 30)
+        return false
     end
     return false
 end
@@ -7367,24 +7383,17 @@ local function StepSprinklers(now)
     end
     CC.SprinkNextAt = now + 15
     if not CheckFeatureFlag("Item_Sprinklers") or not InDottedBox() then return false end
-    local ic = DK2.Mod("InstancingCmds")
-    if ic and type(ic.IsInInstance) == "function" then
-        local okI, inInst = DK2.CallAsGame(ic.IsInInstance)
-        if okI and inInst == true then return false end
-    end
+    if CallGameCheck(DK2.Mod("InstancingCmds"), "IsInInstance") then return false end
     local sc = DK2.Mod("SprinklerCmds")
     if not sc or type(sc.Consume) ~= "function" then return false end
-    if type(sc.PlayerHasActiveSprinkler) == "function" then
-        local okH, hasAct = DK2.CallAsGame(sc.PlayerHasActiveSprinkler, "Breakable Sprinkler")
-        if okH and hasAct == true then
-            CC.SprinkNextAt = now + 25
-            return false
-        end
+    if CallGameCheck(sc, "PlayerHasActiveSprinkler", "Breakable Sprinkler") then
+        CC.SprinkNextAt = now + 25
+        return false
     end
     local inv = DK2.Inventory("Misc")
     if not inv then return false end
     local uid, amt = FindMiscItem(inv, "Breakable Sprinkler")
-    if not uid or amt < 1 then return false end
+    if not uid or (tonumber(amt) or 0) < 1 then return false end
     local okC, resC, errC = DK2.CallAsGame(sc.Consume, "Breakable Sprinkler", uid, 1)
     if okC and resC ~= false then
         CC.SprinkNextAt = now + 25
@@ -7489,6 +7498,14 @@ local MW = {
 DK2.MailHook = MW
 
 local INVENTORY_CLASSES = { "Pet", "Misc", "Lootbox", "Consumable", "Potion", "Enchant", "Fruit", "Booth", "Charm", "Hoverboard" }
+local CHASE_ALIASES = {
+    ["AnyHuge"] = "Huge",
+    ["Huge Pets"] = "Huge",
+    ["AnyTitanic"] = "Titanic",
+    ["Titanic Pets"] = "Titanic",
+    ["AnyGargantuan"] = "Gargantuan",
+    ["Gargantuan Pets"] = "Gargantuan",
+}
 
 --------------------------------------------------------------------------------
 -- Mail helpers
@@ -7593,6 +7610,19 @@ local function ParseAmount(raw)
     return math.max(0, math.floor(tonumber(raw) or 0))
 end
 
+local function TryPickMailEntry(category, uid, data, want, keep, minAmt, skipEquipped, equipped, now, out)
+    local key = "uid:" .. tostring(uid)
+    if now < (MW.MailCooldown[key] or 0) then return false end
+    local ok, sendClass = InspectItem(category, uid, data)
+    if not ok then return false end
+    local eq = skipEquipped and (equipped[uid] or 0) or 0
+    local avail = math.max(1, math.floor(tonumber(data._am) or 1)) - eq - keep
+    local amount = math.min(avail, want)
+    if avail < minAmt or amount < 1 then return false end
+    out.uid, out.sendClass, out.amount, out.label, out.failKey = uid, sendClass, amount, data.id, key
+    return true
+end
+
 -- Fills `out` with { uid, sendClass, amount, label, failKey } for the first
 -- sendable candidate; returns true when found.
 local function FindCandidate(save, out, now)
@@ -7601,83 +7631,56 @@ local function FindCandidate(save, out, now)
     local equipped = DK2.EquippedCounts(MW.Equipped)
     local skipEquipped = Config.MailSkipEquipped ~= false
     local daycare = nil
+    local directory = DK2.Mod("Directory")
+    local petsDir = directory and directory.Pets
 
     local items = Config.MailItems
     if type(items) == "table" then
-        local directory = DK2.Mod("Directory")
-        local petsDir = directory and directory.Pets
         for itemName, spec in pairs(items) do
-            if type(itemName) == "string" then
-                local isAllPets = (itemName == "AnyHuge" or itemName == "Huge Pets"
-                    or itemName == "AnyTitanic" or itemName == "Titanic Pets"
-                    or itemName == "AnyGargantuan" or itemName == "Gargantuan Pets")
-                local targetCat = (itemName == "AnyGargantuan" or itemName == "Gargantuan Pets") and "Gargantuan"
-                    or ((itemName == "AnyTitanic" or itemName == "Titanic Pets") and "Titanic")
-                    or ((itemName == "AnyHuge" or itemName == "Huge Pets") and "Huge" or nil)
-                local wantRaw = (type(spec) == "table") and (spec.Amount or spec.amount) or (not isAllPets and spec or nil)
-                local want = (wantRaw ~= nil) and ParseAmount(wantRaw) or math.huge
-                local keep = (type(spec) == "table") and math.max(0, math.floor(tonumber(spec.Keep or spec.keep) or 0)) or 0
-                local minAmt = (type(spec) == "table") and math.max(1, math.floor(tonumber(spec.MinAmount or spec.minAmount) or 1)) or 1
-                local cls = (type(spec) == "table") and (spec.Class or spec.class) or (isAllPets and "Pet" or nil)
-                local wantTier = (type(spec) == "table") and tonumber(spec.Tier or spec.tier) or nil
-                for c = 1, #INVENTORY_CLASSES do
-                    local category = INVENTORY_CLASSES[c]
-                    local bucket = inv[category]
-                    if type(bucket) == "table" and (cls == nil or cls == category) then
-                        if category == "Pet" and daycare == nil then
-                            daycare = DK2.CollectDaycareUids(MW.Daycare)
-                        end
-                        for uid, data in pairs(bucket) do
-                            local nameMatch = (type(data) == "table" and data.id == itemName)
-                            if not nameMatch and targetCat and category == "Pet" and type(data) == "table" and type(data.id) == "string" then
-                                nameMatch = DK2.ChaseCategory(data.id, DK2.DirLookup(petsDir, data.id)) == targetCat
-                            end
-                            if nameMatch and (category ~= "Pet" or not daycare[uid]) then
-                                local tier = math.max(1, math.floor(tonumber(data.tn or data.tier or 1) or 1))
-                                if wantTier == nil or tier == math.floor(wantTier) then
-                                    local key = "uid:" .. tostring(uid)
-                                    if now >= (MW.MailCooldown[key] or 0) then
-                                        local ok, sendClass = InspectItem(category, uid, data)
-                                        if ok then
-                                            local eq = skipEquipped and (equipped[uid] or 0) or 0
-                                            local avail = math.max(1, math.floor(tonumber(data._am) or 1)) - eq - keep
-                                            local amount = math.min(avail, want)
-                                            if avail >= minAmt and amount >= 1 then
-                                                out.uid, out.sendClass, out.amount, out.label, out.failKey = uid, sendClass, amount, data.id, key
-                                                return true
-                                            end
-                                        end
-                                    end
-                                end
-                            end
-                        end
+            if type(itemName) ~= "string" then continue end
+            local targetCat = CHASE_ALIASES[itemName]
+            local tblSpec = type(spec) == "table" and spec or nil
+            local wantRaw = tblSpec and (tblSpec.Amount or tblSpec.amount) or (not targetCat and spec or nil)
+            local want = (wantRaw ~= nil) and ParseAmount(wantRaw) or math.huge
+            local keep = tblSpec and math.max(0, math.floor(tonumber(tblSpec.Keep or tblSpec.keep) or 0)) or 0
+            local minAmt = tblSpec and math.max(1, math.floor(tonumber(tblSpec.MinAmount or tblSpec.minAmount) or 1)) or 1
+            local cls = tblSpec and (tblSpec.Class or tblSpec.class) or (targetCat and "Pet" or nil)
+            local wantTier = tblSpec and tonumber(tblSpec.Tier or tblSpec.tier) or nil
+            for c = 1, #INVENTORY_CLASSES do
+                local category = INVENTORY_CLASSES[c]
+                local bucket = inv[category]
+                if type(bucket) ~= "table" or (cls ~= nil and cls ~= category) then continue end
+                if category == "Pet" and daycare == nil then
+                    daycare = DK2.CollectDaycareUids(MW.Daycare)
+                end
+                for uid, data in pairs(bucket) do
+                    if type(data) ~= "table" then continue end
+                    if category == "Pet" and daycare[uid] then continue end
+                    local nameMatch = (data.id == itemName)
+                        or (targetCat ~= nil and category == "Pet" and type(data.id) == "string"
+                            and DK2.ChaseCategory(data.id, DK2.DirLookup(petsDir, data.id)) == targetCat)
+                    if not nameMatch then continue end
+                    if wantTier ~= nil then
+                        local tier = math.max(1, math.floor(tonumber(data.tn or data.tier or 1) or 1))
+                        if tier ~= math.floor(wantTier) then continue end
+                    end
+                    if TryPickMailEntry(category, uid, data, want, keep, minAmt, skipEquipped, equipped, now, out) then
+                        return true
                     end
                 end
             end
         end
     end
 
-    if Config.MailChasePets == true and type(inv.Pet) == "table" then
-        if daycare == nil then daycare = DK2.CollectDaycareUids(MW.Daycare) end
-        local cats = type(Config.MailChaseCategories) == "table" and Config.MailChaseCategories or nil
-        local directory = DK2.Mod("Directory")
-        local petsDir = directory and directory.Pets
-        for uid, data in pairs(inv.Pet) do
-            if type(data) == "table" and type(data.id) == "string" and not daycare[uid] then
-                local cat = DK2.ChaseCategory(data.id, DK2.DirLookup(petsDir, data.id))
-                local key = "uid:" .. tostring(uid)
-                if cat and (cats == nil or cats[cat] == true) and now >= (MW.MailCooldown[key] or 0) then
-                    local ok, sendClass = InspectItem("Pet", uid, data)
-                    if ok then
-                        local eq = skipEquipped and (equipped[uid] or 0) or 0
-                        local avail = math.max(1, math.floor(tonumber(data._am) or 1)) - eq
-                        if avail >= 1 then
-                            out.uid, out.sendClass, out.amount, out.label, out.failKey = uid, sendClass, avail, data.id, key
-                            return true
-                        end
-                    end
-                end
-            end
+    if Config.MailChasePets ~= true or type(inv.Pet) ~= "table" then return false end
+    if daycare == nil then daycare = DK2.CollectDaycareUids(MW.Daycare) end
+    local cats = type(Config.MailChaseCategories) == "table" and Config.MailChaseCategories or nil
+    for uid, data in pairs(inv.Pet) do
+        if type(data) ~= "table" or type(data.id) ~= "string" or daycare[uid] then continue end
+        local cat = DK2.ChaseCategory(data.id, DK2.DirLookup(petsDir, data.id))
+        if not cat or (cats ~= nil and cats[cat] ~= true) then continue end
+        if TryPickMailEntry("Pet", uid, data, math.huge, 0, 1, skipEquipped, equipped, now, out) then
+            return true
         end
     end
     return false
@@ -8377,6 +8380,16 @@ local function BuildHud()
     return true
 end
 
+local function ReadInstParent(inst)
+    return inst.Parent
+end
+
+local function EnsureGuiEnabled(gui)
+    if gui and gui.Enabled == false then
+        gui.Enabled = true
+    end
+end
+
 function MW.StepHud()
     if not DK2.IsAlive() then return false end
     if not HudWanted() then
@@ -8392,7 +8405,7 @@ function MW.StepHud()
 
     local hasGui = false
     if MW.Gui then
-        local okPar, par = pcall(function() return MW.Gui.Parent end)
+        local okPar, par = pcall(ReadInstParent, MW.Gui)
         hasGui = (okPar and par ~= nil)
     end
     DK2.EnsureIdentity()
@@ -8400,11 +8413,7 @@ function MW.StepHud()
         DestroyHud()
         if not BuildHud() then return false end
     end
-    pcall(function()
-        if MW.Gui and MW.Gui.Enabled == false then
-            MW.Gui.Enabled = true
-        end
-    end)
+    if MW.Gui then pcall(EnsureGuiEnabled, MW.Gui) end
 
     local goalTag = DK2.IsBxhGoal() and "BXH" or "HUGE"
     local titleText
