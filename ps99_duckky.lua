@@ -1023,6 +1023,7 @@ local VISUAL_LOOP_MARKERS = {
     "Library.Client.InterfaceScaling",
     "Library.Client.FlyingCmds",
     "Library.Client.CustomPet.Riding",
+    "Library.Client.WorldFX.Arrow3D",
     "Library.Modules.Performance",
     "Scripts.Game.Farming.Farm Hotbar & Inventory",
     "Scripts.Game.Farming.Farm Egg Management",
@@ -1780,12 +1781,29 @@ local function GetSilentSound()
     return nil
 end
 
+local function WriteField(tbl, key, val)
+    if type(tbl) ~= "table" or key == nil then return false end
+    local fnIsFrozen = rawget(table, "isfrozen")
+    local frozen = type(fnIsFrozen) == "function" and fnIsFrozen(tbl) == true
+    local fnSetRo = frozen and (rawget(genv, "setreadonly") or rawget(_G, "setreadonly")) or nil
+    if frozen then
+        if type(fnSetRo) ~= "function" or not pcall(fnSetRo, tbl, false) then
+            return false
+        end
+    end
+    local okW = pcall(rawset, tbl, key, val)
+    if frozen and type(fnSetRo) == "function" then
+        pcall(fnSetRo, tbl, true)
+    end
+    return okW == true
+end
+
 local function PatchField(tbl, key, stub)
     if type(tbl) ~= "table" or key == nil then return false end
     local cur = rawget(tbl, key)
     if type(cur) ~= "function" or cur == stub then return false end
+    if not WriteField(tbl, key, stub) then return false end
     CPU.FxHooks[#CPU.FxHooks + 1] = { tbl = tbl, key = key, orig = cur }
-    tbl[key] = stub
     CPU.FxPatchedCount = CPU.FxPatchedCount + 1
     return true
 end
@@ -1795,7 +1813,7 @@ function CPU.RestoreGameFxHooks()
     for i = #hooks, 1, -1 do
         local h = hooks[i]
         if type(h.tbl) == "table" and h.key ~= nil then
-            h.tbl[h.key] = h.orig
+            WriteField(h.tbl, h.key, h.orig)
         end
     end
     tclear(hooks)
