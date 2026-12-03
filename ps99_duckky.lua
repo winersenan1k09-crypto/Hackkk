@@ -20,7 +20,7 @@
 local DK2_BUILD = {
     name = "Duckky",
     version = "1.0.20",
-    revision = "w36",
+    revision = "w39",
     modules = 7,
 }
 local DK2_DEFAULTS = {
@@ -647,13 +647,14 @@ genv.DuckkKaitunV2_Stop = DK2.StopHandle
 --------------------------------------------------------------------------------
 DK2.Steps = { Fast = {}, Medium = {}, Slow = {} }
 
-function DK2.RegisterStep(tier, name, fn, minInterval)
+function DK2.RegisterStep(tier, name, fn, minInterval, canRun)
     local list = DK2.Steps[tier]
     if not list or type(fn) ~= "function" then return false end
     list[#list + 1] = {
         name = tostring(name),
         fn = fn,
         minInterval = tonumber(minInterval) or 0,
+        canRun = (type(canRun) == "function") and canRun or nil,
         nextAt = 0,
         fails = 0,
         errors = 0,
@@ -2986,6 +2987,12 @@ local SQ = {
     NextPassiveStockAt = 0,
 
     Targets = {},
+    TargetUids = {},
+    TargetModels = {},
+    TargetPx = {},
+    TargetPz = {},
+    TapBatch = table.create(6),
+    TapBatchN = 0,
     TargetCount = 0,
     EntryPool = {},
     ActiveTarget = nil,
@@ -3090,7 +3097,18 @@ local SQ = {
     LastBox1FailAt = -1e9,
     RecallSkipUntil = {},
     ForceStockUntil = 0,
+    BasketAttrLast = false,
+    OrderActive = false,
+    OrderDirty = true,
+    OrderPollAt = -1e9,
     RushActive = false,
+    RushDirty = true,
+    RushSyncAt = -1e9,
+    RushEndsAt = -1,
+    HasRushAttrSig = false,
+    HasOrderAttrSig = false,
+    RushAttrBound = false,
+    OrderAttrBound = false,
     BxhOverflowB3 = false,
     LocksRev = -1,
     Merchant = { Seed = nil, Offers = nil, Floor = nil, FetchAt = -1e9, Bought = {}, LastSeed = nil },
@@ -3208,15 +3226,21 @@ local function FinishPlotInvoke(name, key, ok, res, err)
         Net.ReportOk(key)
         return true, res
     end
-    if ok and res == false and name == "BX_Recall" and type(err) == "string" then
-        local es = string.lower(tostring(err))
-        if string.find(es, "buying", 1, true) or string.find(es, "brows", 1, true)
-            or string.find(es, "customer", 1, true) or string.find(es, "unknown", 1, true)
-            or string.find(es, "empty", 1, true) or string.find(es, "fast", 1, true)
-            or string.find(es, "cooldown", 1, true)
-        then
+    if ok and res == false and name == "BX_Recall" then
+        if err == nil then
             Net.ReportOk(key)
-            return false, err
+            return false, nil
+        end
+        if type(err) == "string" then
+            local es = string.lower(tostring(err))
+            if string.find(es, "buying", 1, true) or string.find(es, "brows", 1, true)
+                or string.find(es, "customer", 1, true) or string.find(es, "unknown", 1, true)
+                or string.find(es, "empty", 1, true) or string.find(es, "fast", 1, true)
+                or string.find(es, "cooldown", 1, true)
+            then
+                Net.ReportOk(key)
+                return false, err
+            end
         end
     end
     Net.ReportFail(key)
@@ -3258,7 +3282,29 @@ local function MSFeature(name)
     return nil
 end
 
-local function RefreshRushState()
+local function RefreshRushState(force)
+    local now = clock()
+    local ws = Svc.Workspace
+    local ends = ws and tonumber(ws:GetAttribute("MysteryStoreRushEnds")) or 0
+    if not force and not SQ.RushDirty and ends == SQ.RushEndsAt and now < SQ.RushSyncAt then
+        if SQ.RushActive then
+            if ends > 0 then
+                local srvNow = type(ws.GetServerTimeNow) == "function" and ws:GetServerTimeNow() or 0
+                if srvNow > 0 and srvNow >= ends then
+                    SQ.RushActive = false
+                else
+                    return true
+                end
+            else
+                return true
+            end
+        else
+            return false
+        end
+    end
+    SQ.RushDirty = false
+    SQ.RushEndsAt = ends
+    SQ.RushSyncAt = now + (SQ.HasRushAttrSig and 15.0 or 1.0)
     local mr = DK2.Mod("MSRush")
     if mr and type(mr.Active) == "function" then
         local ok, act = pcall(mr.Active)
@@ -3267,8 +3313,6 @@ local function RefreshRushState()
             return SQ.RushActive
         end
     end
-    local ws = Svc.Workspace
-    local ends = ws and tonumber(ws:GetAttribute("MysteryStoreRushEnds")) or 0
     local srvNow = ws and type(ws.GetServerTimeNow) == "function" and ws:GetServerTimeNow() or 0
     SQ.RushActive = ends > 0 and srvNow < ends
     return SQ.RushActive
@@ -4143,11 +4187,25 @@ local function RefreshTargets(inStore, bzCf, bzSize)
     end
 
     local targets = SQ.Targets
+    local tUids, tModels, tPx, tPz = SQ.TargetUids, SQ.TargetModels, SQ.TargetPx, SQ.TargetPz
     for i = #targets, n + 1, -1 do
         targets[i] = nil
     end
     if n > 1 then
         tsort(targets, ByScoreDesc)
+    end
+    for i = 1, n do
+        local e = targets[i]
+        tUids[i] = e.uid
+        tModels[i] = e.model
+        tPx[i] = e.px
+        tPz[i] = e.pz
+    end
+    for i = #tUids, n + 1, -1 do
+        tUids[i] = nil
+        tModels[i] = nil
+        tPx[i] = nil
+        tPz[i] = nil
     end
     SQ.TargetCount = n
     SQ.ActiveTarget = targets[1]
@@ -4462,61 +4520,84 @@ local function ClaimLootbags()
 end
 
 --------------------------------------------------------------------------------
--- Tap (fast tier)
+-- Tap (fast tier: SoA parallel arrays + single-pcall batch dispatch)
 --------------------------------------------------------------------------------
-local function SendTapDamage(ufn, uid)
-    if ufn then return pcall(ufn, "Breakables_PlayerDealDamage", uid) == true end
-    return Net.UnreliableFire1("Breakables_PlayerDealDamage", uid)
+local function FlushTapBatch(ufn, batch, count)
+    for i = 1, count do
+        ufn("Breakables_PlayerDealDamage", batch[i])
+    end
+    return true
 end
 
-local function InTapRange(hx, hz, rangeSq, e)
-    local em = e and e.model or nil
-    if em == nil or em.Parent == nil then return false end
-    local dx = hx - e.px
-    local dz = hz - e.pz
-    return (dx * dx + dz * dz) <= rangeSq
+local function CommitTapBatch(ufn, batch, count)
+    if count == 0 then return false end
+    if ufn then
+        return pcall(FlushTapBatch, ufn, batch, count) == true
+    end
+    local didTap = false
+    for i = 1, count do
+        if Net.UnreliableFire1("Breakables_PlayerDealDamage", batch[i]) then
+            didTap = true
+        end
+    end
+    return didTap
 end
 
 local function TapTarget(hrpPos)
     local active = SQ.ActiveTarget
-    local tappedUid, didTap = nil, false
+    local tappedUid = nil
     local fpsCap = tonumber(Config.FPSCap) or 0
     local burst = (Config.CPUSaver ~= false or fpsCap <= 15)
     local rangeSq = SQ.TAP_RANGE_SQ
     local ufn = Net.ResolveUnreliable()
     local hx, hz = hrpPos.X, hrpPos.Z
-    if active and active.isChest and InTapRange(hx, hz, rangeSq, active) then
-        didTap = SendTapDamage(ufn, active.uid)
-        tappedUid = active.uid
-        if not burst then
-            return didTap
+    local batch = SQ.TapBatch
+    local batchN = 0
+    if active and active.isChest then
+        local am = active.model
+        if am ~= nil and am.Parent ~= nil then
+            local dx, dz = hx - active.px, hz - active.pz
+            if (dx * dx + dz * dz) <= rangeSq then
+                batchN = 1
+                batch[1] = active.uid
+                tappedUid = active.uid
+                if not burst then
+                    return CommitTapBatch(ufn, batch, batchN)
+                end
+            end
         end
     end
     local n = SQ.TargetCount
-    if n == 0 then return didTap end
-    local targets = SQ.Targets
+    if n == 0 then return CommitTapBatch(ufn, batch, batchN) end
+    local tUids, tModels, tPx, tPz = SQ.TargetUids, SQ.TargetModels, SQ.TargetPx, SQ.TargetPz
     local start = (SQ.TapIdx % n) + 1
     local maxQuota = burst and mmin(6, n) or 1
     local extraQuota = (tappedUid ~= nil and burst) and mmax(0, maxQuota - 1) or maxQuota
-    local passes = (start > 1) and 2 or 1
-    for pass = 1, passes do
-        local lo = (pass == 1) and start or 1
-        local hi = (pass == 1) and n or (start - 1)
-        for idx = lo, hi do
-            local e = targets[idx]
-            if e.uid == tappedUid or not InTapRange(hx, hz, rangeSq, e) then continue end
-            SQ.TapIdx = idx
-            if SendTapDamage(ufn, e.uid) then
-                didTap = true
-            end
-            tappedUid = tappedUid or e.uid
-            extraQuota = extraQuota - 1
-            if extraQuota <= 0 then
-                return didTap
+    if extraQuota > 0 then
+        local passes = (start > 1) and 2 or 1
+        for pass = 1, passes do
+            local lo = (pass == 1) and start or 1
+            local hi = (pass == 1) and n or (start - 1)
+            for idx = lo, hi do
+                local uid = tUids[idx]
+                local em = tModels[idx]
+                if uid ~= tappedUid and em ~= nil and em.Parent ~= nil then
+                    local dx, dz = hx - tPx[idx], hz - tPz[idx]
+                    if (dx * dx + dz * dz) <= rangeSq then
+                        SQ.TapIdx = idx
+                        batchN = batchN + 1
+                        batch[batchN] = uid
+                        tappedUid = tappedUid or uid
+                        extraQuota = extraQuota - 1
+                        if extraQuota <= 0 then
+                            return CommitTapBatch(ufn, batch, batchN)
+                        end
+                    end
+                end
             end
         end
     end
-    return didTap
+    return CommitTapBatch(ufn, batch, batchN)
 end
 
 --------------------------------------------------------------------------------
@@ -4571,11 +4652,12 @@ local function ReadBoxes(force)
                 poolN = poolN + 1
                 local rec = pool[poolN]
                 if not rec then
-                    rec = {}
+                    rec = { uid = uid, amount = amt }
                     pool[poolN] = rec
+                else
+                    rec.uid = uid
+                    rec.amount = amt
                 end
-                rec.uid = uid
-                rec.amount = amt
                 local c = counts[tier] + 1
                 counts[tier] = c
                 stacks[tier][c] = rec
@@ -5457,10 +5539,10 @@ local function UpsertCustomer(entry, now)
         if n > 0 then
             rec = pool[n]
             pool[n] = nil
+            rec.Base, rec.Tier, rec.Want, rec.WaitUntil = nil, 1, nil, nil
         else
-            rec = {}
+            rec = { Base = nil, Tier = 1, Want = nil, WaitUntil = nil, At = now }
         end
-        rec.Base, rec.Tier, rec.Want, rec.WaitUntil = nil, 1, nil, nil
         SQ.Customers[entry.Id] = rec
     end
     rec.Base = tonumber(entry.Base) or rec.Base
@@ -5517,9 +5599,10 @@ local function OnStorePush(instId, pushName, payload)
     elseif pushName == "MST_Order" then
         SQ.Timers.Combine = 0
         SQ.BasketRaw = nil
+        SQ.OrderDirty = true
     elseif pushName == "MST_Rush" then
         SQ.StockCooldownUntil = 0
-        RefreshRushState()
+        RefreshRushState(true)
     end
 end
 
@@ -5550,7 +5633,42 @@ local function OnMerchantUpdated(all, maybe)
     end
 end
 
+local function OnRushAttrChanged()
+    if not DK2.IsAlive() then return end
+    SQ.RushDirty = true
+    SQ.StockCooldownUntil = 0
+end
+
+local function OnOrderAttrChanged()
+    if not DK2.IsAlive() then return end
+    SQ.OrderDirty = true
+    SQ.Timers.Combine = 0
+    SQ.StockCooldownUntil = 0
+end
+
 function ECO.BindListeners()
+    if not SQ.RushAttrBound then
+        local ws = Svc.Workspace
+        if ws and type(ws.GetAttributeChangedSignal) == "function" then
+            local okR, rushSig = pcall(ws.GetAttributeChangedSignal, ws, "MysteryStoreRushEnds")
+            if okR and rushSig and DK2.Bind(rushSig, OnRushAttrChanged) then
+                SQ.RushAttrBound = true
+                SQ.HasRushAttrSig = true
+                SQ.RushDirty = true
+            end
+        end
+    end
+    if not SQ.OrderAttrBound then
+        local lp = DK2.LP
+        if lp and type(lp.GetAttributeChangedSignal) == "function" then
+            local okO, ordSig = pcall(lp.GetAttributeChangedSignal, lp, "MysteryStoreOrderBasket")
+            if okO and ordSig and DK2.Bind(ordSig, OnOrderAttrChanged) then
+                SQ.OrderAttrBound = true
+                SQ.HasOrderAttrSig = true
+                SQ.OrderDirty = true
+            end
+        end
+    end
     if SQ.CustomersBound then return end
     local push = Net.Fired("Instancing_FireCustomFromServer")
     if not push or not DK2.Bind(push, OnStorePush) then return end
@@ -5573,10 +5691,17 @@ end
 local function ReadOrderBasket(need, wanted)
     local order = DK2.Mod("MSOrder")
     if not order or type(order.State) ~= "function" then return end
-    local okS, state = pcall(order.State)
-    if not okS or type(state) ~= "table" or not state.active then return end
     local key = (type(order.PLAYER_ATTR) == "table" and order.PLAYER_ATTR.Basket) or "MysteryStoreOrderBasket"
     local raw = DK2.LP and DK2.LP:GetAttribute(key)
+    local now = clock()
+    if SQ.OrderDirty or SQ.OrderActive == true or raw ~= SQ.BasketAttrLast or now >= SQ.OrderPollAt then
+        SQ.OrderDirty = false
+        SQ.BasketAttrLast = raw
+        SQ.OrderPollAt = now + (SQ.HasOrderAttrSig and 12.0 or 2.0)
+        local okS, state = pcall(order.State)
+        SQ.OrderActive = (okS and type(state) == "table" and state.active == true)
+    end
+    if not SQ.OrderActive then return end
     if type(raw) ~= "string" or raw == "" then
         SQ.BasketRaw = nil
         return
@@ -5748,13 +5873,13 @@ local function ClassifyRecallFailure(skipMap, bestSlot, tNow, err)
         DK2.Dirty.Boxes = true
         DK2.LogThrottled("sq_recall_unknown", 30, "INFO", "Skipped unrecallable booth slot %d (%s).", bestSlot, tostring(err))
         return false
-    elseif string.find(es, "fast", 1, true) or string.find(es, "cooldown", 1, true) then
+    elseif string.find(es, "fast", 1, true) or string.find(es, "cooldown", 1, true) or string.find(es, "backoff", 1, true) then
         DK2.LogThrottled("sq_recall_fast", 30, "INFO", "Paced booth recall after server cooldown (%s).", tostring(err))
         return true
     end
-    skipMap[bestSlot] = tNow + 4
+    skipMap[bestSlot] = tNow + 10
     DK2.LogThrottled("sq_recall", 30, "WARN", "Booth recall slot %d failed: %s", bestSlot, tostring(err))
-    return true
+    return false
 end
 
 function ECO.StepRecall(plot, model, lockMap)
@@ -6401,9 +6526,13 @@ function SQ.StepSlow()
     return worked
 end
 
+local function CanStepSlow(_now)
+    return DK2.IsRunning() and not DK2.IsTradeActive()
+end
+
 DK2.RegisterStep("Fast", "farm_fast", SQ.StepFast)
 DK2.RegisterStep("Medium", "farm_squishy", SQ.StepMedium)
-DK2.RegisterStep("Slow", "farm_slow", SQ.StepSlow)
+DK2.RegisterStep("Slow", "farm_slow", SQ.StepSlow, nil, CanStepSlow)
 
 DK2.OnTeardown(function()
     FlushCombineLog(true)
@@ -6440,6 +6569,25 @@ DK2.OnTeardown(function()
     SQ.LevelPlotId = nil
     SQ.BoothSlotsMaxed = false
     SQ.LastDispatchAt = 0
+    SQ.TapBatchN = 0
+    SQ.CustomersBound = false
+    SQ.RushAttrBound = false
+    SQ.OrderAttrBound = false
+    SQ.HasRushAttrSig = false
+    SQ.HasOrderAttrSig = false
+    SQ.RushDirty = true
+    SQ.RushSyncAt = -1e9
+    SQ.RushEndsAt = -1
+    SQ.RushActive = false
+    SQ.OrderDirty = true
+    SQ.OrderActive = false
+    SQ.OrderPollAt = -1e9
+    SQ.BasketAttrLast = false
+    table.clear(SQ.TargetUids)
+    table.clear(SQ.TargetModels)
+    table.clear(SQ.TargetPx)
+    table.clear(SQ.TargetPz)
+    table.clear(SQ.TapBatch)
     local pp = DK2.Mod("PlayerPet")
     if pp and type(pp.GetByPlayer) == "function" then
         local ok, pets = pcall(pp.GetByPlayer, DK2.LP)
@@ -6980,11 +7128,12 @@ local function TryConsumeBestPotion(potCmds, active, potId, bestUid, bestTier, b
     else
         used = Net.Fire1("Potions: Consume", bestUid)
     end
-    CC.PotionCooldown[potId] = clock() + (used and 30 or 90)
     if not used then
         SetPotionBlocked(potId, bestTier, clock() + 300)
+        CC.PotionCooldown[potId] = clock() + 5
         return false
     end
+    CC.PotionCooldown[potId] = clock() + 30
 
     local rec = CC.PendingPotion[potId]
     if rec then
@@ -7034,6 +7183,7 @@ function CC.StepPotions()
             local curAmt = (type(cur) == "table") and math.max(1, math.floor(tonumber(cur._am) or 1)) or 0
             if curAmt >= pending.amt and not PotionTierActive(active, potCmds, potId, pending.tier) then
                 SetPotionBlocked(potId, pending.tier, now + blockSec)
+                CC.PotionCooldown[potId] = 0
                 DK2.Log("INFO", "Potion [%s Tier %d] not accepted; backing off %ds.", potId, pending.tier, blockSec)
             end
         end
@@ -8002,11 +8152,43 @@ function CC.StepMisc()
     return a or b or c or d or e or f or g or h or i or j
 end
 
-DK2.RegisterStep("Slow", "craft", CC.StepCraft)
-DK2.RegisterStep("Slow", "fruits", CC.StepFruits)
-DK2.RegisterStep("Slow", "potions", CC.StepPotions)
-DK2.RegisterStep("Slow", "enchants", CC.StepEnchants)
-DK2.RegisterStep("Slow", "misc_consumables", CC.StepMisc)
+local function CanStepCraft(now)
+    return Config.AutoCraft ~= false
+        and (Config.AutoMakeGold ~= false or Config.AutoMakeRainbow ~= false)
+        and DK2.IsRunning() and not DK2.IsTradeActive()
+        and now >= CC.CraftNextAt
+        and (DK2.Dirty.Craft or (now - CC.CraftLastFullAt) >= 30)
+end
+
+local function CanStepFruits(now)
+    return Config.AutoFruits ~= false
+        and DK2.IsRunning()
+        and (now >= CC.FruitNextAt or DK2.Dirty.Fruit)
+end
+
+local function CanStepPotions(now)
+    local list = Config.Potions
+    return Config.AutoPotions ~= false
+        and DK2.IsRunning()
+        and type(list) == "table" and #list > 0
+        and now >= CC.PotionNextAt
+end
+
+local function CanStepEnchants(now)
+    return Config.AutoEnchants ~= false
+        and DK2.IsRunning() and not DK2.IsTradeActive()
+        and (now >= CC.EnchantsNextAt or (DK2.ConfigRev or 0) ~= CC.EnchantsRev)
+end
+
+local function CanStepMisc(_now)
+    return DK2.IsRunning() and not DK2.IsTradeActive()
+end
+
+DK2.RegisterStep("Slow", "craft", CC.StepCraft, nil, CanStepCraft)
+DK2.RegisterStep("Slow", "fruits", CC.StepFruits, nil, CanStepFruits)
+DK2.RegisterStep("Slow", "potions", CC.StepPotions, nil, CanStepPotions)
+DK2.RegisterStep("Slow", "enchants", CC.StepEnchants, nil, CanStepEnchants)
+DK2.RegisterStep("Slow", "misc_consumables", CC.StepMisc, nil, CanStepMisc)
 DK2.OnTeardown(function()
     CC.GiftsDone = false
     CC.GiftsLastPlaytime = -1
@@ -8205,20 +8387,42 @@ local function ParseAmount(raw)
     return math.max(0, math.floor(tonumber(raw) or 0))
 end
 
-local function TryPickMailEntry(category, uid, data, want, keep, minAmt, skipEquipped, equipped, now, out)
+local MailCtx = {
+    inv = nil,
+    equipped = nil,
+    skipEquipped = true,
+    daycare = nil,
+    petsDir = nil,
+    now = 0,
+    out = nil,
+    itemName = "",
+    targetCat = nil,
+    want = math.huge,
+    keep = 0,
+    minAmt = 1,
+    wantTier = nil,
+}
+
+local function TryPickMailEntry(ctx, category, uid, data)
     local key = "uid:" .. tostring(uid)
-    if now < (MW.MailCooldown[key] or 0) then return false end
+    if ctx.now < (MW.MailCooldown[key] or 0) then return false end
     local ok, sendClass = InspectItem(category, uid, data)
     if not ok then return false end
-    local eq = skipEquipped and (equipped[uid] or 0) or 0
-    local avail = math.max(1, math.floor(tonumber(data._am) or 1)) - eq - keep
-    local amount = math.min(avail, want)
-    if avail < minAmt or amount < 1 then return false end
+    local eq = ctx.skipEquipped and (ctx.equipped[uid] or 0) or 0
+    local avail = math.max(1, math.floor(tonumber(data._am) or 1)) - eq - ctx.keep
+    local amount = math.min(avail, ctx.want)
+    if avail < ctx.minAmt or amount < 1 then return false end
+    local out = ctx.out
     out.uid, out.sendClass, out.amount, out.label, out.failKey = uid, sendClass, amount, data.id, key
     return true
 end
 
-local function ScanCategoryForMail(bucket, category, itemName, targetCat, want, keep, minAmt, wantTier, skipEquipped, equipped, daycare, petsDir, now, out)
+local function ScanCategoryForMail(ctx, bucket, category)
+    local daycare = ctx.daycare
+    local targetCat = ctx.targetCat
+    local itemName = ctx.itemName
+    local wantTier = ctx.wantTier
+    local petsDir = ctx.petsDir
     for uid, data in pairs(bucket) do
         if type(data) ~= "table" or (category == "Pet" and daycare[uid]) then continue end
         local nameMatch = (data.id == itemName)
@@ -8229,27 +8433,30 @@ local function ScanCategoryForMail(bucket, category, itemName, targetCat, want, 
             local tier = math.max(1, math.floor(tonumber(data.tn or data.tier or 1) or 1))
             if tier ~= math.floor(wantTier) then continue end
         end
-        if TryPickMailEntry(category, uid, data, want, keep, minAmt, skipEquipped, equipped, now, out) then
+        if TryPickMailEntry(ctx, category, uid, data) then
             return true
         end
     end
     return false
 end
 
-local function MatchConfiguredMailItem(inv, itemName, spec, equipped, skipEquipped, daycare, petsDir, now, out)
+local function MatchConfiguredMailItem(ctx, itemName, spec)
     local targetCat = CHASE_ALIASES[itemName]
     local tblSpec = type(spec) == "table" and spec or nil
     local wantRaw = tblSpec and (tblSpec.Amount or tblSpec.amount) or (not targetCat and spec or nil)
-    local want = (wantRaw ~= nil) and ParseAmount(wantRaw) or math.huge
-    local keep = tblSpec and math.max(0, math.floor(tonumber(tblSpec.Keep or tblSpec.keep) or 0)) or 0
-    local minAmt = tblSpec and math.max(1, math.floor(tonumber(tblSpec.MinAmount or tblSpec.minAmount) or 1)) or 1
+    ctx.itemName = itemName
+    ctx.targetCat = targetCat
+    ctx.want = (wantRaw ~= nil) and ParseAmount(wantRaw) or math.huge
+    ctx.keep = tblSpec and math.max(0, math.floor(tonumber(tblSpec.Keep or tblSpec.keep) or 0)) or 0
+    ctx.minAmt = tblSpec and math.max(1, math.floor(tonumber(tblSpec.MinAmount or tblSpec.minAmount) or 1)) or 1
+    ctx.wantTier = tblSpec and tonumber(tblSpec.Tier or tblSpec.tier) or nil
     local cls = tblSpec and (tblSpec.Class or tblSpec.class) or (targetCat and "Pet" or nil)
-    local wantTier = tblSpec and tonumber(tblSpec.Tier or tblSpec.tier) or nil
+    local inv = ctx.inv
     for c = 1, #INVENTORY_CLASSES do
         local category = INVENTORY_CLASSES[c]
         local bucket = inv[category]
         if type(bucket) == "table" and (cls == nil or cls == category) then
-            if ScanCategoryForMail(bucket, category, itemName, targetCat, want, keep, minAmt, wantTier, skipEquipped, equipped, daycare, petsDir, now, out) then
+            if ScanCategoryForMail(ctx, bucket, category) then
                 return true
             end
         end
@@ -8262,16 +8469,24 @@ end
 local function FindCandidate(save, out, now)
     local inv = save.Inventory
     if type(inv) ~= "table" then return false end
-    local equipped = DK2.EquippedCounts(MW.Equipped)
-    local skipEquipped = Config.MailSkipEquipped ~= false
-    local daycare = DK2.CollectDaycareUids(MW.Daycare)
     local directory = DK2.Mod("Directory")
     local petsDir = directory and directory.Pets
+    local daycare = DK2.CollectDaycareUids(MW.Daycare)
+    local equipped = DK2.EquippedCounts(MW.Equipped)
+    local skipEquipped = Config.MailSkipEquipped ~= false
+
+    MailCtx.inv = inv
+    MailCtx.equipped = equipped
+    MailCtx.skipEquipped = skipEquipped
+    MailCtx.daycare = daycare
+    MailCtx.petsDir = petsDir
+    MailCtx.now = now
+    MailCtx.out = out
 
     local items = Config.MailItems
     if type(items) == "table" then
         for itemName, spec in pairs(items) do
-            if type(itemName) == "string" and MatchConfiguredMailItem(inv, itemName, spec, equipped, skipEquipped, daycare, petsDir, now, out) then
+            if type(itemName) == "string" and MatchConfiguredMailItem(MailCtx, itemName, spec) then
                 return true
             end
         end
@@ -8279,11 +8494,12 @@ local function FindCandidate(save, out, now)
 
     if Config.MailChasePets ~= true or type(inv.Pet) ~= "table" then return false end
     local cats = type(Config.MailChaseCategories) == "table" and Config.MailChaseCategories or nil
+    MailCtx.want, MailCtx.keep, MailCtx.minAmt = math.huge, 0, 1
     for uid, data in pairs(inv.Pet) do
         if type(data) ~= "table" or type(data.id) ~= "string" or daycare[uid] then continue end
         local cat = DK2.ChaseCategory(data.id, DK2.DirLookup(petsDir, data.id))
         if not cat or (cats ~= nil and cats[cat] ~= true) then continue end
-        if TryPickMailEntry("Pet", uid, data, math.huge, 0, 1, skipEquipped, equipped, now, out) then
+        if TryPickMailEntry(MailCtx, "Pet", uid, data) then
             return true
         end
     end
@@ -9103,15 +9319,52 @@ function MW.StepHud()
     return changed
 end
 
-DK2.RegisterStep("Slow", "webhook", MW.StepWebhook)
-DK2.RegisterStep("Slow", "mail", MW.StepMail)
-DK2.RegisterStep("Slow", "hud", MW.StepHud)
+local function CanStepWebhook(now)
+    if Config.WebhookEnabled ~= true then
+        return #MW.HookQueue > 0 or MW.HookRetryUntil ~= 0
+    end
+    if not DK2.IsAlive() then return false end
+    if now >= MW.HookNextAt and (DK2.Dirty.Webhook or (now - MW.HookFullAt) >= 30) then
+        return true
+    end
+    if #MW.HookQueue > 0 and not MW.HookInFlight and now >= (MW.HookRetryUntil or 0) then
+        local minGap = math.max(2, tonumber(Config.WebhookMinIntervalSec) or 5)
+        if (now - MW.HookLastSentAt) >= minGap then
+            return true
+        end
+    end
+    return false
+end
+
+local function CanStepMail(now)
+    return Config.AutoMail == true
+        and DK2.IsRunning() and not DK2.IsTradeActive()
+        and now >= MW.MailNextAt
+        and (DK2.Dirty.Mail or (now - MW.MailFullAt) >= 60)
+end
+
+local function CanStepHud(now)
+    if not DK2.IsAlive() then return false end
+    if not HudWanted() then
+        return MW.Gui ~= nil
+    end
+    return now >= MW.HudNextAt
+end
+
+DK2.RegisterStep("Slow", "webhook", MW.StepWebhook, nil, CanStepWebhook)
+DK2.RegisterStep("Slow", "mail", MW.StepMail, nil, CanStepMail)
+DK2.RegisterStep("Slow", "hud", MW.StepHud, nil, CanStepHud)
 DK2.OnTeardown(function()
     DestroyHud()
     MW.HookRetryUntil = 0
     MW.HookInFlight = false
     MW.PtsHead = 1
     MW.PtsCount = 0
+    MailCtx.inv = nil
+    MailCtx.equipped = nil
+    MailCtx.daycare = nil
+    MailCtx.petsDir = nil
+    MailCtx.out = nil
     table.clear(MW.PtsT)
     table.clear(MW.PtsV)
     table.clear(MW.HookQueue)
@@ -9184,7 +9437,8 @@ local function RunTier(tier)
             local stepCount = #steps
             for i = 1, stepCount do
                 local st = steps[i]
-                if now >= st.nextAt then
+                local canRun = st.canRun
+                if now >= st.nextAt and (canRun == nil or canRun(now)) then
                     local ok, res = pcallFn(st.fn)
                     st.runs = st.runs + 1
                     if ok then
@@ -9380,7 +9634,7 @@ local function Main()
 
     task.spawn(RunTier, TIERS[1])
     task.spawn(RunTier, TIERS[2])
-    RunTier(TIERS[3])
+    task.spawn(RunTier, TIERS[3])
 end
 
 task.spawn(Main)
