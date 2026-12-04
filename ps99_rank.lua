@@ -3144,7 +3144,10 @@ function W.GoMachine(machineName, fallbackZoneId, allowCrossWorld)
         local inst = obj and ((typeof(obj.Pad) == "Instance" and obj.Pad) or (typeof(obj.Model) == "Instance" and obj.Model)) or nil
         if inst and inst:IsA("PVInstance") then
             local p = inst:GetPivot().Position
-            return DK2.SafeTeleport(CFrame.new(p.X, p.Y + 3, p.Z), 0.12, false)
+            if DK2.SafeTeleport(CFrame.new(p.X, p.Y + 3, p.Z), 0.14, false) then
+                task.wait(0.24)
+                return true
+            end
         end
     end
     if fallbackZoneId then
@@ -3158,10 +3161,13 @@ function W.GoMachine(machineName, fallbackZoneId, allowCrossWorld)
         local machs = zf and zf:FindFirstChild("INTERACT") and zf.INTERACT:FindFirstChild("Machines")
         local inst = machs and machs:FindFirstChild(machineName)
         if inst then
-            local bp = inst:IsA("PVInstance") and inst or inst:FindFirstChildWhichIsA("BasePart", true)
+            local bp = inst:FindFirstChild("Pad", true) or inst:FindFirstChildWhichIsA("BasePart", true) or (inst:IsA("PVInstance") and inst or nil)
             if bp and bp:IsA("PVInstance") then
                 local p = bp:GetPivot().Position
-                return DK2.SafeTeleport(CFrame.new(p.X, p.Y + 3, p.Z), 0.10, true)
+                if DK2.SafeTeleport(CFrame.new(p.X, p.Y + 3, p.Z), 0.14, false) then
+                    task.wait(0.28)
+                    return true
+                end
             end
         end
     end
@@ -4635,6 +4641,7 @@ local function RunUpgradeMachine(invCat, maxTier, balReqFn, balCostFn, remoteNam
             return a.crafts > b.crafts
         end)
     end
+    local hadFarFail = false
     for i = 1, mmin(#cands, 6) do
         if upgraded >= rem then break end
         local cand = cands[i]
@@ -4646,7 +4653,11 @@ local function RunUpgradeMachine(invCat, maxTier, balReqFn, balCostFn, remoteNam
             local W = DK2.World
             if W and W.GoMachine and W.GoMachine(machineName, fallbackZone, true) then
                 task.wait(0.2)
-                ok, res = Net.Invoke(remoteName, cand.uid, batch)
+                ok, res, err = Net.Invoke(remoteName, cand.uid, batch)
+            end
+            if not (ok and res ~= false) then
+                hadFarFail = true
+                break
             end
         end
         if ok and res ~= false then
@@ -4656,24 +4667,24 @@ local function RunUpgradeMachine(invCat, maxTier, balReqFn, balCostFn, remoteNam
             DK2.Log("INFO", "Upgraded +%d %s (Tier %d -> %d).", batch, logLabel, cand.tier, cand.tier + 1)
         end
     end
-    return upgraded
+    return upgraded, hadFarFail
 end
 
 function C.TriggerUpgradePotion(needAmt)
     local now = clock()
     if now < (C.UpgradePotNextAt or 0) then return false end
-    local done = RunUpgradeMachine("Potion", 5, "CalcPotionsPerTierRequired", "CalcPotionUpgradeCost",
+    local done, farFail = RunUpgradeMachine("Potion", 5, "CalcPotionsPerTierRequired", "CalcPotionUpgradeCost",
         "UpgradePotionsMachine_Activate", "UpgradePotionsMachine", "Dark Forest", needAmt, "Potion")
-    C.UpgradePotNextAt = (done > 0) and 0 or (now + 10)
+    C.UpgradePotNextAt = (done > 0) and 0 or (now + (farFail and 90 or 12))
     return done > 0
 end
 
 function C.TriggerUpgradeEnchant(needAmt)
     local now = clock()
     if now < (C.UpgradeEncNextAt or 0) then return false end
-    local done = RunUpgradeMachine("Enchant", 4, "CalcEnchantsPerTierRequired", "CalcEnchantUpgradeCost",
+    local done, farFail = RunUpgradeMachine("Enchant", 4, "CalcEnchantsPerTierRequired", "CalcEnchantUpgradeCost",
         "UpgradeEnchantsMachine_Activate", "UpgradeEnchantsMachine", "Crimson Forest", needAmt, "Enchant")
-    C.UpgradeEncNextAt = (done > 0) and 0 or (now + 10)
+    C.UpgradeEncNextAt = (done > 0) and 0 or (now + (farFail and 90 or 12))
     return done > 0
 end
 
@@ -4978,8 +4989,9 @@ function C.TriggerSpawnEvent(kind)
                     DK2.Log("INFO", "Spawned %s for Rank Quest!", sp.id)
                     return true
                 end
-                C.SpawnFailUntil[kind] = now + 8
-                DK2.LogThrottled("spawn_fail_" .. kind, 20, "WARN", "Spawn %s failed: %s", sp.id, tostring(err or res))
+                local msgS = string.lower(tostring(err or res or ""))
+                C.SpawnFailUntil[kind] = now + (string.find(msgS, "already", 1, true) and 20 or 8)
+                DK2.LogThrottled("spawn_fail_" .. kind, 35, "WARN", "Spawn %s failed: %s", sp.id, tostring(err or res))
                 return false
             end
         end
@@ -6570,6 +6582,7 @@ local function DestroyHud()
     H.Gui = nil
     H.Backdrop = nil
     H.Card = nil
+    H.UiScale = nil
     H.Header = nil
     H.Dragging = false
     H.DragStartMouse = nil
@@ -6577,6 +6590,43 @@ local function DestroyHud()
     table.clear(H.DirtyCache)
     table.clear(H.QuestRows)
     table.clear(H.Tiles)
+end
+
+local function ReadCameraViewportSize()
+    local ws = Svc.Workspace
+    local cam = ws and ws.CurrentCamera
+    return cam and cam.ViewportSize or nil
+end
+
+local function SyncViewportScale()
+    if not H.Card or not H.UiScale then return end
+    local okVp, vp = pcall(ReadCameraViewportSize)
+    if not okVp then vp = nil end
+    local vx = (vp and tonumber(vp.X)) or 0
+    local vy = (vp and tonumber(vp.Y)) or 0
+    if vx <= 0 or vy <= 0 then
+        H.UiScale.Scale = 1
+        return
+    end
+    if H.Collapsed then
+        H.Card.AnchorPoint = Vector2.new(0, 0)
+        H.UiScale.Scale = mclamp((vx - 16) / 336, 0.55, 1.0)
+        H.Card.Position = UDim2.new(0, 8, 0, vy < 320 and 30 or 48)
+    elseif vy < 320 then
+        local sc = mclamp(mmin((vx - 12) / 424, (vy - 40) / 304), 0.45, 1.0)
+        H.UiScale.Scale = sc
+        if not H.SavedPos then
+            H.Card.AnchorPoint = Vector2.new(0.5, 0.5)
+            H.Card.Position = UDim2.new(0.5, 0, 0.5, 14)
+        end
+    else
+        local sc = mclamp(mmin((vx - 16) / 424, (vy - 40) / 304), 0.45, 1.0)
+        H.UiScale.Scale = sc
+        if not H.SavedPos then
+            H.Card.AnchorPoint = Vector2.new(0.5, 0.5)
+            H.Card.Position = UDim2.new(0.5, 0, 0.5, 0)
+        end
+    end
 end
 
 local function ApplyVisualState()
@@ -6616,6 +6666,7 @@ local function ApplyVisualState()
         end
         if H.ToggleBtn then H.ToggleBtn.Text = "-" end
     end
+    SyncViewportScale()
 end
 
 local function OnToggleCollapse()
@@ -6729,6 +6780,11 @@ local function BuildHud()
     card.Position = UDim2.new(0.5, 0, 0.5, 0)
     card.Size = UDim2.new(0, 424, 0, 304)
     card.Parent = gui
+    local uiScale = Instance.new("UIScale")
+    uiScale.Name = "ViewportScale"
+    uiScale.Scale = 1
+    uiScale.Parent = card
+    H.UiScale = uiScale
     AddCorner(card, 12)
     AddStroke(card, Color3.fromRGB(255, 190, 46), 1.5, 0.18)
 
@@ -7005,6 +7061,7 @@ function H.Step()
     local starsGained = tonumber(DK2.Stats.StarsGained) or 0
     local starsPerHour = (uptimeSec >= 20) and (starsGained * 3600 / uptimeSec) or 0
 
+    SyncViewportScale()
     if H.Collapsed then
         local mini = string.format("DUCK | R%d (%d*) Z%d +%.0f*/h", rank, stars, zNum, starsPerHour)
         SetDirtyText("title", H.TitleLbl, mini)
