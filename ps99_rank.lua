@@ -3074,7 +3074,7 @@ function W.GoEgg(eggNum)
     return DK2.SafeTeleport(CFrame.new(pos.X, pos.Y + 2.5, pos.Z + 5.5), 0.10, false)
 end
 
-function W.GoMachine(machineName, fallbackZoneId)
+function W.GoMachine(machineName, fallbackZoneId, allowCrossWorld)
     local mc = DK2.Mod("MachineCmds")
     if mc and type(mc.All) == "function" then
         local ok, allM = DK2.CallAsGame0(mc.All)
@@ -3086,7 +3086,12 @@ function W.GoMachine(machineName, fallbackZoneId)
         end
     end
     if fallbackZoneId then
-        W.GoZone(fallbackZoneId)
+        W.EnsureDirectories()
+        local zd = W.ZonesById[fallbackZoneId]
+        if zd and allowCrossWorld ~= true and W.GetZoneWorldNumber(zd) ~= W.CurrentPlaceWorld() then
+            return false
+        end
+        if not W.GoZone(fallbackZoneId) then return false end
         local zf = FindZoneFolder(fallbackZoneId)
         local machs = zf and zf:FindFirstChild("INTERACT") and zf.INTERACT:FindFirstChild("Machines")
         local inst = machs and machs:FindFirstChild(machineName)
@@ -3237,7 +3242,9 @@ function W.StepProgression()
                     if pc and type(pc.EquipBest) == "function" then DK2.CallAsGame0(pc.EquipBest) end
                     worked = true
                 elseif type(errB) == "string" and string.find(string.lower(errB), "far", 1, true) then
-                    W.GoMachine("EquipSlotsMachine", "Green Forest")
+                    if not W.GoMachine("EquipSlotsMachine", "Green Forest") then
+                        W.SlotFailUntil = now + 180
+                    end
                 else
                     W.SlotFailUntil = now + 15
                 end
@@ -3262,7 +3269,9 @@ function W.StepProgression()
                     DK2.Log("INFO", "Bought Egg Hatch Slot #%d (%d Diamonds).", nextEggSlot, cost)
                     worked = true
                 elseif type(errB) == "string" and string.find(string.lower(errB), "far", 1, true) then
-                    W.GoMachine("EggSlotsMachine", "Backyard")
+                    if not W.GoMachine("EggSlotsMachine", "Backyard") then
+                        W.SlotFailUntil = now + 180
+                    end
                 else
                     W.SlotFailUntil = now + 15
                 end
@@ -3362,7 +3371,7 @@ function W.StepProgression()
                 if maxZNum >= reqZone then
                     local rebNum = tonumber(nxReb.RebirthNumber) or (curReb + 1)
                     local shrineZone = (W.ZonesByNum[reqZone] and W.ZonesByNum[reqZone]._id) or nil
-                    W.GoMachine("RebirthShrine", shrineZone)
+                    W.GoMachine("RebirthShrine", shrineZone, true)
                     local okInvoke, resInvoke, errInvoke = Net.Invoke("Rebirth_Request", tostring(rebNum))
                     if okInvoke and resInvoke ~= false then
                         DK2.Stats.RebirthsDone = (DK2.Stats.RebirthsDone or 0) + 1
@@ -4013,6 +4022,8 @@ local C = {
     RankDoneSig = "",
     RankNextAt = 0,
     CraftNextAt = 0,
+    Crafting = false,
+    CraftingAt = 0,
     CraftFailUntil = {},
     EggNextAt = 0,
     EnchantsNextAt = 0,
@@ -4245,7 +4256,7 @@ local function ByPowerDesc(a, b)
     return a.avail > b.avail
 end
 
-function C.TryCraftPets(kind, targetCount, restrictEggId, zeroBuffer)
+local function RunCraftPetsInner(kind, targetCount, restrictEggId, zeroBuffer)
     local now = clock()
     if not DK2.IsRunning() or now < (C.CraftFailUntil[kind] or 0) then return 0 end
     local invPets = DK2.Inventory("Pet")
@@ -4309,6 +4320,7 @@ function C.TryCraftPets(kind, targetCount, restrictEggId, zeroBuffer)
 
     for i = 1, #cands do
         local c = cands[i]
+        if type(c) ~= "table" then break end
         local maxCan = (cost > 1) and mmin(c.crafts, mfloor(spare / (cost - 1)), remainingGoal - crafted) or mmin(c.crafts, remainingGoal - crafted)
         while maxCan > 0 and crafted < remainingGoal and DK2.IsRunning() do
             local batch = mmin(maxCan, maxBatch)
@@ -4342,6 +4354,20 @@ function C.TryCraftPets(kind, targetCount, restrictEggId, zeroBuffer)
         if pc and type(pc.EquipBest) == "function" then DK2.CallAsGame0(pc.EquipBest) end
     end
     return crafted
+end
+
+function C.TryCraftPets(kind, targetCount, restrictEggId, zeroBuffer)
+    local now = clock()
+    if C.Crafting and (now - (C.CraftingAt or 0)) < 20 then return 0 end
+    C.Crafting = true
+    C.CraftingAt = now
+    local okRun, res = pcall(RunCraftPetsInner, kind, targetCount, restrictEggId, zeroBuffer)
+    C.Crafting = false
+    if not okRun then
+        DK2.LogThrottled("craft_err_" .. tostring(kind), 20, "WARN", "Craft %s error: %s", tostring(kind), tostring(res))
+        return 0
+    end
+    return tonumber(res) or 0
 end
 
 --------------------------------------------------------------------------------
@@ -4564,7 +4590,10 @@ function C.TryVendingBuy(kind)
     if not unlocked[zoneId] then return false end
     local W = DK2.World
     if not W then return false end
-    W.GoMachine(machineName, zoneId)
+    if not W.GoMachine(machineName, zoneId) then
+        C.VendingFailUntil[kind] = now + 90
+        return false
+    end
     Net.Invoke("Vending: Request First Funds", vendId)
     local ok, res = Net.Invoke("VendingMachines_Purchase", vendId, 1)
     if ok and res ~= false then
