@@ -89,8 +89,11 @@ local DK2_DEFAULTS = {
         "Treasure Hunter",
         "Walkspeed",
         "Lucky",
+        "The Cocktail",
     },
     PotionBlockSec = 1800,
+    AutoUltimate = true,
+    AutoEquipUltimate = true,
     AutoFreeGifts = true,
     AutoForeverPacks = true,
     AutoToys = true,
@@ -2680,7 +2683,9 @@ local W = {
     LastEquipAt = 0,
     NextProgAt = 0,
     ZoneFailUntil = 0,
-    SlotFailUntil = 0,
+    PetSlotFailUntil = 0,
+    EggSlotFailUntil = 0,
+    EggSlotExtraSkip = 0,
     UpgFailUntil = {},
     RebirthFailUntil = 0,
     EggUnlockFailUntil = {},
@@ -2709,6 +2714,7 @@ local EXTRA_PATHS = {
     UpgradeCmds = { "Client", "UpgradeCmds" },
     MapCmds = { "Client", "MapCmds" },
     ZonesUtil = { "Util", "ZonesUtil" },
+    EggSlotBundles = { "Util", "EggSlotBundles" },
     Balancing = { "Balancing" },
     Gamepasses = { "Client", "Gamepasses" },
     PetsTypes = { "Types", "Pets" },
@@ -3221,59 +3227,129 @@ function W.StepProgression()
     local bal = W.Mod("Balancing")
 
     -- 2. Auto-buy Pet Equip Slots & Egg Hatch Slots up to Rank Cap
-    if Config.AutoSlots ~= false and rc and bal and now >= W.SlotFailUntil then
-        local boughtPet = tonumber(save.PetSlotsPurchased) or 0
-        local maxPetBuy = 0
-        if type(rc.GetMaxPurchasableEquipSlots) == "function" then
-            local okM, mp = DK2.CallAsGame0(rc.GetMaxPurchasableEquipSlots)
-            if okM and type(mp) == "number" then maxPetBuy = math.floor(mp) end
-        end
-        if boughtPet < maxPetBuy and type(bal.CalcPetSlotPrice) == "function" then
-            local nextSlot = boughtPet + 1
-            local okC, cost = DK2.CallAsGame1(bal.CalcPetSlotPrice, nextSlot)
-            if okC and type(cost) == "number" and cost > 0 and gems >= cost then
-                local okB, resB, errB = Net.Invoke("EquipSlotsMachine_RequestPurchase", nextSlot)
-                if okB and resB ~= false then
-                    gems = gems - cost
-                    DK2.MarkDirty()
-                    DK2.SaveGet(true)
-                    DK2.Log("INFO", "Bought Pet Equip Slot #%d (%d Diamonds).", nextSlot, cost)
-                    local pc = DK2.Mod("PetCmds")
-                    if pc and type(pc.EquipBest) == "function" then DK2.CallAsGame0(pc.EquipBest) end
-                    worked = true
-                elseif type(errB) == "string" and string.find(string.lower(errB), "far", 1, true) then
-                    if not W.GoMachine("EquipSlotsMachine", "Green Forest") then
-                        W.SlotFailUntil = now + 180
+    if Config.AutoSlots ~= false and rc and bal then
+        if now >= W.PetSlotFailUntil then
+            local boughtPet = tonumber(save.PetSlotsPurchased) or 0
+            local maxPetBuy = 0
+            if type(rc.GetMaxPurchasableEquipSlots) == "function" then
+                local okM, mp = DK2.CallAsGame0(rc.GetMaxPurchasableEquipSlots)
+                if okM and type(mp) == "number" then maxPetBuy = math.floor(mp) end
+            end
+            if boughtPet < maxPetBuy and type(bal.CalcPetSlotPrice) == "function" then
+                local nextSlot = boughtPet + 1
+                local okC, cost = DK2.CallAsGame1(bal.CalcPetSlotPrice, nextSlot)
+                if okC and type(cost) == "number" and cost > 0 and gems >= cost then
+                    local okB, resB, errB = Net.Invoke("EquipSlotsMachine_RequestPurchase", nextSlot)
+                    if okB and resB ~= false then
+                        gems = gems - cost
+                        DK2.MarkDirty()
+                        DK2.SaveGet(true)
+                        DK2.Log("INFO", "Bought Pet Equip Slot #%d (%d Diamonds).", nextSlot, cost)
+                        local pc = DK2.Mod("PetCmds")
+                        if pc and type(pc.EquipBest) == "function" then DK2.CallAsGame0(pc.EquipBest) end
+                        worked = true
+                    elseif type(errB) == "string" and string.find(string.lower(errB), "far", 1, true) then
+                        if not W.GoMachine("EquipSlotsMachine", "Green Forest") then
+                            W.PetSlotFailUntil = now + 180
+                        end
+                    else
+                        W.PetSlotFailUntil = now + 90
                     end
-                else
-                    W.SlotFailUntil = now + 15
                 end
             end
         end
 
-        local boughtEgg = tonumber(save.EggSlotsPurchased) or 0
-        local maxEggBuy = 0
-        if type(rc.GetMaxPurchasableEggSlots) == "function" then
-            local okE, me = DK2.CallAsGame0(rc.GetMaxPurchasableEggSlots)
-            if okE and type(me) == "number" then maxEggBuy = math.floor(me) end
-        end
-        if boughtEgg < maxEggBuy and type(bal.CalcEggSlotPrice) == "function" then
-            local nextEggSlot = boughtEgg + 1
-            local okC, cost = DK2.CallAsGame1(bal.CalcEggSlotPrice, nextEggSlot)
-            if okC and type(cost) == "number" and cost > 0 and gems >= cost then
-                local okB, resB, errB = Net.Invoke("EggHatchSlotsMachine_RequestPurchase", nextEggSlot)
-                if okB and resB ~= false then
-                    gems = gems - cost
-                    DK2.MarkDirty()
-                    DK2.SaveGet(true)
-                    DK2.Log("INFO", "Bought Egg Hatch Slot #%d (%d Diamonds).", nextEggSlot, cost)
-                    worked = true
-                elseif type(errB) == "string" and string.find(string.lower(errB), "far", 1, true) then
-                    if not W.GoMachine("EggSlotsMachine", "Backyard") then
-                        W.SlotFailUntil = now + 180
+        if now >= W.EggSlotFailUntil then
+            local boughtEgg = tonumber(save.EggSlotsPurchased) or 0
+            local maxEggBuy = 0
+            if type(rc.GetMaxPurchasableEggSlots) == "function" then
+                local okE, me = DK2.CallAsGame0(rc.GetMaxPurchasableEggSlots)
+                if okE and type(me) == "number" then maxEggBuy = math.floor(me) end
+            end
+            if boughtEgg < maxEggBuy and type(bal.CalcEggSlotPrice) == "function" then
+                local esb = W.Mod("EggSlotBundles")
+                local bundle = nil
+                if esb and type(esb.All) == "function" then
+                    local okA, all = DK2.CallAsGame0(esb.All)
+                    if okA and type(all) == "table" then
+                        for i = 1, #all do
+                            local b = all[i]
+                            local bEndVal = type(b) == "table" and tonumber(b.End) or nil
+                            if bEndVal and bEndVal > boughtEgg then
+                                bundle = b
+                                break
+                            end
+                        end
+                    end
+                end
+                if bundle then
+                    local rawEnd = tonumber(bundle.End) or 0
+                    local bEnd = math.floor(rawEnd)
+                    local bStart = math.floor(tonumber(bundle.Start) or rawEnd)
+                    local bRank = tonumber(bundle.Rank) or 0
+                    local myRank = tonumber(save.Rank) or 1
+                    if bEnd <= maxEggBuy and (bRank <= 0 or bRank <= myRank) then
+                        local totalCost = 0
+                        local costOk = true
+                        for s = bStart, bEnd do
+                            local okC, pr = DK2.CallAsGame1(bal.CalcEggSlotPrice, s)
+                            if not (okC and type(pr) == "number" and pr > 0) then
+                                costOk = false
+                                break
+                            end
+                            totalCost = totalCost + pr
+                        end
+                        if costOk and totalCost > 0 and gems >= totalCost then
+                            local okB, resB, errB = Net.Invoke("EggHatchSlotsMachine_RequestPurchase", bEnd)
+                            if okB and resB ~= false then
+                                gems = gems - totalCost
+                                W.EggSlotExtraSkip = 0
+                                DK2.MarkDirty()
+                                DK2.SaveGet(true)
+                                DK2.Log("INFO", "Bought Egg Hatch Bundle %d..%d (+%d, %d Diamonds).",
+                                    bStart, bEnd, (bEnd - bStart + 1), totalCost)
+                                worked = true
+                            elseif type(errB) == "string" and string.find(string.lower(errB), "far", 1, true) then
+                                if not W.GoMachine("EggSlotsMachine", "Backyard") then
+                                    W.EggSlotFailUntil = now + 180
+                                end
+                            else
+                                W.EggSlotFailUntil = now + 120
+                            end
+                        end
                     end
                 else
-                    W.SlotFailUntil = now + 15
+                    -- Fallback when EggSlotBundles module is unavailable
+                    local maxH = (type(W.GetMaxHatch) == "function" and W.GetMaxHatch()) or (boughtEgg + 1)
+                    local baseEgg = math.max(boughtEgg + 1, maxH) + (W.EggSlotExtraSkip or 0)
+                    for off = 0, 3 do
+                        local trySlot = baseEgg + off
+                        if trySlot > maxEggBuy then break end
+                        local okC, cost = DK2.CallAsGame1(bal.CalcEggSlotPrice, trySlot)
+                        if not (okC and type(cost) == "number" and cost > 0 and gems >= cost) then
+                            break
+                        end
+                        local okB, resB, errB = Net.Invoke("EggHatchSlotsMachine_RequestPurchase", trySlot)
+                        if okB and resB ~= false then
+                            gems = gems - cost
+                            W.EggSlotExtraSkip = 0
+                            DK2.MarkDirty()
+                            DK2.SaveGet(true)
+                            DK2.Log("INFO", "Bought Egg Hatch Slot #%d (%d Diamonds).", trySlot, cost)
+                            worked = true
+                            break
+                        elseif type(errB) == "string" and string.find(string.lower(errB), "order", 1, true) then
+                            W.EggSlotExtraSkip = math.min(6, (W.EggSlotExtraSkip or 0) + 1)
+                        elseif type(errB) == "string" and string.find(string.lower(errB), "far", 1, true) then
+                            if not W.GoMachine("EggSlotsMachine", "Backyard") then
+                                W.EggSlotFailUntil = now + 180
+                            end
+                            break
+                        else
+                            W.EggSlotFailUntil = now + 120
+                            break
+                        end
+                    end
                 end
             end
         end
@@ -3310,7 +3386,7 @@ function W.StepProgression()
                         worked = true
                         break
                     else
-                        W.UpgFailUntil[failKey] = now + 30
+                        W.UpgFailUntil[failKey] = now + 180
                     end
                 end
             end
@@ -3334,22 +3410,38 @@ function W.StepProgression()
                     if okQ then qDone = qRes == true end
                 end
                 if qDone then
-                    local okP, price = DK2.CallAsGame1(bal.CalcGatePrice, nxZ)
-                    local curId = tostring(nxZ.Currency or "Coins")
-                    local balAmt = DK2.Currency(curId)
-                    local reserve = (curId == "Coins") and (W.CoinsReserve or 0) or 0
-                    if okP and type(price) == "number" and (balAmt - reserve) >= price then
-                        local okBuy, resBuy, errBuy = Net.Invoke("Zones_RequestPurchase", nxZ._id)
-                        if okBuy and resBuy ~= false then
-                            DK2.Stats.ZonesUnlocked = (DK2.Stats.ZonesUnlocked or 0) + 1
-                            DK2.MarkDirty()
-                            DK2.SaveGet(true)
-                            DK2.Log("INFO", "Unlocked Zone #%d [%s] (%s %s)!",
-                                tonumber(nxZ.ZoneNumber) or 0, tostring(nxZ._id), DK2.FormatShort(price), curId)
-                            worked = true
-                        else
-                            W.ZoneFailUntil = now + 4
-                            DK2.LogThrottled("zone_buy_fail", 20, "WARN", "Zone purchase failed [%s]: %s", tostring(nxZ._id), tostring(errBuy or resBuy))
+                    local nxW = W.GetZoneWorldNumber(nxZ)
+                    local curW = W.CurrentPlaceWorld()
+                    if nxW > curW then
+                        if (now - W.LastTpAt) >= 15 then
+                            W.LastTpAt = now
+                            local okTp, resTp = Net.Invoke("World" .. tostring(nxW) .. "Teleport")
+                            if okTp and resTp ~= false then
+                                DK2.Log("INFO", "Advancing to World %d to unlock [#%d %s]!",
+                                    nxW, tonumber(nxZ.ZoneNumber) or 0, tostring(nxZ._id))
+                                worked = true
+                            else
+                                W.ZoneFailUntil = now + 15
+                            end
+                        end
+                    else
+                        local okP, price = DK2.CallAsGame1(bal.CalcGatePrice, nxZ)
+                        local curId = tostring(nxZ.Currency or "Coins")
+                        local balAmt = DK2.Currency(curId)
+                        local reserve = (curId == "Coins") and (W.CoinsReserve or 0) or 0
+                        if okP and type(price) == "number" and (balAmt - reserve) >= price then
+                            local okBuy, resBuy, errBuy = Net.Invoke("Zones_RequestPurchase", nxZ._id)
+                            if okBuy and resBuy ~= false then
+                                DK2.Stats.ZonesUnlocked = (DK2.Stats.ZonesUnlocked or 0) + 1
+                                DK2.MarkDirty()
+                                DK2.SaveGet(true)
+                                DK2.Log("INFO", "Unlocked Zone #%d [%s] (%s %s)!",
+                                    tonumber(nxZ.ZoneNumber) or 0, tostring(nxZ._id), DK2.FormatShort(price), curId)
+                                worked = true
+                            else
+                                W.ZoneFailUntil = now + 4
+                                DK2.LogThrottled("zone_buy_fail", 20, "WARN", "Zone purchase failed [%s]: %s", tostring(nxZ._id), tostring(errBuy or resBuy))
+                            end
                         end
                     end
                 end
@@ -4039,12 +4131,15 @@ local C = {
     FruitsNextAt = 0,
     GiftsNextAt = 0,
     GiftsDone = false,
+    GiftFailUntil = {},
     PackNextAt = 0,
     PackFailUntil = {},
     ToysNextAt = 0,
     ToyCooldown = {},
     FlagNextAt = 0,
     SprinkNextAt = 0,
+    UltNextAt = 0,
+    UltEquipNextAt = 0,
     OpenNextAt = 0,
     OpenFailUntil = {},
     SpawnFailUntil = {},
@@ -4399,7 +4494,14 @@ function C.TriggerUpgradePotion(needAmt)
         end
     end
     if not bestUid or bestBatch < 1 then return false end
-    local ok, res = Net.Invoke("UpgradePotionsMachine_Activate", bestUid, bestBatch)
+    local ok, res, err = Net.Invoke("UpgradePotionsMachine_Activate", bestUid, bestBatch)
+    if not (ok and res ~= false) and type(err) == "string" and string.find(string.lower(err), "far", 1, true) then
+        local W = DK2.World
+        if W and W.GoMachine and W.GoMachine("UpgradePotionsMachine", "Dark Forest") then
+            task.wait(0.2)
+            ok, res = Net.Invoke("UpgradePotionsMachine_Activate", bestUid, bestBatch)
+        end
+    end
     if ok and res ~= false then
         DK2.MarkDirty()
         DK2.Log("INFO", "Upgraded +%d Potion (Tier %d -> %d).", bestBatch, bestTier, bestTier + 1)
@@ -4434,7 +4536,14 @@ function C.TriggerUpgradeEnchant(needAmt)
         end
     end
     if not bestUid or bestBatch < 1 then return false end
-    local ok, res = Net.Invoke("UpgradeEnchantsMachine_Activate", bestUid, bestBatch)
+    local ok, res, err = Net.Invoke("UpgradeEnchantsMachine_Activate", bestUid, bestBatch)
+    if not (ok and res ~= false) and type(err) == "string" and string.find(string.lower(err), "far", 1, true) then
+        local W = DK2.World
+        if W and W.GoMachine and W.GoMachine("UpgradeEnchantsMachine", "Crimson Forest") then
+            task.wait(0.2)
+            ok, res = Net.Invoke("UpgradeEnchantsMachine_Activate", bestUid, bestBatch)
+        end
+    end
     if ok and res ~= false then
         DK2.MarkDirty()
         DK2.Log("INFO", "Upgraded +%d Enchant (Tier %d -> %d).", bestBatch, bestTier, bestTier + 1)
@@ -4601,7 +4710,7 @@ function C.TryVendingBuy(kind)
         DK2.Log("INFO", "Bought from %s!", vendId)
         return true
     end
-    C.VendingFailUntil[kind] = now + 35
+    C.VendingFailUntil[kind] = now + 180
     return false
 end
 
@@ -4753,11 +4862,23 @@ local function StepPotions(now)
 
     local blockSec = mmax(300, tonumber(Config.PotionBlockSec) or 1800)
     local want = DK2.Buf("rk_pot_want")
-    want["Damage"] = true
-    want["Coins"] = true
-    want["Diamonds"] = true
-    want["Treasure Hunter"] = true
-    want["Walkspeed"] = true
+    local cfgPots = type(Config.Potions) == "table" and Config.Potions or nil
+    if cfgPots and next(cfgPots) ~= nil then
+        for k, v in pairs(cfgPots) do
+            if type(k) == "number" and type(v) == "string" then
+                want[v] = true
+            elseif type(k) == "string" and v == true then
+                want[k] = true
+            end
+        end
+    else
+        want["Damage"] = true
+        want["Coins"] = true
+        want["Diamonds"] = true
+        want["Treasure Hunter"] = true
+        want["Walkspeed"] = true
+        want["The Cocktail"] = true
+    end
     if C.WantLuckPotion then want["Lucky"] = true end
 
     local bestUid = DK2.Buf("rk_pot_uid")
@@ -4877,12 +4998,14 @@ local function StepFreeGiftsAndPacks(now)
                     rem = rem + 1
                     local e = DK2.DirLookup(gifts, tostring(gid)) or DK2.DirLookup(gifts, gid)
                     local req = (type(e) == "table" and tonumber(e.waitTime or e.WaitTime or e.Seconds)) or (gid == 1 and 0 or 999999)
-                    if pt >= req then
+                    if pt >= req and now >= (C.GiftFailUntil[gid] or 0) then
                         local ok, res = Net.Invoke("Redeem Free Gift", gid)
                         if ok and res ~= false then
                             DK2.MarkDirty()
                             DK2.Log("INFO", "Claimed Playtime Free Gift #%d.", gid)
                             return true
+                        else
+                            C.GiftFailUntil[gid] = now + 120
                         end
                     end
                 end
@@ -4937,17 +5060,25 @@ local function StepFlagsAndSprinklers(now)
                 local prio = type(Config.FlagPriority) == "table" and Config.FlagPriority or DEFAULT_FLAGS
                 for i = 1, #prio do
                     local fid = prio[i]
+                    local attempted = false
                     for uid, e in pairs(inv) do
                         if type(e) == "table" and e._lk ~= true and e.id == fid and (tonumber(e._am) or 1) >= 1 then
-                            local okC, resC = DK2.CallAsGame(ffCmds.Consume, fid, tostring(uid), 1)
+                            attempted = true
+                            local okC, resC, errC = DK2.CallAsGame(ffCmds.Consume, fid, tostring(uid), 1)
                             if okC and resC ~= false then
                                 DK2.MarkDirty()
                                 DK2.Log("INFO", "Placed Flag [%s].", fid)
                                 return true
                             end
+                            local msgF = string.lower(tostring(errC or resC or ""))
+                            if string.find(msgF, "already", 1, true) or string.find(msgF, "different", 1, true) or string.find(msgF, "cannot", 1, true) then
+                                C.FlagNextAt = now + 45
+                                return false
+                            end
                             break
                         end
                     end
+                    if attempted then break end
                 end
             end
         end
@@ -5011,6 +5142,78 @@ local function StepToys(now)
     return false
 end
 
+local function ResolveEquippedUltId(eq)
+    if type(eq) ~= "table" then return nil end
+    if type(eq.GetId) == "function" then
+        local okId, val = pcall(eq.GetId, eq)
+        if okId and type(val) == "string" and val ~= "" then return val end
+    end
+    if type(eq._data) == "table" and type(eq._data.id) == "string" then
+        return eq._data.id
+    end
+    if type(eq.data) == "table" and type(eq.data.id) == "string" then
+        return eq.data.id
+    end
+    return nil
+end
+
+function C.StepUltimate(now)
+    now = now or clock()
+    if Config.AutoUltimate == false or now < C.UltNextAt then return false end
+    C.UltNextAt = now + 3
+    local uc = DK2.Mod("UltimateCmds")
+    if not uc or type(uc.UltimatesUnlocked) ~= "function" then return false end
+    local okUnl, unlocked = DK2.CallAsGame0(uc.UltimatesUnlocked)
+    if not (okUnl and unlocked == true) then
+        C.UltNextAt = now + 60
+        return false
+    end
+
+    local eq = (type(uc.GetEquippedItem) == "function") and select(2, DK2.CallAsGame0(uc.GetEquippedItem)) or nil
+    local eqId = ResolveEquippedUltId(eq)
+    if not eqId and Config.AutoEquipUltimate ~= false and now >= C.UltEquipNextAt and type(uc.Equip) == "function" then
+        C.UltEquipNextAt = now + 30
+        local invUlt = DK2.Inventory("Ultimate")
+        if type(invUlt) == "table" then
+            local pickUid, pickId = nil, nil
+            for uid, e in pairs(invUlt) do
+                if type(e) == "table" and type(e.id) == "string" then
+                    pickUid, pickId = tostring(uid), e.id
+                    if e.id ~= "Ground Pound" then break end
+                end
+            end
+            if pickUid then
+                local okEq, resEq = DK2.CallAsGame1(uc.Equip, pickUid)
+                if okEq and resEq ~= false then
+                    DK2.MarkDirty()
+                    DK2.Log("INFO", "Equipped Ultimate [%s].", tostring(pickId))
+                    eqId = pickId
+                end
+            end
+        end
+    end
+
+    if not eqId or type(uc.IsCharged) ~= "function" or type(uc.Activate) ~= "function" then return false end
+    local W = DK2.World
+    if not W or (W.TargetCount or 0) <= 0 or (type(W.IsInDottedBox) == "function" and not W.IsInDottedBox()) then
+        return false
+    end
+    local dir = DK2.Mod("Directory")
+    local ultsDir = dir and dir.Ultimates or nil
+    local uDir = ultsDir and DK2.DirLookup(ultsDir, eqId) or nil
+    if not uDir then return false end
+    local okChg, charged = DK2.CallAsGame1(uc.IsCharged, uDir)
+    if okChg and charged == true then
+        local okAct, resAct = DK2.CallAsGame1(uc.Activate, eqId)
+        if okAct and resAct ~= false then
+            C.UltNextAt = now + 10
+            DK2.Log("DEBUG", "Activated Ultimate [%s].", eqId)
+            return true
+        end
+    end
+    return false
+end
+
 function C.StepSlow()
     if not DK2.IsRunning() then return false end
     local now = clock()
@@ -5022,6 +5225,7 @@ function C.StepSlow()
     local e = StepEnchants(now)
     local f = StepFlagsAndSprinklers(now)
     local g = StepToys(now)
+    local h = C.StepUltimate(now)
     if Config.AutoOpenBags ~= false and now >= C.OpenNextAt then
         C.OpenNextAt = now + 10
         local gems = DK2.Currency("Diamonds")
@@ -5039,7 +5243,7 @@ function C.StepSlow()
             C.TryCraftPets("Rainbow", 10, nil, false)
         end
     end
-    return a or b or c or d or e or f or g
+    return a or b or c or d or e or f or g or h
 end
 
 DK2.RegisterStep("Slow", "rank_consumables", C.StepSlow)
@@ -6391,7 +6595,7 @@ function H.Step()
     local unlockedZones = CountTableEntries(save.UnlockedZones)
     local eqCount = ReadEquippedCountFast()
     local maxEquip = DK2.MaxEquippedPets()
-    local eggSlots = 1 + (tonumber(save.EggSlotsPurchased) or 0)
+    local eggSlots = (W.GetMaxHatch and W.GetMaxHatch()) or (1 + (tonumber(save.EggSlotsPurchased) or 0))
     local coins = DK2.Currency("Coins")
     local gems = DK2.Currency("Diamonds")
     local hatched = tonumber(DK2.Stats.EggsHatched) or 0
