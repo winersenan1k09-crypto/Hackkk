@@ -2718,22 +2718,33 @@ function DK2.SafeTeleport(target, settleSec, skipStream)
     local curPos = (hrp.CFrame and hrp.CFrame.Position) or hrp.Position
     if not skipStream and curPos and (DK2.HorizontalDist(curPos, pos) > 30 or math.abs(curPos.Y - pos.Y) > 25) then
         didStream = true
+        -- Non-blocking server stream hint; never call synchronous RequestStreamAroundAsync
+        -- (yields indefinitely under Android headless Disable3D + identity 2).
         Net.Fire1("RequestStreaming", pos)
-        local lp = DK2.LP
-        if lp and type(lp.RequestStreamAroundAsync) == "function" then
-            DK2.CallAsGame(lp.RequestStreamAroundAsync, lp, pos, 5)
-        end
     end
 
-    local okAnc, prevAnc = pcall(ReadHrpAnchored, hrp)
-    local wasAnchored = (okAnc and prevAnc == true)
+    -- Clear stale/concurrent teleport anchors on exit so Roblox physics continues replicating HRP CFrame to the server.
+    DK2._tpBusy = (DK2._tpBusy or 0) + 1
     pcall(SetHrpAnchored, hrp, true)
     local okMove = pcall(MoveHrpCFrame, hrp, destCf)
     if didStream then
         task.wait(waitSec)
     end
-    pcall(SetHrpAnchored, hrp, wasAnchored)
+    DK2._tpBusy = math.max(0, (DK2._tpBusy or 1) - 1)
+    if DK2._tpBusy == 0 then
+        pcall(SetHrpAnchored, hrp, false)
+    end
     return okMove == true
+end
+
+function DK2.EnsureUnanchored()
+    if (DK2._tpBusy or 0) > 0 then return end
+    local hrp = DK2.HRP()
+    if not hrp then return end
+    local okAnc, isAnc = pcall(ReadHrpAnchored, hrp)
+    if okAnc and isAnc == true then
+        pcall(SetHrpAnchored, hrp, false)
+    end
 end
 
 local function ResolveCustomEggPos(cec, uid, egg)
