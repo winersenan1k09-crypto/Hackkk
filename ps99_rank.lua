@@ -136,7 +136,7 @@ local DK2_DEFAULTS = {
         "Mini Chest",
     },
     ShowHud = true,
-    HudDimBackdrop = false,
+    HudDimBackdrop = true,
     HudStartMinimized = false,
     HudIntervalSec = 1.5,
     AntiAFK = true,
@@ -8708,8 +8708,8 @@ end
 do
 --==============================================================================
 --  DuckkyRank :: 06_rank_hud.lua
---  Elbans-inspired "DUCK KAITUN" Rank Speedrun Panel (Obsidian Glass + Duck Gold)
---  Zero-image vector UI, dirty-flag 1.5s Slow updates, collapsible pill, drag & dim.
+--  Elbans-inspired "DUCK KAITUN" Fullscreen Wide HUD (Pond Dark + Duck Gold)
+--  Zero-image vector UI tuned for 400x229 native 1:1 clarity & 3x3 walls.
 --==============================================================================
 if not DK2 or not DK2.IsAlive() then return end
 
@@ -8724,73 +8724,88 @@ local HUD_GUI_NAME = "DuckKaitun_HUD"
 local PURGE_HUD_NAMES = { HUD_GUI_NAME, "Duckky_HUD", "DuckkElbans_HUD", "DuckkKaitunV2_HUD", "DK2_HUD" }
 
 local GOAL_NAMES = {
-    [1] = "Breakables",
+    [1] = "Break",
     [2] = "Hatch Pets",
-    [3] = "Hatch Eggs",
+    [3] = "Eggs",
     [4] = "Gold Pets",
-    [5] = "Rainbow Pets",
+    [5] = "Rainbow",
     [6] = "Unlock Zone",
-    [7] = "Collect Coins",
-    [8] = "Mini Chests",
-    [9] = "Diamond Break",
+    [7] = "Coins",
+    [8] = "Mini Chest",
+    [9] = "Diam Break",
     [10] = "Buy Potion",
     [11] = "Buy Enchant",
     [12] = "Upg Potion",
     [13] = "Upg Enchant",
-    [14] = "Get Potions",
-    [15] = "Get Enchants",
+    [14] = "Get Potion",
+    [15] = "Get Enchant",
     [18] = "Free Gift",
     [19] = "Fuse Pets",
     [20] = "Best Eggs",
-    [21] = "Best Breakables",
-    [31] = "Coin Jars",
-    [32] = "Comets",
+    [21] = "Best Break",
+    [31] = "Coin Jar",
+    [32] = "Comet",
     [33] = "Use Flags",
-    [34] = "Use Potions",
-    [35] = "Use Fruits",
-    [37] = "Best Coin Jar",
+    [34] = "Use Potion",
+    [35] = "Use Fruit",
+    [37] = "Best Jar",
     [38] = "Best Comet",
     [39] = "Best Chest",
-    [40] = "Best Gold Pet",
-    [41] = "Best Rainbow",
+    [40] = "Best Gold",
+    [41] = "Best RB",
     [42] = "Rare Pet",
     [43] = "Best Pinata",
-    [44] = "Best LuckyBlk",
+    [44] = "Best Lucky",
     [47] = "Index Pets",
-    [48] = "Black LuckyBlk",
-    [57] = "Upg Fruits",
+    [48] = "Blk Lucky",
+    [57] = "Upg Fruit",
     [63] = "Criticals",
     [64] = "Lootbags",
-    [65] = "Get Fruits",
+    [65] = "Get Fruit",
     [66] = "Pinatas",
-    [67] = "Lucky Blocks",
-    [68] = "Rand Coin Jar",
+    [67] = "Lucky Blk",
+    [68] = "Rand Jar",
     [69] = "Rand Comet",
     [70] = "Rand Pinata",
-    [71] = "Rand LuckyBlk",
+    [71] = "Rand Lucky",
     [72] = "Rand Chest",
-    [74] = "XP Potions",
+    [74] = "XP Potion",
     [75] = "Sup Chest",
-    [76] = "Best Sup Chest",
-    [77] = "Rand Sup Chest",
-    [79] = "Map Upgrade",
+    [76] = "Best Sup",
+    [77] = "Rand Sup",
+    [79] = "Map Upg",
     [80] = "Equip Pet",
-    [81] = "Zone Target",
-    [99] = "Earn Currency",
-    [100] = "Free Diamonds",
-    [129] = "Open Lootbox",
+    [81] = "Zone Tgt",
+    [99] = "Currency",
+    [100] = "Free Gems",
+    [129] = "Lootbox",
 }
 
 local H: { [string]: any } = {
     NextAt = 0,
     Collapsed = false,
-    Dimmed = false,
+    Dimmed = true,
     InitFlags = false,
     RankCacheBuilt = false,
     Gui = nil,
     Backdrop = nil,
     Card = nil,
+    UiScale = nil,
     Header = nil,
+    TitleLbl = nil,
+    SubLbl = nil,
+    TimeLbl = nil,
+    LiveDot = nil,
+    RankMainLbl = nil,
+    RateLbl = nil,
+    StarLbl = nil,
+    QuestTotalsLbl = nil,
+    QuestSubLbl = nil,
+    BarFill = nil,
+    Body = nil,
+    DimBtn = nil,
+    ToggleBtn = nil,
+    SavedPos = nil,
     RankNeedCache = {},
     RankTitleCache = {},
     DirtyCache = {},
@@ -8883,6 +8898,7 @@ end
 
 local QR_KEYS = { "qr_1", "qr_2", "qr_3", "qr_4" }
 local QS_KEYS = { "qs_1", "qs_2", "qs_3", "qs_4" }
+local QF_KEYS = { "qf_1", "qf_2", "qf_3", "qf_4" }
 
 local function SetDirtyText(key, lbl, text)
     if not lbl then return end
@@ -8917,9 +8933,9 @@ local function MakeLabel(parent, name, pos, size, text, color, sizePx, font, ali
     lbl.Position = pos
     lbl.Size = size
     lbl.Text = text or ""
-    lbl.TextColor3 = color or Color3.fromRGB(240, 244, 255)
+    lbl.TextColor3 = color or Color3.fromRGB(244, 247, 255)
     lbl.TextSize = sizePx or 12
-    lbl.Font = font or Enum.Font.GothamMedium
+    lbl.Font = font or Enum.Font.GothamBold
     lbl.TextXAlignment = align or Enum.TextXAlignment.Left
     lbl.TextTruncate = Enum.TextTruncate.AtEnd
     lbl.Parent = parent
@@ -8983,10 +8999,12 @@ local function DestroyHud()
     H.TitleLbl = nil
     H.SubLbl = nil
     H.TimeLbl = nil
+    H.LiveDot = nil
     H.RankMainLbl = nil
     H.RateLbl = nil
     H.StarLbl = nil
     H.QuestTotalsLbl = nil
+    H.QuestSubLbl = nil
     H.BarFill = nil
     H.Body = nil
     H.DimBtn = nil
@@ -9005,6 +9023,11 @@ local function ReadCameraViewportSize()
     return cam and cam.ViewportSize or nil
 end
 
+local CARD_W = 392
+local CARD_H = 200
+local PILL_W = 320
+local PILL_H = 30
+
 local function SyncViewportScale()
     if not H.Card or not H.UiScale then return end
     local okVp, vp = pcall(ReadCameraViewportSize)
@@ -9017,21 +9040,22 @@ local function SyncViewportScale()
     end
     if H.Collapsed then
         H.Card.AnchorPoint = Vector2.new(0, 0)
-        H.UiScale.Scale = mclamp((vx - 16) / 336, 0.55, 1.0)
-        H.Card.Position = UDim2.new(0, 8, 0, vy < 320 and 30 or 48)
+        H.UiScale.Scale = mclamp((vx - 16) / PILL_W, 0.65, 1.4)
+        H.Card.Position = UDim2.new(0, 8, 0, vy < 320 and 28 or 48)
     elseif vy < 320 then
-        local sc = mclamp(mmin((vx - 12) / 424, (vy - 40) / 304), 0.45, 1.0)
+        -- 1:1 native crispness on 400x229 cloud-phone viewports right below Delta top pill (y=26)
+        local sc = mclamp(mmin(vx / (CARD_W + 8), (vy - 27) / CARD_H), 0.55, 1.05)
         H.UiScale.Scale = sc
         if not H.SavedPos then
-            H.Card.AnchorPoint = Vector2.new(0.5, 0.5)
-            H.Card.Position = UDim2.new(0.5, 0, 0.5, 14)
+            H.Card.AnchorPoint = Vector2.new(0.5, 0)
+            H.Card.Position = UDim2.new(0.5, 0, 0, 26)
         end
     else
-        local sc = mclamp(mmin((vx - 16) / 424, (vy - 40) / 304), 0.45, 1.0)
+        local sc = mclamp(mmin((vx - 24) / CARD_W, (vy - 64) / CARD_H), 0.9, 2.2)
         H.UiScale.Scale = sc
         if not H.SavedPos then
             H.Card.AnchorPoint = Vector2.new(0.5, 0.5)
-            H.Card.Position = UDim2.new(0.5, 0, 0.5, 0)
+            H.Card.Position = UDim2.new(0.5, 0, 0.5, 10)
         end
     end
 end
@@ -9043,33 +9067,36 @@ local function ApplyVisualState()
         H.Backdrop.Visible = (not H.Collapsed) and (H.Dimmed == true)
     end
     if H.DimBtn then
-        H.DimBtn.BackgroundColor3 = H.Dimmed and Color3.fromRGB(255, 183, 3) or Color3.fromRGB(26, 32, 46)
-        H.DimBtn.TextColor3 = H.Dimmed and Color3.fromRGB(16, 18, 26) or Color3.fromRGB(185, 198, 224)
+        H.DimBtn.BackgroundColor3 = H.Dimmed and Color3.fromRGB(255, 200, 50) or Color3.fromRGB(28, 40, 66)
+        H.DimBtn.TextColor3 = H.Dimmed and Color3.fromRGB(15, 23, 42) or Color3.fromRGB(186, 202, 230)
     end
     if H.Collapsed then
-        H.Card.Size = UDim2.new(0, 336, 0, 38)
+        H.Card.Size = UDim2.new(0, PILL_W, 0, PILL_H)
         H.Card.AnchorPoint = Vector2.new(0, 0)
-        H.Card.Position = UDim2.new(0, 8, 0, 48)
+        H.Card.Position = UDim2.new(0, 8, 0, 28)
         if H.Body then H.Body.Visible = false end
         if H.SubLbl then H.SubLbl.Visible = false end
         if H.TitleLbl then
-            H.TitleLbl.Position = UDim2.new(0, 41, 0, 9)
+            H.TitleLbl.Position = UDim2.new(0, 52, 0, 5)
+            H.TitleLbl.Size = UDim2.new(1, -172, 0, 17)
             H.TitleLbl.TextSize = 11
         end
         if H.ToggleBtn then H.ToggleBtn.Text = "+" end
     else
-        H.Card.Size = UDim2.new(0, 424, 0, 304)
-        H.Card.AnchorPoint = Vector2.new(0.5, 0.5)
+        H.Card.Size = UDim2.new(0, CARD_W, 0, CARD_H)
         if H.SavedPos then
+            H.Card.AnchorPoint = Vector2.new(0.5, 0.5)
             H.Card.Position = H.SavedPos
         else
-            H.Card.Position = UDim2.new(0.5, 0, 0.5, 0)
+            H.Card.AnchorPoint = Vector2.new(0.5, 0)
+            H.Card.Position = UDim2.new(0.5, 0, 0, 26)
         end
         if H.Body then H.Body.Visible = true end
         if H.SubLbl then H.SubLbl.Visible = true end
         if H.TitleLbl then
-            H.TitleLbl.Position = UDim2.new(0, 41, 0, 4)
-            H.TitleLbl.TextSize = 14
+            H.TitleLbl.Position = UDim2.new(0, 52, 0, 4)
+            H.TitleLbl.Size = UDim2.new(0, 108, 0, 18)
+            H.TitleLbl.TextSize = 13
         end
         if H.ToggleBtn then H.ToggleBtn.Text = "-" end
     end
@@ -9133,32 +9160,32 @@ local function BindDrag(header, card)
     if c3 then dc[#dc + 1] = c3 end
 end
 
-local function BuildKpiTile(parent, name, xPos, yPos, width, height, accentColor, labelText)
+local function BuildStatStrip(parent, name, xPos, yPos, width, height, accentColor, v1Color, v2Color, tagText)
     local tile = Instance.new("Frame")
     tile.Name = name
-    tile.BackgroundColor3 = Color3.fromRGB(19, 23, 34)
+    tile.BackgroundColor3 = Color3.fromRGB(17, 27, 48)
     tile.BorderSizePixel = 0
     tile.Position = UDim2.new(0, xPos, 0, yPos)
     tile.Size = UDim2.new(0, width, 0, height)
     tile.Parent = parent
     AddCorner(tile, 7)
-    AddStroke(tile, Color3.fromRGB(38, 46, 66), 1, 0.15)
+    AddStroke(tile, Color3.fromRGB(44, 62, 96), 1, 0.25)
 
     local bar = Instance.new("Frame")
     bar.Name = "Accent"
     bar.BackgroundColor3 = accentColor
     bar.BorderSizePixel = 0
-    bar.Position = UDim2.new(0, 0, 0, 6)
-    bar.Size = UDim2.new(0, 3, 1, -12)
+    bar.Position = UDim2.new(0, 0, 0, 4)
+    bar.Size = UDim2.new(0, 4, 1, -8)
     bar.Parent = tile
     AddCorner(bar, 2)
 
-    MakeLabel(tile, "Cap", UDim2.new(0, 9, 0, 3), UDim2.new(1, -14, 0, 12),
-        labelText, Color3.fromRGB(132, 146, 176), 9, Enum.Font.GothamBold)
-    local v1 = MakeLabel(tile, "V1", UDim2.new(0, 9, 0, 15), UDim2.new(1, -14, 0, 15),
-        "-", Color3.fromRGB(244, 247, 255), 11, Enum.Font.GothamBold)
-    local v2 = MakeLabel(tile, "V2", UDim2.new(0, 9, 0, 30), UDim2.new(1, -14, 0, 13),
-        "-", Color3.fromRGB(168, 180, 206), 10, Enum.Font.Gotham)
+    local v1 = MakeLabel(tile, "V1", UDim2.new(0, 9, 0, 1), UDim2.new(1, -46, 0, 15),
+        "-", v1Color or Color3.fromRGB(248, 250, 252), 12, Enum.Font.GothamBlack)
+    local v2 = MakeLabel(tile, "V2", UDim2.new(0, 9, 0, 15), UDim2.new(1, -13, 0, 13),
+        "-", v2Color or Color3.fromRGB(203, 213, 225), 11, Enum.Font.GothamBold)
+    MakeLabel(tile, "Tag", UDim2.new(1, -38, 0, 2), UDim2.new(0, 33, 0, 12),
+        tagText or "", accentColor, 9, Enum.Font.GothamBlack, Enum.TextXAlignment.Right)
     return { frame = tile, v1 = v1, v2 = v2 }
 end
 
@@ -9171,206 +9198,260 @@ local function BuildHud()
     gui.IgnoreGuiInset = true
     gui.DisplayOrder = 60
 
+    -- Full-screen Elbans Lagoon Dark Backdrop (kills grey 3D-off void)
     local backdrop = Instance.new("Frame")
     backdrop.Name = "DuckDimBackdrop"
-    backdrop.BackgroundColor3 = Color3.fromRGB(7, 9, 14)
-    backdrop.BackgroundTransparency = 0.25
+    backdrop.BackgroundColor3 = Color3.fromRGB(7, 11, 20)
+    backdrop.BackgroundTransparency = 0.04
     backdrop.BorderSizePixel = 0
     backdrop.Size = UDim2.new(1, 0, 1, 0)
     backdrop.Visible = false
     backdrop.Parent = gui
+    local bgGrad = Instance.new("UIGradient")
+    bgGrad.Color = ColorSequence.new({
+        ColorSequenceKeypoint.new(0, Color3.fromRGB(9, 14, 28)),
+        ColorSequenceKeypoint.new(0.55, Color3.fromRGB(6, 10, 19)),
+        ColorSequenceKeypoint.new(1, Color3.fromRGB(8, 20, 32)),
+    })
+    bgGrad.Rotation = 135
+    bgGrad.Parent = backdrop
 
     local card = Instance.new("Frame")
     card.Name = "DuckKaitunCard"
-    card.BackgroundColor3 = Color3.fromRGB(13, 16, 24)
-    card.BackgroundTransparency = 0.04
+    card.BackgroundColor3 = Color3.fromRGB(12, 19, 34)
+    card.BackgroundTransparency = 0.02
     card.BorderSizePixel = 0
     card.ClipsDescendants = true
     card.Active = true
-    card.AnchorPoint = Vector2.new(0.5, 0.5)
-    card.Position = UDim2.new(0.5, 0, 0.5, 0)
-    card.Size = UDim2.new(0, 424, 0, 304)
+    card.AnchorPoint = Vector2.new(0.5, 0)
+    card.Position = UDim2.new(0.5, 0, 0, 26)
+    card.Size = UDim2.new(0, CARD_W, 0, CARD_H)
     card.Parent = gui
     local uiScale = Instance.new("UIScale")
     uiScale.Name = "ViewportScale"
     uiScale.Scale = 1
     uiScale.Parent = card
     H.UiScale = uiScale
-    AddCorner(card, 12)
-    AddStroke(card, Color3.fromRGB(255, 190, 46), 1.5, 0.18)
+    AddCorner(card, 10)
+    AddStroke(card, Color3.fromRGB(255, 200, 50), 1.5, 0.2)
 
     local cardGrad = Instance.new("UIGradient")
     cardGrad.Color = ColorSequence.new({
-        ColorSequenceKeypoint.new(0, Color3.fromRGB(20, 24, 36)),
-        ColorSequenceKeypoint.new(1, Color3.fromRGB(11, 13, 20)),
+        ColorSequenceKeypoint.new(0, Color3.fromRGB(17, 26, 46)),
+        ColorSequenceKeypoint.new(1, Color3.fromRGB(9, 14, 26)),
     })
-    cardGrad.Rotation = 135
+    cardGrad.Rotation = 145
     cardGrad.Parent = card
 
-    -- Top Duck Gold Trim Line
+    -- Top Golden-Mallard Ribbon
     local topTrim = Instance.new("Frame")
     topTrim.Name = "TopTrim"
     topTrim.BorderSizePixel = 0
     topTrim.Position = UDim2.new(0, 0, 0, 0)
     topTrim.Size = UDim2.new(1, 0, 0, 3)
-    topTrim.BackgroundColor3 = Color3.fromRGB(255, 196, 48)
+    topTrim.BackgroundColor3 = Color3.fromRGB(255, 205, 56)
     topTrim.Parent = card
+    local trimGrad = Instance.new("UIGradient")
+    trimGrad.Color = ColorSequence.new({
+        ColorSequenceKeypoint.new(0, Color3.fromRGB(255, 224, 72)),
+        ColorSequenceKeypoint.new(0.55, Color3.fromRGB(255, 159, 28)),
+        ColorSequenceKeypoint.new(1, Color3.fromRGB(45, 212, 191)),
+    })
+    trimGrad.Parent = topTrim
 
-    -- Header Bar
+    -- Compact Crisp Header (25px)
     local header = Instance.new("Frame")
     header.Name = "Header"
-    header.BackgroundColor3 = Color3.fromRGB(17, 21, 32)
-    header.BackgroundTransparency = 0.2
+    header.BackgroundColor3 = Color3.fromRGB(18, 28, 50)
+    header.BackgroundTransparency = 0.15
     header.BorderSizePixel = 0
     header.Position = UDim2.new(0, 0, 0, 3)
-    header.Size = UDim2.new(1, 0, 0, 36)
+    header.Size = UDim2.new(1, 0, 0, 25)
     header.Active = true
     header.Parent = card
 
     local badge = Instance.new("TextLabel")
     badge.Name = "DuckBadge"
-    badge.BackgroundColor3 = Color3.fromRGB(255, 190, 42)
+    badge.BackgroundColor3 = Color3.fromRGB(255, 200, 50)
     badge.BorderSizePixel = 0
-    badge.Position = UDim2.new(0, 10, 0, 6)
-    badge.Size = UDim2.new(0, 24, 0, 22)
-    badge.Text = "DK"
-    badge.TextColor3 = Color3.fromRGB(18, 20, 28)
+    badge.Position = UDim2.new(0, 6, 0, 4)
+    badge.Size = UDim2.new(0, 40, 0, 17)
+    badge.Text = "DUCK"
+    badge.TextColor3 = Color3.fromRGB(15, 23, 42)
     badge.Font = Enum.Font.GothamBlack
-    badge.TextSize = 11
+    badge.TextSize = 10
     badge.Parent = header
-    AddCorner(badge, 6)
+    AddCorner(badge, 5)
 
-    H.TitleLbl = MakeLabel(header, "Title", UDim2.new(0, 41, 0, 4), UDim2.new(1, -172, 0, 16),
-        "DUCK KAITUN", Color3.fromRGB(255, 214, 92), 14, Enum.Font.GothamBlack)
-    H.SubLbl = MakeLabel(header, "SubTitle", UDim2.new(0, 41, 0, 19), UDim2.new(1, -172, 0, 13),
-        "Rank Speedrun", Color3.fromRGB(145, 160, 190), 10, Enum.Font.Gotham)
+    H.TitleLbl = MakeLabel(header, "Title", UDim2.new(0, 52, 0, 4), UDim2.new(0, 108, 0, 18),
+        "DUCK KAITUN", Color3.fromRGB(255, 224, 102), 13, Enum.Font.GothamBlack)
+    H.SubLbl = MakeLabel(header, "SubTitle", UDim2.new(0, 160, 0, 5), UDim2.new(1, -284, 0, 16),
+        "Rank V3", Color3.fromRGB(148, 163, 184), 11, Enum.Font.GothamBold)
 
     local dot = Instance.new("Frame")
     dot.Name = "LiveDot"
     dot.BackgroundColor3 = Color3.fromRGB(52, 211, 153)
     dot.BorderSizePixel = 0
-    dot.Position = UDim2.new(1, -126, 0, 13)
+    dot.Position = UDim2.new(1, -120, 0, 9)
     dot.Size = UDim2.new(0, 7, 0, 7)
     dot.Parent = header
     AddCorner(dot, 4)
+    H.LiveDot = dot
 
-    H.TimeLbl = MakeLabel(header, "Uptime", UDim2.new(1, -116, 0, 9), UDim2.new(0, 58, 0, 15),
-        "00:00:00", Color3.fromRGB(170, 245, 205), 11, Enum.Font.Code, Enum.TextXAlignment.Left)
+    H.TimeLbl = MakeLabel(header, "Uptime", UDim2.new(1, -110, 0, 4), UDim2.new(0, 60, 0, 17),
+        "00:00:00", Color3.fromRGB(110, 231, 183), 11, Enum.Font.GothamBold, Enum.TextXAlignment.Left)
 
     local dimBtn = Instance.new("TextButton")
     dimBtn.Name = "DimBtn"
-    dimBtn.BackgroundColor3 = Color3.fromRGB(26, 32, 46)
+    dimBtn.BackgroundColor3 = Color3.fromRGB(255, 200, 50)
     dimBtn.BorderSizePixel = 0
-    dimBtn.Position = UDim2.new(1, -55, 0, 6)
-    dimBtn.Size = UDim2.new(0, 24, 0, 22)
+    dimBtn.Position = UDim2.new(1, -48, 0, 4)
+    dimBtn.Size = UDim2.new(0, 22, 0, 17)
     dimBtn.Text = "BG"
-    dimBtn.TextColor3 = Color3.fromRGB(185, 198, 224)
-    dimBtn.Font = Enum.Font.GothamBold
+    dimBtn.TextColor3 = Color3.fromRGB(15, 23, 42)
+    dimBtn.Font = Enum.Font.GothamBlack
     dimBtn.TextSize = 9
     dimBtn.Parent = header
-    AddCorner(dimBtn, 5)
+    AddCorner(dimBtn, 4)
 
     local tglBtn = Instance.new("TextButton")
     tglBtn.Name = "ToggleBtn"
-    tglBtn.BackgroundColor3 = Color3.fromRGB(30, 38, 56)
+    tglBtn.BackgroundColor3 = Color3.fromRGB(32, 46, 74)
     tglBtn.BorderSizePixel = 0
-    tglBtn.Position = UDim2.new(1, -28, 0, 6)
-    tglBtn.Size = UDim2.new(0, 22, 0, 22)
+    tglBtn.Position = UDim2.new(1, -24, 0, 4)
+    tglBtn.Size = UDim2.new(0, 19, 0, 17)
     tglBtn.Text = "-"
-    tglBtn.TextColor3 = Color3.fromRGB(240, 244, 255)
-    tglBtn.Font = Enum.Font.GothamBold
-    tglBtn.TextSize = 14
+    tglBtn.TextColor3 = Color3.fromRGB(248, 250, 252)
+    tglBtn.Font = Enum.Font.GothamBlack
+    tglBtn.TextSize = 13
     tglBtn.Parent = header
-    AddCorner(tglBtn, 5)
+    AddCorner(tglBtn, 4)
 
-    -- Body Container
+    -- Body Container (380 x 166)
     local body = Instance.new("Frame")
     body.Name = "Body"
     body.BackgroundTransparency = 1
     body.BorderSizePixel = 0
-    body.Position = UDim2.new(0, 10, 0, 44)
-    body.Size = UDim2.new(1, -20, 1, -52)
+    body.Position = UDim2.new(0, 6, 0, 31)
+    body.Size = UDim2.new(1, -12, 1, -34)
     body.Parent = card
 
-    -- Rank & Rebirth Hero Box
+    -- 1. Rank Hero Block (47px high)
     local hero = Instance.new("Frame")
     hero.Name = "RankHero"
-    hero.BackgroundColor3 = Color3.fromRGB(20, 25, 38)
+    hero.BackgroundColor3 = Color3.fromRGB(19, 30, 54)
     hero.BorderSizePixel = 0
     hero.Position = UDim2.new(0, 0, 0, 0)
-    hero.Size = UDim2.new(1, 0, 0, 58)
+    hero.Size = UDim2.new(1, 0, 0, 47)
     hero.Parent = body
     AddCorner(hero, 8)
-    AddStroke(hero, Color3.fromRGB(54, 64, 92), 1, 0.2)
+    AddStroke(hero, Color3.fromRGB(255, 200, 50), 1, 0.55)
 
-    H.RankMainLbl = MakeLabel(hero, "RankMain", UDim2.new(0, 10, 0, 5), UDim2.new(0.55, 0, 0, 18),
-        "RANK 1  |  REBIRTH 0", Color3.fromRGB(255, 255, 255), 14, Enum.Font.GothamBlack)
-    H.RateLbl = MakeLabel(hero, "RateEta", UDim2.new(0.50, 0, 0, 6), UDim2.new(0.50, -10, 0, 16),
-        "0.0*/h  |  Target R57", Color3.fromRGB(125, 211, 252), 10, Enum.Font.GothamBold, Enum.TextXAlignment.Right)
+    local heroBar = Instance.new("Frame")
+    heroBar.Name = "HeroBar"
+    heroBar.BackgroundColor3 = Color3.fromRGB(255, 200, 50)
+    heroBar.BorderSizePixel = 0
+    heroBar.Position = UDim2.new(0, 0, 0, 5)
+    heroBar.Size = UDim2.new(0, 4, 1, -10)
+    heroBar.Parent = hero
+    AddCorner(heroBar, 2)
 
-    H.StarLbl = MakeLabel(hero, "StarsInfo", UDim2.new(0, 10, 0, 24), UDim2.new(1, -20, 0, 13),
-        "Stars: 0 / 13 (0%)", Color3.fromRGB(255, 214, 92), 11, Enum.Font.GothamBold)
+    H.RankMainLbl = MakeLabel(hero, "RankMain", UDim2.new(0, 9, 0, 2), UDim2.new(0.60, 0, 0, 19),
+        "RANK 1 • NOOB | RB 0", Color3.fromRGB(255, 255, 255), 15, Enum.Font.GothamBlack)
+    H.RateLbl = MakeLabel(hero, "RateEta", UDim2.new(0.56, 0, 0, 4), UDim2.new(0.44, -8, 0, 16),
+        "0.0*/h | Goal R57", Color3.fromRGB(56, 189, 248), 11, Enum.Font.GothamBlack, Enum.TextXAlignment.Right)
+
+    H.StarLbl = MakeLabel(hero, "StarsInfo", UDim2.new(0, 9, 0, 20), UDim2.new(0.60, 0, 0, 14),
+        "Stars: 0 / 13 (0%)", Color3.fromRGB(253, 224, 71), 11, Enum.Font.GothamBold)
+    H.QuestTotalsLbl = MakeLabel(hero, "QTotals", UDim2.new(0.58, 0, 0, 20), UDim2.new(0.42, -8, 0, 14),
+        "Cleared: 0 (+0*)", Color3.fromRGB(110, 231, 183), 11, Enum.Font.GothamBold, Enum.TextXAlignment.Right)
 
     local barTrack = Instance.new("Frame")
     barTrack.Name = "ProgressTrack"
-    barTrack.BackgroundColor3 = Color3.fromRGB(30, 37, 54)
+    barTrack.BackgroundColor3 = Color3.fromRGB(30, 45, 76)
     barTrack.BorderSizePixel = 0
-    barTrack.Position = UDim2.new(0, 10, 0, 41)
-    barTrack.Size = UDim2.new(1, -20, 0, 9)
+    barTrack.Position = UDim2.new(0, 9, 0, 36)
+    barTrack.Size = UDim2.new(1, -17, 0, 8)
     barTrack.Parent = hero
-    AddCorner(barTrack, 5)
+    AddCorner(barTrack, 4)
 
     local barFill = Instance.new("Frame")
     barFill.Name = "Fill"
-    barFill.BackgroundColor3 = Color3.fromRGB(255, 196, 46)
+    barFill.BackgroundColor3 = Color3.fromRGB(255, 200, 50)
     barFill.BorderSizePixel = 0
-    barFill.Size = UDim2.new(0, 4, 1, 0)
+    barFill.Size = UDim2.new(0, 6, 1, 0)
     barFill.Parent = barTrack
-    AddCorner(barFill, 5)
+    AddCorner(barFill, 4)
     local fillGrad = Instance.new("UIGradient")
     fillGrad.Color = ColorSequence.new({
-        ColorSequenceKeypoint.new(0, Color3.fromRGB(255, 219, 88)),
+        ColorSequenceKeypoint.new(0, Color3.fromRGB(254, 240, 138)),
+        ColorSequenceKeypoint.new(0.5, Color3.fromRGB(255, 196, 46)),
         ColorSequenceKeypoint.new(1, Color3.fromRGB(249, 115, 22)),
     })
     fillGrad.Parent = barFill
 
-    -- 2x2 Stat Tiles (each 198x46, gap 8)
-    H.Tiles.Zone = BuildKpiTile(body, "ZoneTile", 0, 65, 198, 46, Color3.fromRGB(255, 196, 46), "WORLD & ZONE")
-    H.Tiles.Team = BuildKpiTile(body, "TeamTile", 206, 65, 198, 46, Color3.fromRGB(56, 189, 248), "TEAM & HATCH")
-    H.Tiles.Econ = BuildKpiTile(body, "EconTile", 0, 117, 198, 46, Color3.fromRGB(251, 146, 60), "ECONOMY")
-    H.Tiles.Perf = BuildKpiTile(body, "PerfTile", 206, 117, 198, 46, Color3.fromRGB(52, 211, 153), "LIVE SPEEDRUN")
+    -- 2. 2x2 Wide Stat Strips (187x29 each, zero small caption overhead)
+    H.Tiles.Zone = BuildStatStrip(body, "ZoneTile", 0, 51, 187, 29,
+        Color3.fromRGB(251, 191, 36), Color3.fromRGB(254, 240, 138), Color3.fromRGB(203, 213, 225), "ZONE")
+    H.Tiles.Team = BuildStatStrip(body, "TeamTile", 193, 51, 187, 29,
+        Color3.fromRGB(56, 189, 248), Color3.fromRGB(186, 230, 253), Color3.fromRGB(203, 213, 225), "TEAM")
+    H.Tiles.Econ = BuildStatStrip(body, "EconTile", 0, 84, 187, 29,
+        Color3.fromRGB(251, 146, 60), Color3.fromRGB(254, 215, 170), Color3.fromRGB(103, 232, 249), "ECON")
+    H.Tiles.Perf = BuildStatStrip(body, "PerfTile", 193, 84, 187, 29,
+        Color3.fromRGB(52, 211, 153), Color3.fromRGB(110, 231, 183), Color3.fromRGB(203, 213, 225), "RUN")
 
-    -- Active Quests Section
+    -- 3. Active Quests 2x2 Grid Panel (49px high)
     local qBox = Instance.new("Frame")
     qBox.Name = "QuestPanel"
-    qBox.BackgroundColor3 = Color3.fromRGB(18, 22, 32)
+    qBox.BackgroundColor3 = Color3.fromRGB(15, 23, 40)
     qBox.BorderSizePixel = 0
-    qBox.Position = UDim2.new(0, 0, 0, 170)
-    qBox.Size = UDim2.new(1, 0, 0, 82)
+    qBox.Position = UDim2.new(0, 0, 0, 117)
+    qBox.Size = UDim2.new(1, 0, 0, 49)
     qBox.Parent = body
     AddCorner(qBox, 8)
-    AddStroke(qBox, Color3.fromRGB(38, 46, 66), 1, 0.15)
+    AddStroke(qBox, Color3.fromRGB(41, 58, 92), 1, 0.25)
 
-    MakeLabel(qBox, "QCap", UDim2.new(0, 9, 0, 4), UDim2.new(0.55, 0, 0, 12),
-        "ACTIVE RANK QUESTS", Color3.fromRGB(255, 214, 92), 9, Enum.Font.GothamBold)
-    H.QuestTotalsLbl = MakeLabel(qBox, "QTotals", UDim2.new(0.5, 0, 0, 4), UDim2.new(0.5, -9, 0, 12),
-        "Cleared: 0 (+0*)", Color3.fromRGB(160, 174, 204), 9, Enum.Font.GothamBold, Enum.TextXAlignment.Right)
+    MakeLabel(qBox, "QCap", UDim2.new(0, 8, 0, 2), UDim2.new(0.45, 0, 0, 12),
+        "ACTIVE QUESTS", Color3.fromRGB(250, 204, 21), 10, Enum.Font.GothamBlack)
+    H.QuestSubLbl = MakeLabel(qBox, "QSub", UDim2.new(0.45, 0, 0, 2), UDim2.new(0.55, -8, 0, 12),
+        "0 errors  |  Auto Speedrun", Color3.fromRGB(148, 163, 184), 10, Enum.Font.GothamBold, Enum.TextXAlignment.Right)
 
     for idx = 1, 4 do
-        local rowY = 18 + (idx - 1) * 15
+        local col = (idx - 1) % 2
+        local rIdx = mfloor((idx - 1) / 2)
+        local cellX = (col == 0) and 4 or 192
+        local cellY = (rIdx == 0) and 15 or 32
+
         local row = Instance.new("Frame")
         row.Name = "QRow" .. tostring(idx)
-        row.BackgroundTransparency = 1
-        row.Position = UDim2.new(0, 9, 0, rowY)
-        row.Size = UDim2.new(1, -18, 0, 14)
+        row.BackgroundColor3 = Color3.fromRGB(22, 34, 60)
+        row.BorderSizePixel = 0
+        row.ClipsDescendants = true
+        row.Position = UDim2.new(0, cellX, 0, cellY)
+        row.Size = UDim2.new(0, 184, 0, 15)
         row.Visible = false
         row.Parent = qBox
+        AddCorner(row, 4)
 
-        local lbl = MakeLabel(row, "Text", UDim2.new(0, 0, 0, 0), UDim2.new(1, -40, 1, 0),
-            "", Color3.fromRGB(224, 232, 248), 10, Enum.Font.Code)
-        local starBadge = MakeLabel(row, "Stars", UDim2.new(1, -36, 0, 0), UDim2.new(0, 36, 1, 0),
-            "", Color3.fromRGB(255, 214, 92), 10, Enum.Font.GothamBold, Enum.TextXAlignment.Right)
-        H.QuestRows[idx] = { row = row, lbl = lbl, star = starBadge }
+        local qFill = Instance.new("Frame")
+        qFill.Name = "QFill"
+        qFill.BackgroundColor3 = Color3.fromRGB(56, 189, 248)
+        qFill.BorderSizePixel = 0
+        qFill.Position = UDim2.new(0, 0, 1, -2)
+        qFill.Size = UDim2.new(0, 2, 0, 2)
+        qFill.Parent = row
+        local qfGrad = Instance.new("UIGradient")
+        qfGrad.Color = ColorSequence.new({
+            ColorSequenceKeypoint.new(0, Color3.fromRGB(255, 200, 50)),
+            ColorSequenceKeypoint.new(1, Color3.fromRGB(45, 212, 191)),
+        })
+        qfGrad.Parent = qFill
+
+        local lbl = MakeLabel(row, "Text", UDim2.new(0, 5, 0, 0), UDim2.new(1, -33, 1, -2),
+            "", Color3.fromRGB(241, 245, 249), 10, Enum.Font.GothamBold)
+        local starBadge = MakeLabel(row, "Stars", UDim2.new(1, -28, 0, 0), UDim2.new(0, 24, 1, -2),
+            "", Color3.fromRGB(253, 224, 71), 10, Enum.Font.GothamBlack, Enum.TextXAlignment.Right)
+        H.QuestRows[idx] = { row = row, lbl = lbl, star = starBadge, fill = qFill }
     end
 
     H.Gui = gui
@@ -9389,7 +9470,7 @@ local function BuildHud()
     if not H.InitFlags then
         H.InitFlags = true
         H.Collapsed = Config.HudStartMinimized == true
-        H.Dimmed = Config.HudDimBackdrop == true
+        H.Dimmed = Config.HudDimBackdrop ~= false
     end
     ApplyVisualState()
 
@@ -9414,27 +9495,43 @@ local function CountTableEntries(t)
     return n
 end
 
-local function ReadEquippedCountFast()
+local function ReadEquippedCountFast(save)
     local pc = DK2.Mod("PetCmds")
     if pc and type(pc.GetEquipped) == "function" then
-        local ok, eq = pcall(pc.GetEquipped)
-        if ok and type(eq) == "table" then return CountTableEntries(eq) end
+        local ok, eq = DK2.CallAsGame0(pc.GetEquipped)
+        if ok and type(eq) == "table" then
+            local n = CountTableEntries(eq)
+            if n > 0 then return n end
+        end
     end
     local pp = DK2.Mod("PlayerPet")
     if pp and type(pp.GetByPlayer) == "function" and DK2.LP then
         local ok, list = pcall(pp.GetByPlayer, DK2.LP)
-        if ok and type(list) == "table" then return CountTableEntries(list) end
+        if ok and type(list) == "table" then
+            local n = CountTableEntries(list)
+            if n > 0 then return n end
+        end
+    end
+    if type(save) == "table" and type(save.EquippedPets) == "table" then
+        return CountTableEntries(save.EquippedPets)
     end
     return 0
 end
 
 local function FormatQuestLabel(g)
     local t = tonumber(g.Type) or 0
-    local base = GOAL_NAMES[t] or ("Goal #" .. tostring(t))
+    local base = GOAL_NAMES[t] or ("G#" .. tostring(t))
     if t == 1 and type(g.BreakableType) == "string" and g.BreakableType ~= "" then
-        return tostring(g.BreakableType) .. " Breakables"
+        return tostring(g.BreakableType) .. " Brk"
     end
     return base
+end
+
+local function FormatCountShort(n)
+    if n >= 10000 then
+        return FormatCompact(n)
+    end
+    return tostring(n)
 end
 
 local function BySlotAsc(a, b)
@@ -9490,7 +9587,7 @@ function H.Step()
     end
 
     local unlockedZones = CountTableEntries(save.UnlockedZones)
-    local eqCount = ReadEquippedCountFast()
+    local eqCount = ReadEquippedCountFast(save)
     local maxEquip = DK2.MaxEquippedPets()
     local eggSlots = (W.GetMaxHatch and W.GetMaxHatch()) or (1 + (tonumber(save.EggSlotsPurchased) or 0))
     local coins = DK2.Currency("Coins")
@@ -9499,26 +9596,29 @@ function H.Step()
     local crafted = (tonumber(DK2.Stats.GoldCrafted) or 0) + (tonumber(DK2.Stats.RainbowCrafted) or 0)
     local fused = tonumber(DK2.Stats.FusedPets) or 0
     local orbs = tonumber(DK2.Stats.OrbsCollected) or 0
+    local errs = tonumber(DK2.Stats.Errors) or 0
     local phase = tostring(DK2.Stats.Phase or "Running")
 
     DK2.EnsureIdentity()
     SyncViewportScale()
 
-    local lpName = DK2.LP and DK2.LP.Name or "Duck"
+    local lpName = tostring((DK2.LP and DK2.LP.Name) or "Duck")
+    local revRaw = tostring(DK2.Revision or "")
+    local revTag = (revRaw ~= "" and (" • " .. revRaw)) or ""
     SetDirtyText("title", H.TitleLbl, "DUCK KAITUN")
-    SetDirtyText("sub", H.SubLbl, string.format("%s  |  Rank V3 v%s", lpName, DK2.Version))
+    SetDirtyText("sub", H.SubLbl, lpName .. revTag)
     SetDirtyText("time", H.TimeLbl, FormatClock(uptimeSec))
 
-    local rankHead = rankTitle and string.format("RANK %d • %s   |   RB %d", rank, string.upper(rankTitle), rebirths)
-        or string.format("RANK %d   •   REBIRTH %d", rank, rebirths)
+    local rankHead = rankTitle and string.format("RANK %d • %s | RB %d", rank, string.upper(rankTitle), rebirths)
+        or string.format("RANK %d • RB %d", rank, rebirths)
     SetDirtyText("rankMain", H.RankMainLbl, rankHead)
-    SetDirtyText("rate", H.RateLbl, string.format("%.1f*/h   |   Goal R%d", starsPerHour, targetRank))
+    SetDirtyText("rate", H.RateLbl, string.format("%.1f*/h | R%d", starsPerHour, targetRank))
 
     local pct = (needStars > 0) and mclamp(stars / needStars, 0, 1) or 0
     if needStars > 0 then
-        SetDirtyText("stars", H.StarLbl, string.format("Rank Progress: %d / %d Stars (%d%%)", stars, needStars, mfloor(pct * 100)))
+        SetDirtyText("stars", H.StarLbl, string.format("Progress: %d / %d Stars (%d%%)", stars, needStars, mfloor(pct * 100)))
     else
-        SetDirtyText("stars", H.StarLbl, string.format("Rank Stars: %d", stars))
+        SetDirtyText("stars", H.StarLbl, string.format("Stars: %d", stars))
     end
     local fillPx = mclamp(mfloor(pct * 1000), 0, 1000)
     if H.DirtyCache.fill ~= fillPx and H.BarFill then
@@ -9529,12 +9629,12 @@ function H.Step()
     local tz = H.Tiles.Zone
     if tz then
         SetDirtyText("tz1", tz.v1, string.format("#%d %s", zNum, zName))
-        SetDirtyText("tz2", tz.v2, string.format("World %d  •  %d zones", worldN, unlockedZones))
+        SetDirtyText("tz2", tz.v2, string.format("W%d • %d zones", worldN, unlockedZones))
     end
     local tt = H.Tiles.Team
     if tt then
         SetDirtyText("tt1", tt.v1, string.format("Pets %d / %d", eqCount, maxEquip))
-        SetDirtyText("tt2", tt.v2, string.format("Egg Slots %d  •  Hatched %s", eggSlots, FormatCompact(hatched)))
+        SetDirtyText("tt2", tt.v2, string.format("Eggs %d • Hatch %s", eggSlots, FormatCompact(hatched)))
     end
     local te = H.Tiles.Econ
     if te then
@@ -9547,12 +9647,13 @@ function H.Step()
         if fused > 0 then
             SetDirtyText("tp2", tp.v2, string.format("Orbs %s • C%d/F%d", FormatCompact(orbs), crafted, fused))
         else
-            SetDirtyText("tp2", tp.v2, string.format("Orbs %s  •  Craft %d", FormatCompact(orbs), crafted))
+            SetDirtyText("tp2", tp.v2, string.format("Orbs %s • Craft %d", FormatCompact(orbs), crafted))
         end
     end
 
-    SetDirtyText("qTot", H.QuestTotalsLbl, string.format("Cleared: %d  (+%d*)",
+    SetDirtyText("qTot", H.QuestTotalsLbl, string.format("Cleared: %d (+%d*)",
         tonumber(DK2.Stats.QuestsDone) or 0, starsGained))
+    SetDirtyText("qSub", H.QuestSubLbl, string.format("%d err | v%s", errs, tostring(DK2.Version or "2.0.0")))
 
     local rawGoals = type(save.Goals) == "table" and save.Goals or nil
     local gRows = DK2.Buf("rk_hud_grows")
@@ -9584,9 +9685,16 @@ function H.Step()
         if qr then
             if item then
                 if not qr.row.Visible then qr.row.Visible = true end
-                local txt = string.format("[%s] %-16s  %d/%d", item.slot, item.label, item.prog, item.amt)
+                local txt = string.format("[%s] %s %s/%s",
+                    item.slot, item.label, FormatCountShort(item.prog), FormatCountShort(item.amt))
                 SetDirtyText(QR_KEYS[idx], qr.lbl, txt)
                 SetDirtyText(QS_KEYS[idx], qr.star, "+" .. tostring(item.stars) .. "*")
+                local qPct = mclamp(item.prog / item.amt, 0.02, 1)
+                local qFillPx = mclamp(mfloor(qPct * 1000), 20, 1000)
+                if H.DirtyCache[QF_KEYS[idx]] ~= qFillPx and qr.fill then
+                    qr.fill.Size = UDim2.new(qPct, 0, 0, 2)
+                    H.DirtyCache[QF_KEYS[idx]] = qFillPx
+                end
             elseif qr.row.Visible then
                 qr.row.Visible = false
             end
