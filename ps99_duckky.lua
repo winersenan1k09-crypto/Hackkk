@@ -1028,7 +1028,6 @@ local VISUAL_REMOTES = {
     "Pets_ReplicateUnequip",
     "Pets_UpdateTarget",
     "Breakables_UpdatePets",
-    "Breakables_Ping",
     "Breakables_Bonus",
     "Breakables_DestroyEffect",
     "Enchant_Equip_Animation",
@@ -1698,6 +1697,7 @@ local function QueueLeafVfx(queue, root, includeAnimator)
     for i = 1, #desc do
         local inst = desc[i]
         local cn = inst and inst.ClassName
+        if cn == "Highlight" and inst.Parent and inst.Parent.Name == "RenderedEggs" then continue end
         if cn and (LEAF_VFX_CLASSES[cn] or (includeAnimator and cn == "Animator")) then
             EnqueueStrip(queue, inst)
         end
@@ -2664,15 +2664,29 @@ end
 
 local function UnpackTeleportTarget(target)
     if target == nil then return nil, nil end
-    if type(target.GetPivot) == "function" then
-        local okP, cf = pcall(target.GetPivot, target)
-        if okP and cf ~= nil then return cf.Position, cf end
-    end
-    if typeof(target) == "CFrame" or (type(target) == "table" and target.Position ~= nil) then
+    local t = typeof(target)
+    if t == "CFrame" then
         return target.Position, target
-    end
-    if target.X ~= nil and target.Y ~= nil and target.Z ~= nil then
+    elseif t == "Vector3" then
         return target, CFrame.new(target)
+    elseif t == "Instance" then
+        if target:IsA("PVInstance") then
+            local okP, cf = pcall(target.GetPivot, target)
+            if okP and cf ~= nil then return cf.Position, cf end
+        end
+        return nil, nil
+    elseif type(target) == "table" then
+        if type(target.GetPivot) == "function" then
+            local okP, cf = pcall(target.GetPivot, target)
+            if okP and cf ~= nil then return cf.Position, cf end
+        end
+        if typeof(target.CFrame) == "CFrame" then
+            return target.CFrame.Position, target.CFrame
+        elseif target.Position ~= nil then
+            return target.Position, target
+        elseif target.X ~= nil and target.Y ~= nil and target.Z ~= nil then
+            return target, CFrame.new(target)
+        end
     end
     return nil, nil
 end
