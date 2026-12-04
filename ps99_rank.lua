@@ -60,6 +60,8 @@ local DK2_DEFAULTS = {
     TNTIntervalSec = 16,
     TNTMinBreakables = 5,
     AutoHatch = true,
+    AutoPowerHatch = true,
+    AutoAdaptiveZone = true,
     SuppressEggAnimation = true,
     UnlockEggs = true,
     AutoCraft = true,
@@ -74,8 +76,9 @@ local DK2_DEFAULTS = {
     CraftProtectEquipped = true,
     CraftReserveTeamSlots = true,
     AutoFruits = true,
-    FruitTargetStack = 20,
-    FruitMinMissing = 2,
+    FruitTargetStack = 2,
+    FruitQuestReserve = 12,
+    FruitMinMissing = 1,
     AutoEnchants = true,
     Enchants = {},
     AutoPotions = true,
@@ -2851,6 +2854,36 @@ function W.GetZoneWorldNumber(zd)
     return tonumber(zd and zd.WorldNumber) or 1
 end
 
+function W.GetFirstZoneInWorld(worldNum)
+    W.EnsureDirectories()
+    local best, bestN = nil, 999999
+    for zn, zd in pairs(W.ZonesByNum) do
+        if W.GetZoneWorldNumber(zd) == worldNum and zn < bestN then
+            bestN = zn
+            best = zd
+        end
+    end
+    return best
+end
+
+function W.GetCheapestEggInWorld(worldNum)
+    W.EnsureDirectories()
+    local pickNum, pickDef = 999999, nil
+    for en, ed in pairs(W.EggsByNum) do
+        if (tonumber(ed.worldNumber) or 1) == worldNum and en < pickNum then
+            pickNum = en
+            pickDef = ed
+        end
+    end
+    if not pickDef then
+        pickNum = 1
+        pickDef = W.EggsByNum[1]
+    end
+    local price = pickDef and W.GetEggPrice(pickDef) or 90
+    local cur = (pickDef and tostring(pickDef.currency or "Coins")) or "Coins"
+    return pickNum, price, cur, pickDef
+end
+
 function W.CurrentPlaceWorld()
     local pid = game.PlaceId
     if pid == 8737899170 then return 1 end
@@ -3024,9 +3057,10 @@ function W.GoEgg(eggNum)
 
     local pos = FindEggStandPos(eggNum)
     if not pos then
-        -- Stream Spawn Plaza where Eggs.Main lives
-        local spawnAnchor = Vector3.new(82, 22, -210)
-        DK2.SafeTeleport(CFrame.new(spawnAnchor), 0.2, false)
+        local firstZ = W.GetFirstZoneInWorld(wantW)
+        local zPos = firstZ and FindZoneTeleportPos(firstZ._id) or nil
+        local anchor = zPos or Vector3.new(82, 22, -210)
+        DK2.SafeTeleport(CFrame.new(anchor.X, anchor.Y + 3, anchor.Z), 0.2, false)
         pos = FindEggStandPos(eggNum)
     end
     if not pos then return false end
@@ -3091,7 +3125,7 @@ end
 function W.TryHatchEgg(eggNum, maxDesiredCount)
     if not DK2.IsRunning() or Config.AutoHatch == false then return false, "disabled" end
     local now = clock()
-    if (now - W.LastHatchAt) < 0.36 then return false, "debounce" end
+    if (now - W.LastHatchAt) < 0.24 then return false, "debounce" end
     W.EnsureDirectories()
     local ed = W.EggsByNum[eggNum]
     if not ed then return false, "no_egg" end
@@ -3169,7 +3203,7 @@ function W.StepProgression()
     end
 
     if now < W.NextProgAt then return worked end
-    W.NextProgAt = now + 2.0
+    W.NextProgAt = now + 1.0
 
     local save = DK2.SaveGet(false)
     if type(save) ~= "table" then return worked end
@@ -3984,6 +4018,10 @@ local C = {
     BlockedPotions = {},
     PotionCooldown = {},
     PendingPotion = {},
+    QuestPotionNextAt = 0,
+    QuestPotionLastUid = nil :: string?,
+    QuestPotionLastAmt = 0,
+    QuestPotionSkipUntil = {},
     FruitsNextAt = 0,
     GiftsNextAt = 0,
     GiftsDone = false,
@@ -4377,33 +4415,56 @@ function C.TriggerUpgradeEnchant(needAmt)
 end
 
 function C.TriggerUseLowestPotion()
+    local now = clock()
+    if now < C.QuestPotionNextAt then return false end
     local inv = DK2.Inventory("Potion")
     if not inv then return false end
-    local pickUid, pickId, pickTier = nil, nil, 99
+
+    if C.QuestPotionLastUid then
+        local prev = inv[C.QuestPotionLastUid]
+        local prevAmt = type(prev) == "table" and mmax(1, mfloor(tonumber(prev._am) or 1)) or 0
+        if prevAmt >= C.QuestPotionLastAmt then
+            C.QuestPotionSkipUntil[C.QuestPotionLastUid] = now + 90
+        end
+        C.QuestPotionLastUid = nil
+        C.QuestPotionLastAmt = 0
+    end
+
+    local pickUid, pickId, pickTier, pickAmt = nil, nil, 99, 1
     for uid, e in pairs(inv) do
         if type(e) == "table" and e._lk ~= true and type(e.id) == "string" and e.id ~= "The Cocktail" then
-            local tn = mmax(1, mfloor(tonumber(e.tn or e.tier or 1) or 1))
-            if tn < pickTier then
-                pickTier = tn
-                pickUid = tostring(uid)
-                pickId = e.id
+            local suid = tostring(uid)
+            if now >= (C.QuestPotionSkipUntil[suid] or 0) then
+                local tn = mmax(1, mfloor(tonumber(e.tn or e.tier or 1) or 1))
+                if tn < pickTier then
+                    pickTier = tn
+                    pickUid = suid
+                    pickId = e.id
+                    pickAmt = mmax(1, mfloor(tonumber(e._am) or 1))
+                end
             end
         end
     end
     if not pickUid then return false end
+    C.QuestPotionNextAt = now + 1.2
     local pc = DK2.Mod("PotionCmds")
     if pc and type(pc.Consume) == "function" then
         local ok, res = pcall(pc.Consume, pickUid)
         if ok and res ~= false then
+            C.QuestPotionLastUid = pickUid
+            C.QuestPotionLastAmt = pickAmt
             DK2.MarkDirty()
             DK2.Log("INFO", "Quest consumed Potion [%s T%d].", tostring(pickId), pickTier)
             return true
         end
     end
     if Net.Fire1("Potions: Consume", pickUid) then
+        C.QuestPotionLastUid = pickUid
+        C.QuestPotionLastAmt = pickAmt
         DK2.MarkDirty()
         return true
     end
+    C.QuestPotionSkipUntil[pickUid] = now + 90
     return false
 end
 
@@ -4736,7 +4797,17 @@ local function StepFruits(now)
     if not okS or type(snap) ~= "table" then return false end
     local inv = DK2.Inventory("Fruit")
     if not inv then return false end
-    local limit = 20
+
+    local totalAvail = 0
+    for _, data in pairs(inv) do
+        if type(data) == "table" and data._lk ~= true and type(data.id) == "string" then
+            totalAvail = totalAvail + mmax(1, mfloor(tonumber(data._am) or 1))
+        end
+    end
+    local reserve = mmax(0, mfloor(tonumber(Config.FruitQuestReserve) or 12))
+    if totalAvail <= reserve then return false end
+
+    local limit = mmax(1, mfloor(tonumber(Config.FruitTargetStack) or 2))
     if type(fc.ComputeFruitQueueLimit) == "function" then
         local okL, l = DK2.CallAsGame0(fc.ComputeFruitQueueLimit)
         if okL and type(l) == "number" and l >= 1 then limit = mmin(limit, mfloor(l)) end
@@ -4746,8 +4817,10 @@ local function StepFruits(now)
             local entry = snap[data.id]
             local cur = type(entry) == "table" and ((type(entry.Normal) == "table" and #entry.Normal or 0) + (type(entry.Shiny) == "table" and #entry.Shiny or 0)) or 0
             local missing = limit - cur
-            if missing >= 2 then
-                local amt = mmin(missing, mmax(1, mfloor(tonumber(data._am) or 1)))
+            local minMissing = mmax(1, mfloor(tonumber(Config.FruitMinMissing) or 1))
+            local capSpend = totalAvail - reserve
+            if missing >= minMissing and capSpend >= 1 then
+                local amt = mmin(missing, capSpend, mmax(1, mfloor(tonumber(data._am) or 1)))
                 pcall(fc.Consume, tostring(uid), amt)
                 DK2.MarkDirty()
                 return true
@@ -4966,6 +5039,16 @@ local Q = {
     SpawnCooldownUntil = {},
     QuestSnapshot = {},
     HasBoundGoalSig = false,
+
+    PowerEggNum = 0,
+    PowerHatchCooldownAt = 0,
+    OrbMonZone = nil :: string?,
+    OrbMonAt = 0,
+    OrbMonStartCount = 0,
+    KillRateLow = false,
+    FarmBackoff = 0,
+    BackoffRetryAt = 0,
+    LastMaxZoneNum = 0,
 }
 DK2.Quests = Q
 
@@ -5063,14 +5146,25 @@ local function HasFruitAny()
 end
 
 local function HasActiveBreakableMatching(subStr)
-    local folder = DK2.Things("Breakables")
-    if not folder then return false end
     local needle = string.lower(subStr)
-    for _, ch in ipairs(folder:GetChildren()) do
-        local bId = tostring(ch:GetAttribute("BreakableID") or "")
-        local cls = tostring(ch:GetAttribute("BreakableClass") or "")
-        if string.find(string.lower(bId), needle, 1, true) or string.find(string.lower(cls), needle, 1, true) then
-            return true
+    local folder = DK2.Things("Breakables")
+    if folder then
+        for _, ch in ipairs(folder:GetChildren()) do
+            local bId = tostring(ch:GetAttribute("BreakableID") or "")
+            local cls = tostring(ch:GetAttribute("BreakableClass") or "")
+            if string.find(string.lower(bId), needle, 1, true) or string.find(string.lower(cls), needle, 1, true) then
+                return true
+            end
+        end
+    end
+    if type(W.NetBreakables) == "table" then
+        for _, nb in pairs(W.NetBreakables) do
+            if type(nb) == "table" then
+                if string.find(string.lower(tostring(nb.id or "")), needle, 1, true)
+                    or string.find(string.lower(tostring(nb.cls or "")), needle, 1, true) then
+                    return true
+                end
+            end
         end
     end
     return false
@@ -5117,11 +5211,19 @@ local function RunInstantGoals(goalsList, maxEggId, curZone)
                 C.TriggerOpenMiscByNames({ "Enchant Bundle", "Large Enchant Bundle" }, 2)
             end
         elseif t == GOAL.COLLECT_POTION then
-            if C.TriggerOpenMiscByNames({ "Potion Bundle", "Large Potion Bundle", "Gift Bag", "Large Gift Bag" }, 2) then didWork = true end
+            if C.TriggerOpenMiscByNames({ "Potion Bundle", "Large Potion Bundle", "Gift Bag", "Large Gift Bag", "Diamond Gift Bag", "Mini Chest" }, 3) then
+                didWork = true
+            elseif C.TryVendingBuy("Potion") then
+                didWork = true
+            end
         elseif t == GOAL.COLLECT_ENCHANT then
-            if C.TriggerOpenMiscByNames({ "Enchant Bundle", "Large Enchant Bundle", "Gift Bag", "Large Gift Bag" }, 2) then didWork = true end
+            if C.TriggerOpenMiscByNames({ "Enchant Bundle", "Large Enchant Bundle", "Gift Bag", "Large Gift Bag", "Diamond Gift Bag", "Mini Chest" }, 3) then
+                didWork = true
+            elseif C.TryVendingBuy("Enchant") then
+                didWork = true
+            end
         elseif t == GOAL.COLLECT_FRUIT then
-            if C.TriggerOpenMiscByNames({ "Fruit Bundle", "Gift Bag", "Large Gift Bag" }, 2) then didWork = true end
+            if C.TriggerOpenMiscByNames({ "Fruit Bundle", "Gift Bag", "Large Gift Bag", "Diamond Gift Bag", "Mini Chest" }, 3) then didWork = true end
         elseif t == GOAL.OBTAIN_CURRENCY or t == GOAL.OPEN_LOOTBOX then
             if C.TriggerOpenMiscByNames({ "Gift Bag", "Large Gift Bag", "Diamond Gift Bag", "Mini Chest" }, 4) then didWork = true end
         elseif t == GOAL.GOLD_PET then
@@ -5169,14 +5271,14 @@ local COMET_ITEMS = { "Comet" }
 local PINATA_ITEMS = { "Mini Pinata" }
 local LUCKY_ITEMS = { "Mini Lucky Block" }
 
-local function ScorePrimaryGoal(g, coins, maxEggPrice)
+local function ScorePrimaryGoal(g, eggBal, maxEggPrice, cheapBal, cheapPrice)
     local t = g.Type
     local rem = mmax(1, g.Remaining)
     local stars = mmax(1, g.Stars)
 
-    -- Fastest: cheap Cracked Egg (90 coins each, instant burst!)
+    -- Fastest: cheapest egg in current world (instant burst!)
     if t == GOAL.EGG or t == GOAL.PET then
-        if coins >= 90 then
+        if cheapPrice > 0 and cheapBal >= cheapPrice then
             return 1000 * stars - rem * 2, "cheap_egg"
         end
         return 400 * stars, "farm_value"
@@ -5207,7 +5309,7 @@ local function ScorePrimaryGoal(g, coins, maxEggPrice)
 
     -- Best Egg / Hatch Rare / Craft Best Gold/Rainbow
     if t == GOAL.BEST_EGG or t == GOAL.HATCH_RARE_PET or t == GOAL.INDEX_PET or t == GOAL.BEST_GOLD_PET or t == GOAL.BEST_RAINBOW_PET then
-        if maxEggPrice > 0 and coins >= maxEggPrice then
+        if maxEggPrice > 0 and eggBal >= maxEggPrice then
             return 720 * stars - mmin(rem, 50), "best_egg"
         end
         return 520 * stars, "farm_coin_for_egg"
@@ -5287,6 +5389,60 @@ local function FormatQuestSummary(save, goalsList, actionName, bestZoneName)
     DK2.Stats.Summary = DK2.Stats.GoalText
 end
 
+local function ResolveFarmZone(save, maxZ, allowBackoff, now)
+    local bestZoneId = (maxZ and maxZ._id) or "Spawn"
+    if not allowBackoff or Config.AutoAdaptiveZone == false or (Q.FarmBackoff or 0) <= 0 then
+        return bestZoneId
+    end
+    if now >= (Q.BackoffRetryAt or 0) then
+        Q.FarmBackoff = 0
+        Q.KillRateLow = false
+        return bestZoneId
+    end
+    local maxNum = (maxZ and tonumber(maxZ.ZoneNumber)) or 1
+    local wantWorld = (type(W.GetZoneWorldNumber) == "function" and maxZ) and W.GetZoneWorldNumber(maxZ) or 1
+    local unlocked = type(save) == "table" and save.UnlockedZones or nil
+    local targetNum = mmax(1, maxNum - Q.FarmBackoff)
+    for zn = targetNum, 1, -1 do
+        local zd = W.ZonesByNum[zn]
+        if zd and ((type(W.GetZoneWorldNumber) ~= "function") or W.GetZoneWorldNumber(zd) == wantWorld) then
+            if type(unlocked) ~= "table" or unlocked[zd._id] == true then
+                return zd._id
+            end
+        end
+    end
+    return bestZoneId
+end
+
+local function UpdateKillThroughput(zoneId, allowBackoff, now)
+    local orbsNow = tonumber(DK2.Stats and DK2.Stats.OrbsCollected) or 0
+    if Q.OrbMonZone ~= zoneId or Q.OrbMonAt == 0 then
+        Q.OrbMonZone = zoneId
+        Q.OrbMonAt = now
+        Q.OrbMonStartCount = orbsNow
+        return
+    end
+    if (now - Q.OrbMonAt) < 12 then return end
+    local deltaOrbs = orbsNow - (Q.OrbMonStartCount or orbsNow)
+    Q.OrbMonAt = now
+    Q.OrbMonStartCount = orbsNow
+
+    if (W.TargetCount or 0) > 0 and deltaOrbs < 10 then
+        Q.KillRateLow = true
+        if allowBackoff and Config.AutoAdaptiveZone ~= false then
+            local nextBack = mmin(18, (Q.FarmBackoff or 0) + 3)
+            if nextBack ~= Q.FarmBackoff then
+                Q.FarmBackoff = nextBack
+                Q.BackoffRetryAt = now + 150
+                Q.OrbMonZone = nil
+                DK2.Log("INFO", "Low kill speed in [%s] (%d orbs/12s); stepping back %d zones.", tostring(zoneId), deltaOrbs, nextBack)
+            end
+        end
+    else
+        Q.KillRateLow = false
+    end
+end
+
 function Q.Step()
     if not DK2.IsRunning() then return false end
     EnsureGoalListener()
@@ -5294,7 +5450,7 @@ function Q.Step()
 
     local now = clock()
     if now < Q.NextStepAt then return false end
-    Q.NextStepAt = now + 0.45
+    Q.NextStepAt = now + 0.25
 
     local save = DK2.SaveGet(false)
     if type(save) ~= "table" then return false end
@@ -5330,20 +5486,61 @@ function Q.Step()
     end
 
     local maxZ = W.GetMaxOwnedZone()
+    local maxZoneNum = (maxZ and tonumber(maxZ.ZoneNumber)) or 1
+    if maxZoneNum ~= Q.LastMaxZoneNum then
+        Q.LastMaxZoneNum = maxZoneNum
+        Q.FarmBackoff = 0
+        Q.KillRateLow = false
+        Q.OrbMonZone = nil
+    end
+
     local bestZoneId = (maxZ and maxZ._id) or "Spawn"
+    local maxWorld = (type(W.GetZoneWorldNumber) == "function" and maxZ) and W.GetZoneWorldNumber(maxZ) or 1
     local maxEggNum = (maxZ and tonumber(maxZ.MaximumAvailableEgg)) or 1
     local maxEggDef = W.EggsByNum[maxEggNum]
     local maxEggId = maxEggDef and tostring(maxEggDef._id or maxEggDef.name) or nil
     local maxEggPrice = maxEggDef and W.GetEggPrice(maxEggDef) or 0
+    local maxEggCur = (maxEggDef and tostring(maxEggDef.currency or "Coins")) or "Coins"
+    local eggBal = DK2.Currency(maxEggCur)
+
+    local cheapEggNum, cheapEggPrice, cheapEggCur = 1, 90, "Coins"
+    if type(W.GetCheapestEggInWorld) == "function" then
+        cheapEggNum, cheapEggPrice, cheapEggCur = W.GetCheapestEggInWorld(maxWorld)
+    end
+    local cheapBal = (cheapEggCur == maxEggCur) and eggBal or DK2.Currency(cheapEggCur)
 
     local goalsList = BuildGoalsList(save)
     RunInstantGoals(goalsList, maxEggId, bestZoneId)
 
+    -- Power-Hatch DPS scaling burst when pet power falls behind zone HP (e.g. starter accounts)
+    if Config.AutoPowerHatch ~= false and maxEggNum >= 4 and maxEggNum >= (Q.PowerEggNum + 4)
+        and maxEggPrice > 0 and now >= (Q.PowerHatchCooldownAt or 0)
+    then
+        local needPower = (Q.KillRateLow == true and eggBal >= maxEggPrice)
+            or (eggBal >= maxEggPrice * 8 and maxEggNum >= (Q.PowerEggNum + 6))
+        if needPower then
+            Q.PowerHatchCooldownAt = now + 10
+            W.HatchUntil = now + 0.7
+            local batch = mmin(W.GetMaxHatch(), 6)
+            local okH, hatched = W.TryHatchEgg(maxEggNum, batch)
+            if okH then
+                Q.PowerEggNum = maxEggNum
+                Q.FarmBackoff = 0
+                Q.KillRateLow = false
+                Q.OrbMonZone = nil
+                DK2.SaveGet(true)
+                local pc = DK2.Mod("PetCmds")
+                if pc and type(pc.EquipBest) == "function" then DK2.CallAsGame0(pc.EquipBest) end
+                DK2.Log("INFO", "Power-Hatched %dx BestEgg #%d (%s) to boost DPS!", tonumber(hatched) or batch, maxEggNum, tostring(maxEggId))
+                return true
+            end
+        end
+    end
+
     -- Pick highest-priority Primary Action
-    local coins = DK2.Currency("Coins")
     local bestScore, bestAction, bestGoal = -1, "farm_value", nil
     for i = 1, #goalsList do
-        local sc, act = ScorePrimaryGoal(goalsList[i], coins, maxEggPrice)
+        local sc, act = ScorePrimaryGoal(goalsList[i], eggBal, maxEggPrice, cheapBal, cheapEggPrice)
         if sc > bestScore then
             bestScore, bestAction, bestGoal = sc, act, goalsList[i]
         end
@@ -5357,23 +5554,30 @@ function Q.Step()
     elseif bestAction == "spawn_luckyblock" then spawnKind = "LuckyBlock" end
 
     W.CoinsReserve = 0
+    local farmZoneId = bestZoneId
     if bestAction == "cheap_egg" then
         DK2.Stats.Phase = "HatchCheap"
         C.WantEnchantRole = "hatch"
         C.WantLuckPotion = false
-        W.HatchUntil = clock() + 1.5
+        W.HatchUntil = clock() + 0.7
         local need = bestGoal and bestGoal.Remaining or 1
-        W.TryHatchEgg(1, need)
+        W.TryHatchEgg(cheapEggNum, need)
     elseif bestAction == "best_egg" then
         DK2.Stats.Phase = "HatchBest"
         C.WantEnchantRole = "hatch"
         C.WantLuckPotion = true
-        W.HatchUntil = clock() + 1.5
+        W.HatchUntil = clock() + 0.7
         local need = (bestGoal and bestGoal.Type == GOAL.BEST_EGG) and bestGoal.Remaining or W.GetMaxHatch()
         W.TryHatchEgg(maxEggNum, need)
     else
         W.HatchUntil = 0
-        DK2.Stats.Phase = "Farming:" .. tostring(bestZoneId)
+        local allowBackoff = (bestAction == "farm_weak_breakable"
+            or bestAction == "farm_coin_breakable"
+            or bestAction == "farm_diamond_breakable"
+            or bestAction == "farm_chest_breakable"
+            or bestAction == "farm_value")
+        farmZoneId = ResolveFarmZone(save, maxZ, allowBackoff, now)
+        DK2.Stats.Phase = "Farming:" .. tostring(farmZoneId)
         C.WantLuckPotion = false
         if bestAction == "farm_coin_for_egg" and maxEggPrice > 0 then
             W.CoinsReserve = maxEggPrice * mmin(3, W.GetMaxHatch())
@@ -5386,7 +5590,7 @@ function Q.Step()
             C.WantEnchantRole = "farm"
         end
 
-        W.TargetZoneId = bestZoneId
+        W.TargetZoneId = farmZoneId
         W.BreakableTypeWant = nil
         if spawnKind then
             W.Mode = "special"
@@ -5403,7 +5607,8 @@ function Q.Step()
             W.Mode = "value"
         end
 
-        if W.GoZone(bestZoneId) then
+        if W.GoZone(farmZoneId) then
+            UpdateKillThroughput(farmZoneId, allowBackoff, now)
             if spawnKind and now >= (Q.SpawnCooldownUntil[spawnKind] or 0) then
                 local tag = (spawnKind == "CoinJar" and "jar") or (spawnKind == "Comet" and "comet")
                     or (spawnKind == "Pinata" and "pinata") or "lucky"
@@ -5418,7 +5623,7 @@ function Q.Step()
 
     if now >= Q.NextSummaryAt then
         Q.NextSummaryAt = now + 4
-        FormatQuestSummary(save, goalsList, bestAction, bestZoneId)
+        FormatQuestSummary(save, goalsList, bestAction, farmZoneId)
     end
     return true
 end
