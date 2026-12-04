@@ -1092,6 +1092,12 @@ local VISUAL_REMOTES = {
     "TechRocketLaunching",
 }
 
+local RANK_KEEP_SIGNALS = {
+    ["Goals_GoalCompleted"] = true,
+    ["Vending Machines: Update Stock"] = true,
+    ["Potions: Expired"] = true,
+}
+
 -- Pure UI/VFX/audio RenderStepped/Stepped client loops (never touch gameplay/plot/pet modules
 -- or coroutine-blocked RenderStepped loops like MysteryStoreCmds.Swap/Pad/BoxDropFx, which are
 -- stopped cleanly via CPU.SyncGameFxHooks() so blocked threads never pile up).
@@ -1257,6 +1263,7 @@ end
 -- (shared NOOP, or a module-owned raw handler) so the event queue never stalls.
 function CPU.MuteRemote(name)
     if CPU.IsWhitelisted(name) then return false end
+    if Config.KeepRankSignals == true and RANK_KEEP_SIGNALS[name] then return false end
     if type(getconnections) ~= "function" then return false end
     local net = GetNetworkFolder()
     local remote = net and net:FindFirstChild(name)
@@ -1501,7 +1508,10 @@ function CPU.SyncMutes(force)
     if not force and (now - CPU.LastMuteSyncAt) < every then return false end
     CPU.LastMuteSyncAt = now
     for i = 1, #VISUAL_REMOTES do
-        CPU.MuteRemote(VISUAL_REMOTES[i])
+        local name = VISUAL_REMOTES[i]
+        if not (Config.KeepRankSignals == true and RANK_KEEP_SIGNALS[name]) then
+            CPU.MuteRemote(name)
+        end
     end
     local extra = Config.MuteRemotesExtra
     if type(extra) == "table" then
@@ -2332,10 +2342,10 @@ end
 
 local function TryRequire(inst)
     if not inst then return nil end
-    local ok, mod = pcall(require, inst)
-    if ok and mod ~= nil then return mod end
     local okGame, gameMod = DK2.CallAsGame1(require, inst)
     if okGame and gameMod ~= nil then return gameMod end
+    local ok, mod = pcall(require, inst)
+    if ok and mod ~= nil then return mod end
     return nil
 end
 
@@ -2378,6 +2388,8 @@ function DK2.DirLookup(dir, key)
     if getmetatable(dir) == nil then
         return rawget(dir, key)
     end
+    local okGame, vGame = DK2.CallAsGame2(IndexRaw, dir, key)
+    if okGame then return vGame end
     local ok, v = pcall(IndexRaw, dir, key)
     if ok then return v end
     return nil
@@ -2653,7 +2665,15 @@ DK2.OnTeardown(function()
     CachedHrp = nil
     CachedThings = nil
     netUnreliableFn = nil
+    DK2._tpBusy = nil
+    SaveCache.Data = nil
     tclear(ThingsChildren)
+    tclear(Net.Remotes)
+    tclear(Net.Fail)
+    tclear(Net.NextAt)
+    tclear(Lib.Cache)
+    tclear(Lib.RetryAt)
+    tclear(Buffers)
 end)
 
 function DK2.HorizontalDist(a, b)
@@ -2705,15 +2725,22 @@ local function MoveHrpCFrame(hrp, destCf)
 end
 
 -- Stream target chunk + anchor root briefly so StreamingEnabled event teleports never drop into void.
-function DK2.SafeTeleport(target, settleSec, skipStream)
-    if not DK2.IsRunning() then return false end
-    local hrp = DK2.HRP()
-    local pos, destCf = UnpackTeleportTarget(target)
-    if not hrp or not pos or not destCf then return false end
+DK2.MachineBusyUntil = 0
 
-    local waitSec = math.clamp(tonumber(settleSec) or 0.08, 0.01, 0.25)
-    DK2.TeleportHoldUntil = clock() + waitSec + 1.0
+function DK2.SetMachineBusy(on, ttlSec)
+    if on then
+        local dur = math.clamp(tonumber(ttlSec) or 6.0, 0.5, 20.0)
+        DK2.MachineBusyUntil = math.max(DK2.MachineBusyUntil or 0, clock() + dur)
+    else
+        DK2.MachineBusyUntil = 0
+    end
+end
 
+function DK2.IsMachineBusy()
+    return (DK2.MachineBusyUntil or 0) > clock()
+end
+
+local function SafeTeleportBody(hrp, pos, destCf, waitSec, skipStream)
     local didStream = false
     local curPos = (hrp.CFrame and hrp.CFrame.Position) or hrp.Position
     if not skipStream and curPos and (DK2.HorizontalDist(curPos, pos) > 30 or math.abs(curPos.Y - pos.Y) > 25) then
@@ -2723,22 +2750,62 @@ function DK2.SafeTeleport(target, settleSec, skipStream)
         Net.Fire1("RequestStreaming", pos)
     end
 
-    -- Clear stale/concurrent teleport anchors on exit so Roblox physics continues replicating HRP CFrame to the server.
-    DK2._tpBusy = (DK2._tpBusy or 0) + 1
     pcall(SetHrpAnchored, hrp, true)
-    local okMove = pcall(MoveHrpCFrame, hrp, destCf)
+    local okCFrame = pcall(MoveHrpCFrame, hrp, destCf)
     if didStream then
         task.wait(waitSec)
     end
-    DK2._tpBusy = math.max(0, (DK2._tpBusy or 1) - 1)
-    if DK2._tpBusy == 0 then
+    return okCFrame == true
+end
+
+function DK2.SafeTeleport(target, settleSec, skipStream)
+    if not DK2.IsRunning() then return false end
+    local hrp = DK2.HRP()
+    local pos, destCf = UnpackTeleportTarget(target)
+    if not hrp or not pos or not destCf then return false end
+
+    local waitSec = math.clamp(tonumber(settleSec) or 0.08, 0.01, 0.25)
+    local now = clock()
+    -- Auto-recover any stale teleport lock left by an aborted caller
+    if (DK2._tpBusy or 0) > 0 and now >= (DK2._tpBusyUntil or 0) then
+        DK2._tpBusy = 0
+        DK2._tpBusyUntil = 0
         pcall(SetHrpAnchored, hrp, false)
     end
-    return okMove == true
+    -- Serialize concurrent tier teleports (Medium vs Slow) instead of overlapping anchors
+    local waitDeadline = now + 0.45
+    while (DK2._tpBusy or 0) > 0 and clock() < (DK2._tpBusyUntil or 0) do
+        if not DK2.IsRunning() or clock() >= waitDeadline then
+            return false
+        end
+        task.wait(0.05)
+        hrp = DK2.HRP()
+        if not hrp then return false end
+    end
+
+    now = clock()
+    DK2.TeleportHoldUntil = now + waitSec + 1.0
+    DK2._tpBusy = 1
+    DK2._tpBusyUntil = now + waitSec + 1.5
+
+    local okExec, okMove = pcall(SafeTeleportBody, hrp, pos, destCf, waitSec, skipStream)
+
+    DK2._tpBusy = 0
+    DK2._tpBusyUntil = 0
+    local curHrp = DK2.HRP() or hrp
+    if curHrp then
+        pcall(SetHrpAnchored, curHrp, false)
+    end
+    return okExec and okMove == true
 end
 
 function DK2.EnsureUnanchored()
-    if (DK2._tpBusy or 0) > 0 then return end
+    local now = clock()
+    if (DK2._tpBusy or 0) > 0 then
+        if now < (DK2._tpBusyUntil or 0) then return end
+        DK2._tpBusy = 0
+        DK2._tpBusyUntil = 0
+    end
     local hrp = DK2.HRP()
     if not hrp then return end
     local okAnc, isAnc = pcall(ReadHrpAnchored, hrp)
