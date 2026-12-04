@@ -3192,6 +3192,28 @@ function W.GetMaxHatch()
     return math.max(1, 1 + bought)
 end
 
+function W.CountEggPetsOwned(eggNum)
+    W.EnsureDirectories()
+    local ed = W.EggsByNum[eggNum]
+    local pets = type(ed) == "table" and ed.pets or nil
+    if type(pets) ~= "table" then return 0 end
+    local set = DK2.Buf("rk_cnt_eggset")
+    for k, row in pairs(pets) do
+        local nm = (type(row) == "table") and (row[1] or row.pet or row.id or row._id) or (type(k) == "string" and k or row)
+        if type(nm) == "string" and nm ~= "" then set[nm] = true end
+    end
+    if next(set) == nil then return 0 end
+    local inv = DK2.Inventory("Pet")
+    if not inv then return 0 end
+    local total = 0
+    for _, e in pairs(inv) do
+        if type(e) == "table" and type(e.id) == "string" and set[e.id] then
+            total = total + math.max(1, math.floor(tonumber(e._am) or 1))
+        end
+    end
+    return total
+end
+
 function W.TryHatchEgg(eggNum, maxDesiredCount)
     if not DK2.IsRunning() or Config.AutoHatch == false then return false, "disabled" end
     local now = clock()
@@ -3493,11 +3515,14 @@ function W.StepProgression()
                             end
                         end
                     else
-                        local okP, price = DK2.CallAsGame1(bal.CalcGatePrice, nxZ)
-                        local curId = tostring(nxZ.Currency or "Coins")
-                        local balAmt = DK2.Currency(curId)
-                        local reserve = (curId == "Coins") and (W.CoinsReserve or 0) or 0
-                        if okP and type(price) == "number" and (balAmt - reserve) >= price then
+                        for _ = 1, 5 do
+                            local okP, price = DK2.CallAsGame1(bal.CalcGatePrice, nxZ)
+                            local curId = tostring(nxZ.Currency or "Coins")
+                            local balAmt = DK2.Currency(curId)
+                            local reserve = (curId == "Coins") and (W.CoinsReserve or 0) or 0
+                            if not (okP and type(price) == "number" and (balAmt - reserve) >= price) then
+                                break
+                            end
                             local okBuy, resBuy, errBuy = Net.Invoke("Zones_RequestPurchase", nxZ._id)
                             if okBuy and resBuy ~= false then
                                 DK2.Stats.ZonesUnlocked = (DK2.Stats.ZonesUnlocked or 0) + 1
@@ -3506,9 +3531,18 @@ function W.StepProgression()
                                 DK2.Log("INFO", "Unlocked Zone #%d [%s] (%s %s)!",
                                     tonumber(nxZ.ZoneNumber) or 0, tostring(nxZ._id), DK2.FormatShort(price), curId)
                                 worked = true
+                                nxZ = W.GetNextZone()
+                                if not nxZ or W.GetZoneWorldNumber(nxZ) ~= curW then break end
+                                maxZNum = (tonumber(nxZ.ZoneNumber) or 1) - 1
+                                if maxZNum >= rebGate then break end
+                                if zc and type(zc.HasCompletedNextZoneQuests) == "function" then
+                                    local okQ2, qRes2 = DK2.CallAsGame0(zc.HasCompletedNextZoneQuests)
+                                    if okQ2 and qRes2 ~= true then break end
+                                end
                             else
                                 W.ZoneFailUntil = now + 4
                                 DK2.LogThrottled("zone_buy_fail", 20, "WARN", "Zone purchase failed [%s]: %s", tostring(nxZ._id), tostring(errBuy or resBuy))
+                                break
                             end
                         end
                     end
@@ -3655,7 +3689,14 @@ local function ScoreBreakable(bId, cls, dist, mode, wantSub)
 
     if mode == "special" then
         if special then return 20000 - dist * 0.1 end
-        return 500 - dist * 0.1
+        -- When filling active CoinJars/events, break smallest breakables first for maximum break turnover!
+        if string.find(lowId, "small", 1, true) or (string.find(lowId, "coins", 1, true) and not string.find(lowId, "large", 1, true)) then
+            return 8000 - dist * 0.1
+        end
+        if string.find(lowId, "medium", 1, true) or string.find(lowId, "present", 1, true) then
+            return 4500 - dist * 0.1
+        end
+        return 1200 - dist * 0.2
     elseif mode == "chest" then
         if string.find(lowId, "chest", 1, true) or lowCls == "chest" then return 20000 - dist * 0.1 end
         -- When waiting for chest spawns, pop small/weak breakables first to force fast respawns
@@ -3671,6 +3712,9 @@ local function ScoreBreakable(bId, cls, dist, mode, wantSub)
         if special then return 5000 - dist * 0.1 end
         if string.find(lowId, "small", 1, true) or (string.find(lowId, "coins", 1, true) and not string.find(lowId, "large", 1, true)) then
             return 6000 - dist * 0.1
+        end
+        if string.find(lowId, "medium", 1, true) or string.find(lowId, "present", 1, true) then
+            return 4000 - dist * 0.1
         end
         return 1200 - dist * 0.2
     elseif mode == "coin" then
@@ -4098,7 +4142,7 @@ function W.StepFast()
     if Config.AutoFarm ~= false and now >= W.HatchUntil then
         EnsureBreakableHook()
         if W.BreakablesDirty or not TargetAlive(W.ActiveTarget) then
-            if (now - W.LastDispatchAt) >= 0.12 then
+            if (now - W.LastDispatchAt) >= 0.04 then
                 W.BreakablesDirty = false
                 W.RefreshTargets(W.TargetZoneId)
                 W.LastDispatchAt = now
@@ -4195,6 +4239,7 @@ local mfloor, mmin, mmax, mclamp, clock = math.floor, math.min, math.max, math.c
 local C = {
     WantEnchantRole = "farm", -- farm | hatch | coin | diamond
     WantLuckPotion = false,
+    WantFlagId = nil :: string?,
 
     RankDoneSig = "",
     RankNextAt = 0,
@@ -4213,6 +4258,9 @@ local C = {
     QuestPotionLastUid = nil :: string?,
     QuestPotionLastAmt = 0,
     QuestPotionSkipUntil = {},
+    QuestFruitSkipUntil = {},
+    UpgradePotNextAt = 0,
+    UpgradeEncNextAt = 0,
     FruitsNextAt = 0,
     GiftsNextAt = 0,
     GiftsDone = false,
@@ -4467,7 +4515,7 @@ local function RunCraftPetsInner(kind, targetCount, restrictEggId, zeroBuffer, r
             local pt = data.pt
             if (wantPt == 0 and pt ~= nil and pt ~= 0) or (wantPt == 1 and pt ~= 1) then continue end
             if Config.CraftProtectLocked ~= false and (data._lk == true or data.l == true or data.lock == true) then continue end
-            if Config.CraftProtectShiny ~= false and data.sh == true then continue end
+            if not zeroBuffer and Config.CraftProtectShiny ~= false and data.sh == true then continue end
             if filterSet and not filterSet[data.id] then continue end
 
             local pd = DK2.DirLookup(petsDir, data.id)
@@ -4556,91 +4604,109 @@ end
 --------------------------------------------------------------------------------
 -- On-Demand Quest Helpers: Potion / Enchant Upgrades, Consume, Bags, Events
 --------------------------------------------------------------------------------
-function C.TriggerUpgradePotion(needAmt)
+local function RunUpgradeMachine(invCat, maxTier, balReqFn, balCostFn, remoteName, machineName, fallbackZone, needAmt, logLabel)
     local bal = DK2.World and DK2.World.Mod("Balancing")
-    local inv = DK2.Inventory("Potion")
-    if not bal or not inv then return false end
+    local inv = DK2.Inventory(invCat)
+    if not bal or not inv then return 0 end
     local gems = DK2.Currency("Diamonds")
-    local bestUid, bestBatch, bestTier = nil, 0, 99
+    local rem = mmax(1, mfloor(tonumber(needAmt) or 1))
+    local upgraded = 0
+    local cands = DK2.Buf("rk_upg_cands")
     for uid, e in pairs(inv) do
         if type(e) == "table" and e._lk ~= true and type(e.id) == "string" then
             local tier = mmax(1, mfloor(tonumber(e.tn or e.tier or 1) or 1))
             local amt = mfloor(tonumber(e._am) or 1)
-            if tier <= 5 and amt >= 2 then
-                local okReq, req = DK2.CallAsGame1(bal.CalcPotionsPerTierRequired, tier)
-                local okCost, cost = DK2.CallAsGame1(bal.CalcPotionUpgradeCost, tier)
+            if tier <= maxTier and amt >= 2 then
+                local okReq, req = DK2.CallAsGame1(bal[balReqFn], tier)
+                local okCost, cost = DK2.CallAsGame1(bal[balCostFn], tier)
                 req = (okReq and type(req) == "number") and mmax(2, mfloor(req)) or 4
-                cost = (okCost and type(cost) == "number") and mmax(0, mfloor(cost)) or 100
+                cost = (okCost and type(cost) == "number") and mmax(0, mfloor(cost)) or 150
                 local crafts = mfloor(amt / req)
-                if crafts >= 1 and gems >= cost and tier < bestTier then
-                    bestTier = tier
-                    bestUid = tostring(uid)
-                    local aff = (cost > 0) and mfloor(gems / cost) or crafts
-                    bestBatch = mmin(crafts, aff, mmax(1, tonumber(needAmt) or 1))
+                if crafts >= 1 and gems >= cost then
+                    cands[#cands + 1] = { uid = tostring(uid), tier = tier, crafts = crafts, cost = cost }
                 end
             end
         end
     end
-    if not bestUid or bestBatch < 1 then return false end
-    local ok, res, err = Net.Invoke("UpgradePotionsMachine_Activate", bestUid, bestBatch)
-    if not (ok and res ~= false) and type(err) == "string" and string.find(string.lower(err), "far", 1, true) then
-        local W = DK2.World
-        if W and W.GoMachine and W.GoMachine("UpgradePotionsMachine", "Dark Forest") then
-            task.wait(0.2)
-            ok, res = Net.Invoke("UpgradePotionsMachine_Activate", bestUid, bestBatch)
+    if #cands == 0 then return 0 end
+    if #cands > 1 then
+        table.sort(cands, function(a, b)
+            if a.tier ~= b.tier then return a.tier < b.tier end
+            return a.crafts > b.crafts
+        end)
+    end
+    for i = 1, mmin(#cands, 6) do
+        if upgraded >= rem then break end
+        local cand = cands[i]
+        local aff = (cand.cost > 0) and mfloor(gems / cand.cost) or cand.crafts
+        local batch = mmin(cand.crafts, aff, rem - upgraded)
+        if batch < 1 then continue end
+        local ok, res, err = Net.Invoke(remoteName, cand.uid, batch)
+        if not (ok and res ~= false) and type(err) == "string" and string.find(string.lower(err), "far", 1, true) then
+            local W = DK2.World
+            if W and W.GoMachine and W.GoMachine(machineName, fallbackZone, true) then
+                task.wait(0.2)
+                ok, res = Net.Invoke(remoteName, cand.uid, batch)
+            end
+        end
+        if ok and res ~= false then
+            upgraded = upgraded + batch
+            gems = gems - cand.cost * batch
+            DK2.MarkDirty()
+            DK2.Log("INFO", "Upgraded +%d %s (Tier %d -> %d).", batch, logLabel, cand.tier, cand.tier + 1)
         end
     end
-    if ok and res ~= false then
-        DK2.MarkDirty()
-        DK2.Log("INFO", "Upgraded +%d Potion (Tier %d -> %d).", bestBatch, bestTier, bestTier + 1)
-        return true
-    end
-    return false
+    return upgraded
+end
+
+function C.TriggerUpgradePotion(needAmt)
+    local now = clock()
+    if now < (C.UpgradePotNextAt or 0) then return false end
+    local done = RunUpgradeMachine("Potion", 5, "CalcPotionsPerTierRequired", "CalcPotionUpgradeCost",
+        "UpgradePotionsMachine_Activate", "UpgradePotionsMachine", "Dark Forest", needAmt, "Potion")
+    C.UpgradePotNextAt = (done > 0) and 0 or (now + 10)
+    return done > 0
 end
 
 function C.TriggerUpgradeEnchant(needAmt)
-    local bal = DK2.World and DK2.World.Mod("Balancing")
-    local inv = DK2.Inventory("Enchant")
-    if not bal or not inv then return false end
-    local gems = DK2.Currency("Diamonds")
-    local bestUid, bestBatch, bestTier = nil, 0, 99
-    for uid, e in pairs(inv) do
-        if type(e) == "table" and e._lk ~= true and type(e.id) == "string" then
-            local tier = mmax(1, mfloor(tonumber(e.tn or e.tier or 1) or 1))
-            local amt = mfloor(tonumber(e._am) or 1)
-            if tier <= 4 and amt >= 2 then
-                local okReq, req = DK2.CallAsGame1(bal.CalcEnchantsPerTierRequired, tier)
-                local okCost, cost = DK2.CallAsGame1(bal.CalcEnchantUpgradeCost, tier)
-                req = (okReq and type(req) == "number") and mmax(2, mfloor(req)) or 4
-                cost = (okCost and type(cost) == "number") and mmax(0, mfloor(cost)) or 250
-                local crafts = mfloor(amt / req)
-                if crafts >= 1 and gems >= cost and tier < bestTier then
-                    bestTier = tier
-                    bestUid = tostring(uid)
-                    local aff = (cost > 0) and mfloor(gems / cost) or crafts
-                    bestBatch = mmin(crafts, aff, mmax(1, tonumber(needAmt) or 1))
+    local now = clock()
+    if now < (C.UpgradeEncNextAt or 0) then return false end
+    local done = RunUpgradeMachine("Enchant", 4, "CalcEnchantsPerTierRequired", "CalcEnchantUpgradeCost",
+        "UpgradeEnchantsMachine_Activate", "UpgradeEnchantsMachine", "Crimson Forest", needAmt, "Enchant")
+    C.UpgradeEncNextAt = (done > 0) and 0 or (now + 10)
+    return done > 0
+end
+
+local function ReadMaxActivePotionTiers(pc)
+    local actMax = DK2.Buf("rk_pot_actmax")
+    local act = nil
+    if pc and type(pc.GetActivePotions) == "function" then
+        local okA, resA = DK2.CallAsGame0(pc.GetActivePotions)
+        if okA and type(resA) == "table" then act = resA end
+    end
+    if not act then
+        local save = DK2.SaveGet(false)
+        act = save and save.Potions or nil
+    end
+    if type(act) == "table" then
+        for potId, row in pairs(act) do
+            if type(row) == "table" then
+                local hi = 0
+                for tKey, exp in pairs(row) do
+                    local tn = tonumber(tKey) or 1
+                    local rem = (type(exp) == "table" and tonumber(exp.TimeLeft or exp.time)) or tonumber(exp) or 0
+                    if rem > 3 and tn > hi then hi = tn end
                 end
+                if hi > 0 then actMax[tostring(potId)] = hi end
+            elseif tonumber(row) and tonumber(row) > 3 then
+                actMax[tostring(potId)] = 1
             end
         end
     end
-    if not bestUid or bestBatch < 1 then return false end
-    local ok, res, err = Net.Invoke("UpgradeEnchantsMachine_Activate", bestUid, bestBatch)
-    if not (ok and res ~= false) and type(err) == "string" and string.find(string.lower(err), "far", 1, true) then
-        local W = DK2.World
-        if W and W.GoMachine and W.GoMachine("UpgradeEnchantsMachine", "Crimson Forest") then
-            task.wait(0.2)
-            ok, res = Net.Invoke("UpgradeEnchantsMachine_Activate", bestUid, bestBatch)
-        end
-    end
-    if ok and res ~= false then
-        DK2.MarkDirty()
-        DK2.Log("INFO", "Upgraded +%d Enchant (Tier %d -> %d).", bestBatch, bestTier, bestTier + 1)
-        return true
-    end
-    return false
+    return actMax
 end
 
-function C.TriggerUseLowestPotion()
+function C.TriggerUseLowestPotion(needAmt)
     local now = clock()
     if now < C.QuestPotionNextAt then return false end
     local inv = DK2.Inventory("Potion")
@@ -4656,41 +4722,56 @@ function C.TriggerUseLowestPotion()
         C.QuestPotionLastAmt = 0
     end
 
-    local pickUid, pickId, pickTier, pickAmt = nil, nil, 99, 1
+    local pc = DK2.Mod("PotionCmds")
+    local actMax = ReadMaxActivePotionTiers(pc)
+
+    -- Prefer usable potions (tier >= active tier for that id) sorted by lowest tier + abundant stack
+    local pickUid, pickId, pickTier, pickAmt, pickScore = nil, nil, 99, 1, -math.huge
     for uid, e in pairs(inv) do
         if type(e) == "table" and e._lk ~= true and type(e.id) == "string" and e.id ~= "The Cocktail" then
             local suid = tostring(uid)
             if now >= (C.QuestPotionSkipUntil[suid] or 0) then
                 local tn = mmax(1, mfloor(tonumber(e.tn or e.tier or 1) or 1))
-                if tn < pickTier then
+                local amt = mmax(1, mfloor(tonumber(e._am) or 1))
+                local actTier = actMax[e.id] or 0
+                local blockedByHigher = (actTier > 0 and tn < actTier)
+                local sc = (blockedByHigher and -10000 or 10000) - tn * 40 + (amt >= 3 and 25 or 0) - (tn >= 9 and 200 or 0)
+                if sc > pickScore then
+                    pickScore = sc
                     pickTier = tn
                     pickUid = suid
                     pickId = e.id
-                    pickAmt = mmax(1, mfloor(tonumber(e._am) or 1))
+                    pickAmt = amt
                 end
             end
         end
     end
-    if not pickUid then return false end
-    C.QuestPotionNextAt = now + 1.2
-    local pc = DK2.Mod("PotionCmds")
-    if pc and type(pc.Consume) == "function" then
-        local ok, res = pcall(pc.Consume, pickUid)
-        if ok and res ~= false then
-            C.QuestPotionLastUid = pickUid
-            C.QuestPotionLastAmt = pickAmt
-            DK2.MarkDirty()
-            DK2.Log("INFO", "Quest consumed Potion [%s T%d].", tostring(pickId), pickTier)
-            return true
+    if not pickUid or pickScore < 0 then return false end
+
+    local want = mmin(mmax(1, mfloor(tonumber(needAmt) or 1)), pickAmt, 4)
+    local used = 0
+    for stepIdx = 1, want do
+        local okC = false
+        if pc and type(pc.Consume) == "function" then
+            local okCall, resCall = pcall(pc.Consume, pickUid)
+            okC = okCall and resCall ~= false
+        else
+            okC = Net.Fire1("Potions: Consume", pickUid)
         end
+        if not okC then break end
+        used = used + 1
+        if stepIdx < want then task.wait(0.05) end
     end
-    if Net.Fire1("Potions: Consume", pickUid) then
+    if used > 0 then
+        C.QuestPotionNextAt = clock() + 0.20
         C.QuestPotionLastUid = pickUid
         C.QuestPotionLastAmt = pickAmt
         DK2.MarkDirty()
+        DK2.Log("INFO", "Quest consumed %dx Potion [%s T%d].", used, tostring(pickId), pickTier)
         return true
     end
     C.QuestPotionSkipUntil[pickUid] = now + 90
+    C.QuestPotionNextAt = now + 0.40
     return false
 end
 
@@ -4728,28 +4809,138 @@ function C.TriggerOpenMiscByNames(namesList, maxQty)
     return false
 end
 
+local function SafeOpenCurrentPresent(pc)
+    pcall(pc.OpenCurrent)
+end
+
+local LOOTBOX_PRIO = {
+    "Small Fantasy Present",
+    "MysteryStore Box 1",
+    "MysteryStore Box 2",
+    "MysteryStore Box 3",
+    "MysteryStore Box 4",
+    "MysteryStore Box 5",
+    "Midnight Gift",
+}
+
+local function FindFirstLootboxObj(items, id)
+    return items.Lootbox(id):FindAny()
+end
+
 function C.TriggerOpenLootbox()
     local now = clock()
     if (now - (C.LastOpenAt or 0)) < 0.45 then return false end
     local inv = DK2.Inventory("Lootbox")
     if not inv then return false end
+
+    local lc = DK2.Mod("LootboxCmds")
+    local items = DK2.Mod("LibItems")
+    if lc and type(lc.Open) == "function" and items and (type(items.Lootbox) == "function" or type(items.Lootbox) == "table") then
+        local pc = DK2.Mod("PresentCmds")
+        local tryIds = DK2.Buf("rk_lb_ids")
+        for i = 1, #LOOTBOX_PRIO do tryIds[i] = LOOTBOX_PRIO[i] end
+        for _, e in pairs(inv) do
+            if type(e) == "table" and e._lk ~= true and type(e.id) == "string" and e.id ~= "Squishy Gift" then
+                local seen = false
+                for j = 1, #tryIds do
+                    if tryIds[j] == e.id then seen = true break end
+                end
+                if not seen then tryIds[#tryIds + 1] = e.id end
+            end
+        end
+        for i = 1, #tryIds do
+            local id = tryIds[i]
+            if now >= (C.OpenFailUntil[id] or 0) then
+                local okF, list = pcall(FindFirstLootboxObj, items, id)
+                local obj = (okF and type(list) == "table") and list[1] or nil
+                if obj then
+                    local okLk, locked = pcall(obj.IsLocked, obj)
+                    if not (okLk and locked == true) then
+                        local okA, amt = pcall(obj.GetAmount, obj)
+                        local qty = mclamp((okA and type(amt) == "number") and mfloor(amt) or 1, 1, 8)
+                        C.LastOpenAt = clock()
+                        local okO, resO, errO = pcall(lc.Open, obj, qty)
+                        if okO and resO ~= false then
+                            if pc and type(pc.OpenCurrent) == "function" then
+                                task.delay(0.75, SafeOpenCurrentPresent, pc)
+                            end
+                            DK2.MarkDirty()
+                            DK2.Log("INFO", "Opened %dx Lootbox [%s].", qty, id)
+                            return true
+                        end
+                        local msg = string.lower(tostring(errO or resO or ""))
+                        C.OpenFailUntil[id] = clock() + (string.find(msg, "fast", 1, true) and 2 or 120)
+                    end
+                end
+            end
+        end
+    end
+
     for uid, e in pairs(inv) do
         if type(e) == "table" and e._lk ~= true and type(e.id) == "string" then
             if now >= (C.OpenFailUntil[e.id] or 0) then
                 C.LastOpenAt = clock()
-                local ok, res, err = Net.Invoke("Lootbox: Open", tostring(uid))
+                local qty = mclamp(mfloor(tonumber(e._am) or 1), 1, 8)
+                local ok, res, err = Net.Invoke("Lootbox: Open", tostring(uid), qty)
+                if not (ok and res ~= false) and qty > 1 then
+                    ok, res, err = Net.Invoke("Lootbox: Open", tostring(uid))
+                end
                 if ok and res ~= false then
                     DK2.MarkDirty()
                     DK2.Log("INFO", "Opened Lootbox [%s].", e.id)
                     return true
                 end
                 local msg = string.lower(tostring(err or res or ""))
-                C.OpenFailUntil[e.id] = clock() + (string.find(msg, "fast", 1, true) and 2 or 60)
+                C.OpenFailUntil[e.id] = clock() + (string.find(msg, "fast", 1, true) and 2 or 120)
                 return false
             end
         end
     end
     return false
+end
+
+function C.TriggerUseQuestFruits(needAmt)
+    local fc = DK2.Mod("FruitCmds")
+    local inv = DK2.Inventory("Fruit")
+    if not fc or type(fc.Consume) ~= "function" or not inv then return false end
+    local now = clock()
+    local limit = 20
+    if type(fc.ComputeFruitQueueLimit) == "function" then
+        local okL, l = DK2.CallAsGame0(fc.ComputeFruitQueueLimit)
+        if okL and type(l) == "number" and l >= 1 then limit = mfloor(l) end
+    end
+    local snap = nil
+    if type(fc.GetActiveFruits) == "function" then
+        local okS, s = pcall(fc.GetActiveFruits)
+        if okS and type(s) == "table" then snap = s end
+    end
+    local rem = mmax(1, mfloor(tonumber(needAmt) or 1))
+    local consumed = 0
+    for uid, e in pairs(inv) do
+        if consumed >= rem then break end
+        if type(e) == "table" and e._lk ~= true and type(e.id) == "string" and now >= (C.QuestFruitSkipUntil[tostring(uid)] or 0) then
+            local avail = mmax(1, mfloor(tonumber(e._am) or 1))
+            local cur = 0
+            if snap and type(snap[e.id]) == "table" then
+                local ent = snap[e.id]
+                cur = (type(ent.Normal) == "table" and #ent.Normal or 0) + (type(ent.Shiny) == "table" and #ent.Shiny or 0)
+            end
+            local room = snap and mmax(0, limit - cur) or rem
+            local want = mmin(rem - consumed, avail, room)
+            if want >= 1 then
+                local okF, resF = pcall(fc.Consume, tostring(uid), want)
+                if okF and resF ~= false then
+                    consumed = consumed + want
+                    DK2.MarkDirty()
+                else
+                    C.QuestFruitSkipUntil[tostring(uid)] = now + 20
+                end
+            else
+                C.QuestFruitSkipUntil[tostring(uid)] = now + 15
+            end
+        end
+    end
+    return consumed > 0
 end
 
 function C.TriggerSpawnEvent(kind)
@@ -4819,7 +5010,10 @@ function C.TryVendingBuy(kind)
         return false
     end
     Net.Invoke("Vending: Request First Funds", vendId)
-    local ok, res = Net.Invoke("VendingMachines_Purchase", vendId, 1)
+    local ok, res = Net.Invoke("VendingMachines_Purchase", vendId, 4)
+    if not (ok and res ~= false) then
+        ok, res = Net.Invoke("VendingMachines_Purchase", vendId, 1)
+    end
     if ok and res ~= false then
         DK2.MarkDirty()
         DK2.Log("INFO", "Bought from %s!", vendId)
@@ -5156,6 +5350,80 @@ local function StepFreeGiftsAndPacks(now)
     return false
 end
 
+local function ResolveFlagMaxPlace(ffCmds, fid)
+    if type(ffCmds.GetMaxPlace) == "function" then
+        local okM, mp = DK2.CallAsGame1(ffCmds.GetMaxPlace, fid)
+        if okM and type(mp) == "number" then return mfloor(mp) end
+    end
+    return 24
+end
+
+local function TryPlaceFlagsWithPriority(inv, ffCmds, stackGoal, tryFallbackOnDiff)
+    local prio = DK2.Buf("rk_flag_prio")
+    if type(C.WantFlagId) == "string" and C.WantFlagId ~= "" then
+        prio[#prio + 1] = C.WantFlagId
+    end
+    local cfgList = type(Config.FlagPriority) == "table" and Config.FlagPriority or DEFAULT_FLAGS
+    for i = 1, #cfgList do
+        local fid = cfgList[i]
+        if fid ~= C.WantFlagId then prio[#prio + 1] = fid end
+    end
+
+    local lastReason = "none"
+    for i = 1, #prio do
+        local fid = prio[i]
+        for uid, e in pairs(inv) do
+            if type(e) == "table" and e._lk ~= true and e.id == fid and (tonumber(e._am) or 1) >= 1 then
+                local avail = mfloor(tonumber(e._am) or 1)
+                local maxPlace = ResolveFlagMaxPlace(ffCmds, fid)
+                if maxPlace >= 1 then
+                    local qty = mclamp(mmin(stackGoal, maxPlace, avail), 1, 24)
+                    local okC, resC, errC = DK2.CallAsGame(ffCmds.Consume, fid, tostring(uid), qty)
+                    if okC and resC ~= false then
+                        DK2.MarkDirty()
+                        DK2.Log("INFO", "Placed %dx Flag [%s].", qty, fid)
+                        return true, "ok"
+                    end
+                    local msgF = string.lower(tostring(errC or resC or ""))
+                    if string.find(msgF, "different", 1, true) then
+                        lastReason = "different"
+                        if tryFallbackOnDiff then break end
+                        return false, "different"
+                    elseif string.find(msgF, "already", 1, true) or string.find(msgF, "max", 1, true) then
+                        return false, "max"
+                    elseif string.find(msgF, "cannot", 1, true) then
+                        return false, "cannot"
+                    end
+                end
+                break
+            end
+        end
+    end
+    return false, lastReason
+end
+
+function C.TriggerPlaceFlags(needAmt)
+    local now = clock()
+    if now < (C.FlagNextAt or 0) then return false end
+    local W = DK2.World
+    if not W or not W.IsInDottedBox() then return false end
+    local inv = DK2.Inventory("Misc")
+    if not inv then return false end
+    local ffCmds = DK2.Mod("FlexibleFlagCmds") or DK2.Mod("ZoneFlagCmds")
+    if not ffCmds or type(ffCmds.Consume) ~= "function" then return false end
+    local want = mclamp(mmax(1, mfloor(tonumber(needAmt) or 1)), 1, 24)
+    local okP, reason = TryPlaceFlagsWithPriority(inv, ffCmds, want, true)
+    if okP then
+        C.FlagNextAt = now + 0.6
+        return true
+    end
+    if reason == "none" then
+        C.TriggerOpenMiscByNames({ "Flag Bundle" }, 4)
+    end
+    C.FlagNextAt = now + (reason == "different" and 12 or 20)
+    return false
+end
+
 local function StepFlagsAndSprinklers(now)
     local W = DK2.World
     if not W or not W.IsInDottedBox() then return false end
@@ -5172,28 +5440,11 @@ local function StepFlagsAndSprinklers(now)
                 hasAct = okH and r == true
             end
             if not hasAct then
-                local prio = type(Config.FlagPriority) == "table" and Config.FlagPriority or DEFAULT_FLAGS
-                for i = 1, #prio do
-                    local fid = prio[i]
-                    local attempted = false
-                    for uid, e in pairs(inv) do
-                        if type(e) == "table" and e._lk ~= true and e.id == fid and (tonumber(e._am) or 1) >= 1 then
-                            attempted = true
-                            local okC, resC, errC = DK2.CallAsGame(ffCmds.Consume, fid, tostring(uid), 1)
-                            if okC and resC ~= false then
-                                DK2.MarkDirty()
-                                DK2.Log("INFO", "Placed Flag [%s].", fid)
-                                return true
-                            end
-                            local msgF = string.lower(tostring(errC or resC or ""))
-                            if string.find(msgF, "already", 1, true) or string.find(msgF, "different", 1, true) or string.find(msgF, "cannot", 1, true) then
-                                C.FlagNextAt = now + 45
-                                return false
-                            end
-                            break
-                        end
-                    end
-                    if attempted then break end
+                local okP, reason = TryPlaceFlagsWithPriority(inv, ffCmds, 1, true)
+                if okP then return true end
+                if reason == "different" or reason == "max" or reason == "cannot" then
+                    C.FlagNextAt = now + 45
+                    return false
                 end
             end
         end
@@ -5533,6 +5784,19 @@ local function HasActiveBreakableMatching(subStr)
     return false
 end
 
+local function CascadeCraftRainbow(rem, eggId)
+    local before = DK2.Stats.RainbowCrafted or 0
+    C.TryCraftPets("Rainbow", rem, eggId, true)
+    local made = (DK2.Stats.RainbowCrafted or 0) - before
+    if made >= rem then return true end
+    local needGold = (rem - made) * 10
+    if C.TryCraftPets("Gold", needGold, eggId, true) > 0 then
+        C.TryCraftPets("Rainbow", rem - made, eggId, true)
+        return true
+    end
+    return made > 0
+end
+
 --------------------------------------------------------------------------------
 -- Tier-0 Instant Quests (executed regardless of Primary Goal)
 --------------------------------------------------------------------------------
@@ -5543,9 +5807,11 @@ local function RunInstantGoals(goalsList, maxEggId, curZone)
         local t = g.Type
         local rem = g.Remaining
         if t == GOAL.USE_POTION then
-            if C.TriggerUseLowestPotion() then didWork = true end
+            if C.TriggerUseLowestPotion(rem) then didWork = true end
         elseif t == GOAL.USE_FRUIT then
-            if HasFruitAny() then
+            if C.TriggerUseQuestFruits and C.TriggerUseQuestFruits(rem) then
+                didWork = true
+            elseif HasFruitAny() then
                 local fc = DK2.Mod("FruitCmds")
                 local inv = DK2.Inventory("Fruit")
                 if fc and type(fc.Consume) == "function" and inv then
@@ -5559,36 +5825,44 @@ local function RunInstantGoals(goalsList, maxEggId, curZone)
                     end
                 end
             else
-                C.TriggerOpenMiscByNames({ "Fruit Bundle", "Gift Bag", "Large Gift Bag" }, 2)
+                C.TriggerOpenMiscByNames({ "Fruit Bundle", "Gift Bag", "Large Gift Bag" }, 4)
             end
         elseif t == GOAL.UPGRADE_POTION then
             if C.TriggerUpgradePotion(rem) then
                 didWork = true
             else
-                C.TriggerOpenMiscByNames({ "Potion Bundle", "Large Potion Bundle" }, 2)
+                C.TriggerOpenMiscByNames({ "Potion Bundle", "Large Potion Bundle" }, 4)
             end
         elseif t == GOAL.UPGRADE_ENCHANT then
             if C.TriggerUpgradeEnchant(rem) then
                 didWork = true
             else
-                C.TriggerOpenMiscByNames({ "Enchant Bundle", "Large Enchant Bundle" }, 2)
+                C.TriggerOpenMiscByNames({ "Enchant Bundle", "Large Enchant Bundle" }, 4)
             end
         elseif t == GOAL.COLLECT_POTION then
-            if C.TriggerOpenMiscByNames({ "Potion Bundle", "Large Potion Bundle", "Gift Bag", "Large Gift Bag", "Diamond Gift Bag", "Mini Chest", "Rainbow Mini Chest" }, 8) then
-                didWork = true
-            elseif C.TryVendingBuy("Potion") then
+            if C.TriggerOpenMiscByNames({ "Potion Bundle", "Large Potion Bundle", "Gift Bag", "Large Gift Bag", "Diamond Gift Bag", "Mini Chest", "Rainbow Mini Chest" }, 8)
+                or C.TriggerUpgradePotion(rem)
+                or (C.TriggerOpenLootbox and C.TriggerOpenLootbox())
+                or C.TryVendingBuy("Potion") then
                 didWork = true
             end
         elseif t == GOAL.COLLECT_ENCHANT then
-            if C.TriggerOpenMiscByNames({ "Enchant Bundle", "Large Enchant Bundle", "Gift Bag", "Large Gift Bag", "Diamond Gift Bag", "Mini Chest", "Rainbow Mini Chest" }, 8) then
-                didWork = true
-            elseif C.TryVendingBuy("Enchant") then
+            if C.TriggerOpenMiscByNames({ "Enchant Bundle", "Large Enchant Bundle", "Gift Bag", "Large Gift Bag", "Diamond Gift Bag", "Mini Chest", "Rainbow Mini Chest" }, 8)
+                or C.TriggerUpgradeEnchant(rem)
+                or (C.TriggerOpenLootbox and C.TriggerOpenLootbox())
+                or C.TryVendingBuy("Enchant") then
                 didWork = true
             end
         elseif t == GOAL.COLLECT_FRUIT then
-            if C.TriggerOpenMiscByNames({ "Fruit Bundle", "Gift Bag", "Large Gift Bag", "Diamond Gift Bag", "Mini Chest", "Rainbow Mini Chest" }, 8) then didWork = true end
+            if C.TriggerOpenMiscByNames({ "Fruit Bundle", "Gift Bag", "Large Gift Bag", "Diamond Gift Bag", "Mini Chest", "Rainbow Mini Chest" }, 8)
+                or (C.TriggerOpenLootbox and C.TriggerOpenLootbox()) then
+                didWork = true
+            end
         elseif t == GOAL.OBTAIN_CURRENCY then
-            if C.TriggerOpenMiscByNames({ "Gift Bag", "Large Gift Bag", "Diamond Gift Bag", "Mini Chest", "Rainbow Mini Chest" }, 8) then didWork = true end
+            if C.TriggerOpenMiscByNames({ "Gift Bag", "Large Gift Bag", "Diamond Gift Bag", "Mini Chest", "Rainbow Mini Chest" }, 8)
+                or (C.TriggerOpenLootbox and C.TriggerOpenLootbox()) then
+                didWork = true
+            end
         elseif t == GOAL.OPEN_LOOTBOX then
             if (C.TriggerOpenLootbox and C.TriggerOpenLootbox())
                 or C.TriggerOpenMiscByNames({ "Gift Bag", "Large Gift Bag", "Diamond Gift Bag", "Mini Chest", "Rainbow Mini Chest" }, 8) then
@@ -5597,11 +5871,11 @@ local function RunInstantGoals(goalsList, maxEggId, curZone)
         elseif t == GOAL.GOLD_PET then
             if C.TryCraftPets("Gold", rem, nil, true) > 0 then didWork = true end
         elseif t == GOAL.RAINBOW_PET then
-            if C.TryCraftPets("Rainbow", rem, nil, true) > 0 then didWork = true end
+            if CascadeCraftRainbow(rem, nil) then didWork = true end
         elseif t == GOAL.BEST_GOLD_PET and maxEggId then
             if C.TryCraftPets("Gold", rem, maxEggId, true) > 0 then didWork = true end
         elseif t == GOAL.BEST_RAINBOW_PET and maxEggId then
-            if C.TryCraftPets("Rainbow", rem, maxEggId, true) > 0 then didWork = true end
+            if CascadeCraftRainbow(rem, maxEggId) then didWork = true end
         elseif t == GOAL.EQUIP_PET then
             local pc = DK2.Mod("PetCmds")
             if pc and type(pc.EquipBest) == "function" then
@@ -5621,6 +5895,7 @@ local function RunInstantGoals(goalsList, maxEggId, curZone)
             end
         elseif t == GOAL.USE_FLAG and W.IsInDottedBox() then
             C.FlagNextAt = 0
+            if C.TriggerPlaceFlags and C.TriggerPlaceFlags(rem) then didWork = true end
         elseif t == GOAL.MAP_UPGRADE then
             W.NextProgAt = 0
         elseif curZone and t == GOAL.SPECIFIC_ZONE then
@@ -5632,46 +5907,47 @@ local function RunInstantGoals(goalsList, maxEggId, curZone)
 end
 
 --------------------------------------------------------------------------------
--- Goal Priority Scoring (choose fastest Primary Quest)
+-- Goal Priority Scoring (choose fastest Primary Quest by Stars/sec)
 --------------------------------------------------------------------------------
 local COIN_JAR_ITEMS = { "Basic Coin Jar", "Giant Coin Jar", "Magic Coin Jar" }
 local COMET_ITEMS = { "Comet" }
 local PINATA_ITEMS = { "Mini Pinata" }
 local LUCKY_ITEMS = { "Mini Lucky Block" }
 
-local function ScorePrimaryGoal(g, eggBal, maxEggPrice, cheapBal, cheapPrice, now)
+local function ScorePrimaryGoal(g, eggBal, maxEggPrice, cheapBal, cheapPrice, now, maxHatch)
     local t = g.Type
     local rem = mmax(1, g.Remaining)
     local stars = mmax(1, g.Stars)
     local eggCooling = now < (Q.EggFailUntil or 0)
+    local spFail = C.SpawnFailUntil or {}
 
     -- Fastest: cheapest egg in current world (instant burst)
     if t == GOAL.EGG or t == GOAL.PET then
         if not eggCooling and cheapPrice > 0 and cheapBal >= cheapPrice then
-            return 1000 * stars - rem * 2, "cheap_egg"
+            return 950 + 80 * stars - mmin(rem, 40), "cheap_egg"
         end
-        return 400 * stars, "farm_value"
+        return 600 + 40 * stars, "farm_value"
     end
 
-    -- Spawnables in Best Zone when item owned or active (highest deterministic Stars/sec)
+    -- Spawnables in Best Zone when item owned (and not area-blocked) or active
     if t == GOAL.COIN_JAR or t == GOAL.BEST_COIN_JAR or t == GOAL.RANDOM_COIN_JAR then
         if HasMiscItemAny(COIN_JAR_ITEMS) or HasActiveBreakableMatching("jar") then
-            return 950 * stars, "spawn_coinjar"
+            return 1200 + 80 * stars, "spawn_coinjar"
         end
         return 10, "skip"
     elseif t == GOAL.COMET or t == GOAL.BEST_COMET or t == GOAL.RANDOM_COMET then
-        if HasMiscItemAny(COMET_ITEMS) or HasActiveBreakableMatching("comet") then
-            return 950 * stars, "spawn_comet"
+        if HasActiveBreakableMatching("comet") or (HasMiscItemAny(COMET_ITEMS) and now >= (spFail["Comet"] or 0)) then
+            return 1200 + 80 * stars, "spawn_comet"
         end
         return 10, "skip"
     elseif t == GOAL.PINATA or t == GOAL.BEST_PINATA or t == GOAL.RANDOM_PINATA then
-        if HasMiscItemAny(PINATA_ITEMS) or HasActiveBreakableMatching("pinata") then
-            return 940 * stars, "spawn_pinata"
+        if HasActiveBreakableMatching("pinata") or (HasMiscItemAny(PINATA_ITEMS) and now >= (spFail["Pinata"] or 0)) then
+            return 1190 + 80 * stars, "spawn_pinata"
         end
         return 10, "skip"
     elseif t == GOAL.LUCKYBLOCK or t == GOAL.BEST_LUCKYBLOCK or t == GOAL.RANDOM_LUCKYBLOCK or t == GOAL.BLACK_LUCKY_BLOCK then
-        if HasMiscItemAny(LUCKY_ITEMS) or HasActiveBreakableMatching("lucky") then
-            return 940 * stars, "spawn_luckyblock"
+        if HasActiveBreakableMatching("lucky") or (HasMiscItemAny(LUCKY_ITEMS) and now >= (spFail["LuckyBlock"] or 0)) then
+            return 1190 + 80 * stars, "spawn_luckyblock"
         end
         return 10, "skip"
     end
@@ -5679,50 +5955,54 @@ local function ScorePrimaryGoal(g, eggBal, maxEggPrice, cheapBal, cheapPrice, no
     -- Flag quest needs DottedBox in Best Zone
     if t == GOAL.USE_FLAG then
         if HasMiscItemAny({ "Hasty Flag", "Magnet Flag", "Coins Flag", "Diamonds Flag", "Strength Flag", "Fortune Flag" }) then
-            return 900 * stars, "farm_zone"
+            return 1150 + 80 * stars, "farm_zone"
         end
     end
 
-    -- Fast guaranteed best-egg hatches vs craftable / RNG-heavy hatch quests
+    -- Full-batch Best Egg clears 500-1400 hatches in ~15-30s (faster Stars/sec than slow 450-900 Diamond breakables!)
+    local batchSize = mmin(mmax(1, maxHatch or 1), mmin(rem, 6))
+    local batchCost = (maxEggPrice or 0) * batchSize
     if t == GOAL.BEST_EGG then
-        if not eggCooling and maxEggPrice > 0 and eggBal >= maxEggPrice then
-            return 820 * stars - mmin(rem, 80), "best_egg"
+        if not eggCooling and maxEggPrice > 0 and eggBal >= batchCost then
+            return 1050 + 60 * stars - mmin(mfloor(rem / 20), 90), "best_egg"
+        elseif not eggCooling and maxEggPrice > 0 and eggBal >= maxEggPrice then
+            return 850 + 40 * stars - mmin(mfloor(rem / 20), 90), "best_egg"
         end
-        return 520 * stars, "farm_coin_for_egg"
+        return 700 + 40 * stars, "farm_coin_for_egg"
     elseif t == GOAL.BEST_GOLD_PET or t == GOAL.BEST_RAINBOW_PET or t == GOAL.INDEX_PET then
         if not eggCooling and maxEggPrice > 0 and eggBal >= maxEggPrice then
-            return 600 * stars - mmin(rem * 2, 120), "best_egg"
+            return 820 + 50 * stars - mmin(rem, 80), "best_egg"
         end
-        return 460 * stars, "farm_coin_for_egg"
+        return 650 + 40 * stars, "farm_coin_for_egg"
     elseif t == GOAL.HATCH_RARE_PET then
-        -- RNG-based: run deterministic Breakables/Spawnables/BestEgg first
+        -- RNG-based: clear deterministic quests first
         if not eggCooling and maxEggPrice > 0 and eggBal >= maxEggPrice then
-            return 460 * stars - mmin(rem * 20, 120), "best_egg"
+            return 480 + 35 * stars - mmin(rem * 12, 80), "best_egg"
         end
-        return 420 * stars, "farm_coin_for_egg"
+        return 420 + 30 * stars, "farm_coin_for_egg"
     end
 
     -- Deterministic Breakables quests
     if t == GOAL.BREAKABLE then
         local bt = type(g.Raw.BreakableType) == "string" and string.lower(g.Raw.BreakableType) or nil
         if bt == "coin" then
-            return 720 * stars - mmin(rem, 400), "farm_coin_breakable"
+            return 750 + 40 * stars - mmin(mfloor(rem / 10), 120), "farm_coin_breakable"
         elseif bt == "diamond" then
-            return 640 * stars - mmin(rem, 400), "farm_diamond_breakable"
+            return 600 + 35 * stars - mmin(mfloor(rem / 10), 80), "farm_diamond_breakable"
         elseif bt == "chest" or bt == "present" then
-            return 540 * stars - mmin(rem, 300), "farm_chest_breakable"
+            return 540 + 35 * stars - mmin(rem, 120), "farm_chest_breakable"
         end
-        return 740 * stars - mmin(rem, 400), "farm_weak_breakable"
+        return 780 + 40 * stars - mmin(mfloor(rem / 10), 120), "farm_weak_breakable"
     elseif t == GOAL.CURRENT_BREAKABLE or t == GOAL.GET_CRITICAL then
-        return 720 * stars - mmin(rem, 400), "farm_best_weak"
+        return 780 + 40 * stars - mmin(mfloor(rem / 10), 120), "farm_best_weak"
     elseif t == GOAL.DIAMOND_BREAKABLE then
-        return 630 * stars - mmin(rem, 400), "farm_diamond_breakable"
+        return 600 + 35 * stars - mmin(mfloor(rem / 10), 80), "farm_diamond_breakable"
     elseif t == GOAL.MINI_CHEST or t == GOAL.BEST_MINI_CHEST or t == GOAL.RANDOM_MINI_CHEST
         or t == GOAL.SUPERIOR_MINI_CHEST or t == GOAL.BEST_SUPERIOR_MINI_CHEST or t == GOAL.RANDOM_SUPERIOR_MINI_CHEST
     then
-        return 490 * stars - mmin(rem * 12, 120), "farm_chest_breakable"
+        return 490 + 35 * stars - mmin(rem * 8, 80), "farm_chest_breakable"
     elseif t == GOAL.CURRENCY or t == GOAL.ZONE or t == GOAL.SPECIFIC_ZONE or t == GOAL.COLLECT_LOOTBAG or t == GOAL.OBTAIN_CURRENCY then
-        return 480 * stars, "farm_value"
+        return 620 + 40 * stars, "farm_value"
     end
 
     return 50, "farm_value"
@@ -5807,7 +6087,8 @@ local function UpdateKillThroughput(zoneId, allowBackoff, now)
     Q.OrbMonAt = now
     Q.OrbMonStartCount = orbsNow
 
-    if (W.TargetCount or 0) > 0 and deltaOrbs < 25 then
+    local minOrbs = (Q.LastMaxZoneNum >= 100) and 45 or 25
+    if (W.TargetCount or 0) > 0 and deltaOrbs < minOrbs then
         Q.KillRateLow = true
         if allowBackoff and Config.AutoAdaptiveZone ~= false then
             local nextBack = mmin(18, (Q.FarmBackoff or 0) + 3)
@@ -5892,15 +6173,19 @@ function Q.Step()
     local goalsList = BuildGoalsList(save)
     RunInstantGoals(goalsList, maxEggId, bestZoneId)
 
-    -- Power-Hatch DPS scaling burst when pet power falls behind zone HP (e.g. starter accounts)
-    if Config.AutoPowerHatch ~= false and maxEggNum >= 4 and maxEggNum >= (Q.PowerEggNum + 4)
+    -- Power-Hatch DPS scaling burst when behind on current world egg or low kill rate
+    local maxHatch = W.GetMaxHatch()
+    if Config.AutoPowerHatch ~= false and maxEggNum >= 4
         and maxEggPrice > 0 and now >= (Q.PowerHatchCooldownAt or 0) and now >= (Q.EggFailUntil or 0)
     then
+        local bestOwned = (type(W.CountEggPetsOwned) == "function") and W.CountEggPetsOwned(maxEggNum) or 999
+        local lowTeam = (maxEggNum > Q.PowerEggNum) or (bestOwned < mmin(DK2.MaxEquippedPets(), 18))
         local needPower = (Q.KillRateLow == true and eggBal >= maxEggPrice)
-            or (eggBal >= maxEggPrice * 8 and maxEggNum >= (Q.PowerEggNum + 6))
+            or (lowTeam and eggBal >= maxEggPrice * mmin(maxHatch, 4))
         if needPower then
             Q.PowerHatchCooldownAt = now + 10
-            local batch = mmin(W.GetMaxHatch(), 6)
+            local capBatch = (eggBal >= maxEggPrice * 16) and 20 or 8
+            local batch = mmin(maxHatch, capBatch)
             local okH, hatched = W.TryHatchEgg(maxEggNum, batch)
             if okH then
                 W.HatchUntil = now + 0.7
@@ -5923,7 +6208,7 @@ function Q.Step()
     -- Pick highest-priority Primary Action
     local bestScore, bestAction, bestGoal = -1, "farm_value", nil
     for i = 1, #goalsList do
-        local sc, act = ScorePrimaryGoal(goalsList[i], eggBal, maxEggPrice, cheapBal, cheapEggPrice, now)
+        local sc, act = ScorePrimaryGoal(goalsList[i], eggBal, maxEggPrice, cheapBal, cheapEggPrice, now, maxHatch)
         if sc > bestScore then
             bestScore, bestAction, bestGoal = sc, act, goalsList[i]
         end
@@ -5969,12 +6254,19 @@ function Q.Step()
         if bestAction == "farm_coin_for_egg" and maxEggPrice > 0 then
             W.CoinsReserve = maxEggPrice * mmin(3, W.GetMaxHatch())
             C.WantEnchantRole = "coin"
+            C.WantFlagId = "Coins Flag"
+        elseif bestAction == "farm_coin_breakable" then
+            C.WantEnchantRole = "coin"
+            C.WantFlagId = "Coins Flag"
         elseif bestAction == "farm_diamond_breakable" then
             C.WantEnchantRole = "diamond"
+            C.WantFlagId = "Diamonds Flag"
         elseif bestAction == "farm_value" then
             C.WantEnchantRole = "coin"
+            C.WantFlagId = "Coins Flag"
         else
             C.WantEnchantRole = "farm"
+            C.WantFlagId = "Hasty Flag"
         end
 
         W.TargetZoneId = farmZoneId
