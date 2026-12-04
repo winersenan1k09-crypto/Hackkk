@@ -21,7 +21,7 @@ local DK2_BUILD = {
     name = "DuckkyRank",
     version = "1.0.0",
     revision = "r1",
-    modules = 7,
+    modules = 8,
 }
 local DK2_DEFAULTS = {
     Enabled = true,
@@ -116,6 +116,9 @@ local DK2_DEFAULTS = {
         "Mini Chest",
     },
     ShowHud = true,
+    HudDimBackdrop = false,
+    HudStartMinimized = false,
+    HudIntervalSec = 1.5,
     AntiAFK = true,
     AntiAFKPulseSec = 120,
 }
@@ -5631,6 +5634,821 @@ end
 DK2.RegisterStep("Medium", "rank_quests", Q.Step)
 end
 -- <<< 05_rank_quests.lua
+
+-- >>> 06_rank_hud.lua
+do
+--==============================================================================
+--  DuckkyRank :: 06_rank_hud.lua
+--  Elbans-inspired "DUCK KAITUN" Rank Speedrun Panel (Obsidian Glass + Duck Gold)
+--  Zero-image vector UI, dirty-flag 1.5s Slow updates, collapsible pill, drag & dim.
+--==============================================================================
+if not DK2 or not DK2.IsAlive() then return end
+
+local Svc = DK2.Svc
+local Config = DK2.Config
+local W = DK2.World
+local mfloor, mmin, mmax, mclamp = math.floor, math.min, math.max, math.clamp
+local clock = os.clock
+
+local HUD_GUI_NAME = "DuckKaitun_HUD"
+local PURGE_HUD_NAMES = { HUD_GUI_NAME, "Duckky_HUD", "DuckkElbans_HUD", "DuckkKaitunV2_HUD", "DK2_HUD" }
+
+local GOAL_NAMES = {
+    [1] = "Breakables",
+    [2] = "Hatch Pets",
+    [3] = "Hatch Eggs",
+    [4] = "Gold Pets",
+    [5] = "Rainbow Pets",
+    [6] = "Unlock Zone",
+    [7] = "Collect Coins",
+    [8] = "Mini Chests",
+    [9] = "Diamond Break",
+    [10] = "Buy Potion",
+    [11] = "Buy Enchant",
+    [12] = "Upg Potion",
+    [13] = "Upg Enchant",
+    [14] = "Get Potions",
+    [15] = "Get Enchants",
+    [18] = "Free Gift",
+    [19] = "Fuse Pets",
+    [20] = "Best Eggs",
+    [21] = "Best Breakables",
+    [31] = "Coin Jars",
+    [32] = "Comets",
+    [33] = "Use Flags",
+    [34] = "Use Potions",
+    [35] = "Use Fruits",
+    [37] = "Best Coin Jar",
+    [38] = "Best Comet",
+    [39] = "Best Chest",
+    [40] = "Best Gold Pet",
+    [41] = "Best Rainbow",
+    [42] = "Rare Pet",
+    [43] = "Best Pinata",
+    [44] = "Best LuckyBlk",
+    [47] = "Index Pets",
+    [48] = "Black LuckyBlk",
+    [57] = "Upg Fruits",
+    [63] = "Criticals",
+    [64] = "Lootbags",
+    [65] = "Get Fruits",
+    [66] = "Pinatas",
+    [67] = "Lucky Blocks",
+    [68] = "Rand Coin Jar",
+    [69] = "Rand Comet",
+    [70] = "Rand Pinata",
+    [71] = "Rand LuckyBlk",
+    [72] = "Rand Chest",
+    [75] = "Sup Chest",
+    [76] = "Best Sup Chest",
+    [77] = "Rand Sup Chest",
+    [79] = "Map Upgrade",
+    [80] = "Equip Pet",
+    [81] = "Zone Target",
+    [99] = "Earn Currency",
+    [100] = "Free Diamonds",
+    [129] = "Open Lootbox",
+}
+
+local H: { [string]: any } = {
+    NextAt = 0,
+    Collapsed = false,
+    Dimmed = false,
+    InitFlags = false,
+    RankCacheBuilt = false,
+    Gui = nil,
+    Backdrop = nil,
+    Card = nil,
+    Header = nil,
+    RankNeedCache = {},
+    RankTitleCache = {},
+    DirtyCache = {},
+    QuestRows = {},
+    Tiles = {},
+    Dragging = false,
+    DragStartMouse = nil,
+    DragStartPos = nil,
+}
+DK2.Hud = H
+
+local SHORT_SUFFIXES = { "K", "M", "B", "T", "Qa", "Qi", "Sx", "Sp", "Oc", "No", "Dc", "Ud", "Dd", "Td", "Qad", "Qid", "Sxd", "Spd", "Ocd", "Nod", "Vg" }
+
+local function FormatCompact(num)
+    local n = tonumber(num) or 0
+    local a = math.abs(n)
+    if a < 1000 then return tostring(mfloor(n)) end
+    local idx = mfloor(math.log10(a) / 3)
+    local sfx = SHORT_SUFFIXES[idx]
+    if sfx then
+        local scaled = n / (10 ^ (idx * 3))
+        if math.abs(scaled) >= 100 then
+            return string.format("%.1f%s", scaled, sfx)
+        end
+        return string.format("%.2f%s", scaled, sfx)
+    end
+    return string.format("%.2e", n)
+end
+
+local function FormatClock(sec)
+    local s = mmax(0, mfloor(tonumber(sec) or 0))
+    local hr = mfloor(s / 3600)
+    local mn = mfloor((s % 3600) / 60)
+    local sc = s % 60
+    return string.format("%02d:%02d:%02d", hr, mn, sc)
+end
+
+local function ScanRanksDirectory(ranksDir)
+    local count = 0
+    for k, v in pairs(ranksDir) do
+        if type(v) == "table" then
+            local rn = tonumber(v.RankNumber) or tonumber(k)
+            if rn and rn >= 1 then
+                local sum = 0
+                if type(v.Rewards) == "table" then
+                    for _, rw in pairs(v.Rewards) do
+                        if type(rw) == "table" then
+                            sum = sum + (tonumber(rw.StarsRequired) or 0)
+                        end
+                    end
+                end
+                if sum > 0 then H.RankNeedCache[rn] = sum end
+                if type(v.Title) == "string" and v.Title ~= "" then
+                    H.RankTitleCache[rn] = v.Title
+                elseif type(k) == "string" and tonumber(k) == nil then
+                    H.RankTitleCache[rn] = k
+                end
+                count = count + 1
+            end
+        end
+    end
+    return count
+end
+
+local function EnsureRankCache()
+    if H.RankCacheBuilt then return true end
+    local dir = DK2.Mod("Directory")
+    local ranksDir = dir and dir.Ranks or nil
+    if type(ranksDir) ~= "table" then return false end
+    local ok, count = pcall(ScanRanksDirectory, ranksDir)
+    if ok and type(count) == "number" and count > 0 then
+        H.RankCacheBuilt = true
+        return true
+    end
+    return false
+end
+
+local function ResolveRankStarsNeed(rankNum)
+    local rn = mmax(1, mfloor(tonumber(rankNum) or 1))
+    EnsureRankCache()
+    return H.RankNeedCache[rn] or 0, H.RankTitleCache[rn]
+end
+
+local function SetDirtyText(key, lbl, text)
+    if not lbl then return end
+    if H.DirtyCache[key] ~= text then
+        DK2.EnsureIdentity()
+        lbl.Text = text
+        H.DirtyCache[key] = text
+    end
+end
+
+local function AddCorner(parent, px)
+    local c = Instance.new("UICorner")
+    c.CornerRadius = UDim.new(0, px)
+    c.Parent = parent
+    return c
+end
+
+local function AddStroke(parent, color, thickness, trans)
+    local st = Instance.new("UIStroke")
+    st.Color = color
+    st.Thickness = thickness or 1
+    st.Transparency = trans or 0
+    st.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+    st.Parent = parent
+    return st
+end
+
+local function MakeLabel(parent, name, pos, size, text, color, sizePx, font, align)
+    local lbl = Instance.new("TextLabel")
+    lbl.Name = name
+    lbl.BackgroundTransparency = 1
+    lbl.BorderSizePixel = 0
+    lbl.Position = pos
+    lbl.Size = size
+    lbl.Text = text or ""
+    lbl.TextColor3 = color or Color3.fromRGB(240, 244, 255)
+    lbl.TextSize = sizePx or 12
+    lbl.Font = font or Enum.Font.GothamMedium
+    lbl.TextXAlignment = align or Enum.TextXAlignment.Left
+    lbl.TextTruncate = Enum.TextTruncate.AtEnd
+    lbl.Parent = parent
+    return lbl
+end
+
+local function PurgeLegacyHuds(container)
+    if not container then return end
+    for i = 1, #PURGE_HUD_NAMES do
+        local old = container:FindFirstChild(PURGE_HUD_NAMES[i])
+        if old then pcall(old.Destroy, old) end
+    end
+end
+
+local function TryMountHud(cand, gui)
+    PurgeLegacyHuds(cand)
+    gui.Parent = cand
+    return gui.Parent == cand
+end
+
+local function AttachHudParent(gui)
+    DK2.EnsureIdentity()
+    local lp = DK2.LP
+    local pg = lp and (lp:FindFirstChildOfClass("PlayerGui") or lp:FindFirstChild("PlayerGui")) or nil
+    local cands = DK2.Buf("rk_hud_cands")
+    if type(gethui) == "function" then
+        local okH, h = pcall(gethui)
+        if okH and h ~= nil and (typeof(h) == "Instance" or (type(h) == "table" and type(h.FindFirstChild) == "function")) then
+            cands[#cands + 1] = h
+        end
+    end
+    if Svc.CoreGui then
+        local robloxGui = Svc.CoreGui:FindFirstChild("RobloxGui")
+        if robloxGui then cands[#cands + 1] = robloxGui end
+        cands[#cands + 1] = Svc.CoreGui
+    end
+    if pg then cands[#cands + 1] = pg end
+    for i = 1, #cands do
+        local cand = cands[i]
+        local okA, attached = pcall(TryMountHud, cand, gui)
+        if okA and attached then
+            if cand ~= pg and pg then PurgeLegacyHuds(pg) end
+            return true
+        end
+    end
+    return false
+end
+
+local function DestroyHud()
+    DK2.EnsureIdentity()
+    if H.Gui then pcall(H.Gui.Destroy, H.Gui) end
+    H.Gui = nil
+    H.Backdrop = nil
+    H.Card = nil
+    H.Header = nil
+    H.Dragging = false
+    H.DragStartMouse = nil
+    H.DragStartPos = nil
+    table.clear(H.DirtyCache)
+    table.clear(H.QuestRows)
+    table.clear(H.Tiles)
+end
+
+local function ApplyVisualState()
+    if not H.Card then return end
+    DK2.EnsureIdentity()
+    if H.Backdrop then
+        H.Backdrop.Visible = (not H.Collapsed) and (H.Dimmed == true)
+    end
+    if H.DimBtn then
+        H.DimBtn.BackgroundColor3 = H.Dimmed and Color3.fromRGB(255, 183, 3) or Color3.fromRGB(26, 32, 46)
+        H.DimBtn.TextColor3 = H.Dimmed and Color3.fromRGB(16, 18, 26) or Color3.fromRGB(185, 198, 224)
+    end
+    if H.Collapsed then
+        H.Card.Size = UDim2.new(0, 336, 0, 38)
+        H.Card.AnchorPoint = Vector2.new(0, 0)
+        H.Card.Position = UDim2.new(0, 8, 0, 48)
+        if H.Body then H.Body.Visible = false end
+        if H.SubLbl then H.SubLbl.Visible = false end
+        if H.TitleLbl then
+            H.TitleLbl.Position = UDim2.new(0, 41, 0, 9)
+            H.TitleLbl.TextSize = 11
+        end
+        if H.ToggleBtn then H.ToggleBtn.Text = "+" end
+    else
+        H.Card.Size = UDim2.new(0, 424, 0, 304)
+        H.Card.AnchorPoint = Vector2.new(0.5, 0.5)
+        if H.SavedPos then
+            H.Card.Position = H.SavedPos
+        else
+            H.Card.Position = UDim2.new(0.5, 0, 0.5, 0)
+        end
+        if H.Body then H.Body.Visible = true end
+        if H.SubLbl then H.SubLbl.Visible = true end
+        if H.TitleLbl then
+            H.TitleLbl.Position = UDim2.new(0, 41, 0, 4)
+            H.TitleLbl.TextSize = 14
+        end
+        if H.ToggleBtn then H.ToggleBtn.Text = "-" end
+    end
+end
+
+local function OnToggleCollapse()
+    if not DK2.IsAlive() then return end
+    H.Collapsed = not H.Collapsed
+    table.clear(H.DirtyCache)
+    ApplyVisualState()
+    H.NextAt = 0
+    H.Step()
+end
+
+local function OnToggleDim()
+    if not DK2.IsAlive() then return end
+    H.Dimmed = not H.Dimmed
+    ApplyVisualState()
+end
+
+local function BindDrag(header, card)
+    local uis = Svc.UserInputService
+    if not uis then return end
+    DK2.Bind(header.InputBegan, function(input)
+        if H.Collapsed or not card then return end
+        DK2.EnsureIdentity()
+        local it = input and input.UserInputType
+        if it == Enum.UserInputType.MouseButton1 or it == Enum.UserInputType.Touch then
+            H.Dragging = true
+            H.DragStartMouse = input.Position
+            H.DragStartPos = card.Position
+        end
+    end)
+    DK2.Bind(uis.InputChanged, function(input)
+        if not H.Dragging or not H.DragStartMouse or not H.DragStartPos or not card then return end
+        DK2.EnsureIdentity()
+        local it = input and input.UserInputType
+        if it == Enum.UserInputType.MouseMovement or it == Enum.UserInputType.Touch then
+            local delta = input.Position - H.DragStartMouse
+            local nextPos = UDim2.new(
+                H.DragStartPos.X.Scale,
+                H.DragStartPos.X.Offset + delta.X,
+                H.DragStartPos.Y.Scale,
+                H.DragStartPos.Y.Offset + delta.Y
+            )
+            card.Position = nextPos
+            H.SavedPos = nextPos
+        end
+    end)
+    DK2.Bind(uis.InputEnded, function(input)
+        DK2.EnsureIdentity()
+        local it = input and input.UserInputType
+        if it == Enum.UserInputType.MouseButton1 or it == Enum.UserInputType.Touch then
+            H.Dragging = false
+        end
+    end)
+end
+
+local function BuildKpiTile(parent, name, xPos, yPos, width, height, accentColor, labelText)
+    local tile = Instance.new("Frame")
+    tile.Name = name
+    tile.BackgroundColor3 = Color3.fromRGB(19, 23, 34)
+    tile.BorderSizePixel = 0
+    tile.Position = UDim2.new(0, xPos, 0, yPos)
+    tile.Size = UDim2.new(0, width, 0, height)
+    tile.Parent = parent
+    AddCorner(tile, 7)
+    AddStroke(tile, Color3.fromRGB(38, 46, 66), 1, 0.15)
+
+    local bar = Instance.new("Frame")
+    bar.Name = "Accent"
+    bar.BackgroundColor3 = accentColor
+    bar.BorderSizePixel = 0
+    bar.Position = UDim2.new(0, 0, 0, 6)
+    bar.Size = UDim2.new(0, 3, 1, -12)
+    bar.Parent = tile
+    AddCorner(bar, 2)
+
+    MakeLabel(tile, "Cap", UDim2.new(0, 9, 0, 3), UDim2.new(1, -14, 0, 12),
+        labelText, Color3.fromRGB(132, 146, 176), 9, Enum.Font.GothamBold)
+    local v1 = MakeLabel(tile, "V1", UDim2.new(0, 9, 0, 15), UDim2.new(1, -14, 0, 15),
+        "-", Color3.fromRGB(244, 247, 255), 11, Enum.Font.GothamBold)
+    local v2 = MakeLabel(tile, "V2", UDim2.new(0, 9, 0, 30), UDim2.new(1, -14, 0, 13),
+        "-", Color3.fromRGB(168, 180, 206), 10, Enum.Font.Gotham)
+    return { frame = tile, v1 = v1, v2 = v2 }
+end
+
+local function BuildHud()
+    DK2.EnsureIdentity()
+    local gui = Instance.new("ScreenGui")
+    gui.Name = HUD_GUI_NAME
+    gui.Enabled = true
+    gui.ResetOnSpawn = false
+    gui.IgnoreGuiInset = true
+    gui.DisplayOrder = 60
+
+    local backdrop = Instance.new("Frame")
+    backdrop.Name = "DuckDimBackdrop"
+    backdrop.BackgroundColor3 = Color3.fromRGB(7, 9, 14)
+    backdrop.BackgroundTransparency = 0.25
+    backdrop.BorderSizePixel = 0
+    backdrop.Size = UDim2.new(1, 0, 1, 0)
+    backdrop.Visible = false
+    backdrop.Parent = gui
+
+    local card = Instance.new("Frame")
+    card.Name = "DuckKaitunCard"
+    card.BackgroundColor3 = Color3.fromRGB(13, 16, 24)
+    card.BackgroundTransparency = 0.04
+    card.BorderSizePixel = 0
+    card.ClipsDescendants = true
+    card.Active = true
+    card.AnchorPoint = Vector2.new(0.5, 0.5)
+    card.Position = UDim2.new(0.5, 0, 0.5, 0)
+    card.Size = UDim2.new(0, 424, 0, 304)
+    card.Parent = gui
+    AddCorner(card, 12)
+    AddStroke(card, Color3.fromRGB(255, 190, 46), 1.5, 0.18)
+
+    local cardGrad = Instance.new("UIGradient")
+    cardGrad.Color = ColorSequence.new({
+        ColorSequenceKeypoint.new(0, Color3.fromRGB(20, 24, 36)),
+        ColorSequenceKeypoint.new(1, Color3.fromRGB(11, 13, 20)),
+    })
+    cardGrad.Rotation = 135
+    cardGrad.Parent = card
+
+    -- Top Duck Gold Trim Line
+    local topTrim = Instance.new("Frame")
+    topTrim.Name = "TopTrim"
+    topTrim.BorderSizePixel = 0
+    topTrim.Position = UDim2.new(0, 0, 0, 0)
+    topTrim.Size = UDim2.new(1, 0, 0, 3)
+    topTrim.BackgroundColor3 = Color3.fromRGB(255, 196, 48)
+    topTrim.Parent = card
+
+    -- Header Bar
+    local header = Instance.new("Frame")
+    header.Name = "Header"
+    header.BackgroundColor3 = Color3.fromRGB(17, 21, 32)
+    header.BackgroundTransparency = 0.2
+    header.BorderSizePixel = 0
+    header.Position = UDim2.new(0, 0, 0, 3)
+    header.Size = UDim2.new(1, 0, 0, 36)
+    header.Active = true
+    header.Parent = card
+
+    local badge = Instance.new("TextLabel")
+    badge.Name = "DuckBadge"
+    badge.BackgroundColor3 = Color3.fromRGB(255, 190, 42)
+    badge.BorderSizePixel = 0
+    badge.Position = UDim2.new(0, 10, 0, 6)
+    badge.Size = UDim2.new(0, 24, 0, 22)
+    badge.Text = "DK"
+    badge.TextColor3 = Color3.fromRGB(18, 20, 28)
+    badge.Font = Enum.Font.GothamBlack
+    badge.TextSize = 11
+    badge.Parent = header
+    AddCorner(badge, 6)
+
+    H.TitleLbl = MakeLabel(header, "Title", UDim2.new(0, 41, 0, 4), UDim2.new(1, -172, 0, 16),
+        "DUCK KAITUN", Color3.fromRGB(255, 214, 92), 14, Enum.Font.GothamBlack)
+    H.SubLbl = MakeLabel(header, "SubTitle", UDim2.new(0, 41, 0, 19), UDim2.new(1, -172, 0, 13),
+        "Rank Speedrun", Color3.fromRGB(145, 160, 190), 10, Enum.Font.Gotham)
+
+    local dot = Instance.new("Frame")
+    dot.Name = "LiveDot"
+    dot.BackgroundColor3 = Color3.fromRGB(52, 211, 153)
+    dot.BorderSizePixel = 0
+    dot.Position = UDim2.new(1, -126, 0, 13)
+    dot.Size = UDim2.new(0, 7, 0, 7)
+    dot.Parent = header
+    AddCorner(dot, 4)
+
+    H.TimeLbl = MakeLabel(header, "Uptime", UDim2.new(1, -116, 0, 9), UDim2.new(0, 58, 0, 15),
+        "00:00:00", Color3.fromRGB(170, 245, 205), 11, Enum.Font.Code, Enum.TextXAlignment.Left)
+
+    local dimBtn = Instance.new("TextButton")
+    dimBtn.Name = "DimBtn"
+    dimBtn.BackgroundColor3 = Color3.fromRGB(26, 32, 46)
+    dimBtn.BorderSizePixel = 0
+    dimBtn.Position = UDim2.new(1, -55, 0, 6)
+    dimBtn.Size = UDim2.new(0, 24, 0, 22)
+    dimBtn.Text = "BG"
+    dimBtn.TextColor3 = Color3.fromRGB(185, 198, 224)
+    dimBtn.Font = Enum.Font.GothamBold
+    dimBtn.TextSize = 9
+    dimBtn.Parent = header
+    AddCorner(dimBtn, 5)
+
+    local tglBtn = Instance.new("TextButton")
+    tglBtn.Name = "ToggleBtn"
+    tglBtn.BackgroundColor3 = Color3.fromRGB(30, 38, 56)
+    tglBtn.BorderSizePixel = 0
+    tglBtn.Position = UDim2.new(1, -28, 0, 6)
+    tglBtn.Size = UDim2.new(0, 22, 0, 22)
+    tglBtn.Text = "-"
+    tglBtn.TextColor3 = Color3.fromRGB(240, 244, 255)
+    tglBtn.Font = Enum.Font.GothamBold
+    tglBtn.TextSize = 14
+    tglBtn.Parent = header
+    AddCorner(tglBtn, 5)
+
+    -- Body Container
+    local body = Instance.new("Frame")
+    body.Name = "Body"
+    body.BackgroundTransparency = 1
+    body.BorderSizePixel = 0
+    body.Position = UDim2.new(0, 10, 0, 44)
+    body.Size = UDim2.new(1, -20, 1, -52)
+    body.Parent = card
+
+    -- Rank & Rebirth Hero Box
+    local hero = Instance.new("Frame")
+    hero.Name = "RankHero"
+    hero.BackgroundColor3 = Color3.fromRGB(20, 25, 38)
+    hero.BorderSizePixel = 0
+    hero.Position = UDim2.new(0, 0, 0, 0)
+    hero.Size = UDim2.new(1, 0, 0, 58)
+    hero.Parent = body
+    AddCorner(hero, 8)
+    AddStroke(hero, Color3.fromRGB(54, 64, 92), 1, 0.2)
+
+    H.RankMainLbl = MakeLabel(hero, "RankMain", UDim2.new(0, 10, 0, 5), UDim2.new(0.55, 0, 0, 18),
+        "RANK 1  |  REBIRTH 0", Color3.fromRGB(255, 255, 255), 14, Enum.Font.GothamBlack)
+    H.RateLbl = MakeLabel(hero, "RateEta", UDim2.new(0.50, 0, 0, 6), UDim2.new(0.50, -10, 0, 16),
+        "0.0*/h  |  Target R57", Color3.fromRGB(125, 211, 252), 10, Enum.Font.GothamBold, Enum.TextXAlignment.Right)
+
+    H.StarLbl = MakeLabel(hero, "StarsInfo", UDim2.new(0, 10, 0, 24), UDim2.new(1, -20, 0, 13),
+        "Stars: 0 / 13 (0%)", Color3.fromRGB(255, 214, 92), 11, Enum.Font.GothamBold)
+
+    local barTrack = Instance.new("Frame")
+    barTrack.Name = "ProgressTrack"
+    barTrack.BackgroundColor3 = Color3.fromRGB(30, 37, 54)
+    barTrack.BorderSizePixel = 0
+    barTrack.Position = UDim2.new(0, 10, 0, 41)
+    barTrack.Size = UDim2.new(1, -20, 0, 9)
+    barTrack.Parent = hero
+    AddCorner(barTrack, 5)
+
+    local barFill = Instance.new("Frame")
+    barFill.Name = "Fill"
+    barFill.BackgroundColor3 = Color3.fromRGB(255, 196, 46)
+    barFill.BorderSizePixel = 0
+    barFill.Size = UDim2.new(0, 4, 1, 0)
+    barFill.Parent = barTrack
+    AddCorner(barFill, 5)
+    local fillGrad = Instance.new("UIGradient")
+    fillGrad.Color = ColorSequence.new({
+        ColorSequenceKeypoint.new(0, Color3.fromRGB(255, 219, 88)),
+        ColorSequenceKeypoint.new(1, Color3.fromRGB(249, 115, 22)),
+    })
+    fillGrad.Parent = barFill
+
+    -- 2x2 Stat Tiles (each 198x46, gap 8)
+    H.Tiles.Zone = BuildKpiTile(body, "ZoneTile", 0, 65, 198, 46, Color3.fromRGB(255, 196, 46), "WORLD & ZONE")
+    H.Tiles.Team = BuildKpiTile(body, "TeamTile", 206, 65, 198, 46, Color3.fromRGB(56, 189, 248), "TEAM & HATCH")
+    H.Tiles.Econ = BuildKpiTile(body, "EconTile", 0, 117, 198, 46, Color3.fromRGB(251, 146, 60), "ECONOMY")
+    H.Tiles.Perf = BuildKpiTile(body, "PerfTile", 206, 117, 198, 46, Color3.fromRGB(52, 211, 153), "LIVE SPEEDRUN")
+
+    -- Active Quests Section
+    local qBox = Instance.new("Frame")
+    qBox.Name = "QuestPanel"
+    qBox.BackgroundColor3 = Color3.fromRGB(18, 22, 32)
+    qBox.BorderSizePixel = 0
+    qBox.Position = UDim2.new(0, 0, 0, 170)
+    qBox.Size = UDim2.new(1, 0, 0, 82)
+    qBox.Parent = body
+    AddCorner(qBox, 8)
+    AddStroke(qBox, Color3.fromRGB(38, 46, 66), 1, 0.15)
+
+    MakeLabel(qBox, "QCap", UDim2.new(0, 9, 0, 4), UDim2.new(0.55, 0, 0, 12),
+        "ACTIVE RANK QUESTS", Color3.fromRGB(255, 214, 92), 9, Enum.Font.GothamBold)
+    H.QuestTotalsLbl = MakeLabel(qBox, "QTotals", UDim2.new(0.5, 0, 0, 4), UDim2.new(0.5, -9, 0, 12),
+        "Cleared: 0 (+0*)", Color3.fromRGB(160, 174, 204), 9, Enum.Font.GothamBold, Enum.TextXAlignment.Right)
+
+    for idx = 1, 4 do
+        local rowY = 18 + (idx - 1) * 15
+        local row = Instance.new("Frame")
+        row.Name = "QRow" .. tostring(idx)
+        row.BackgroundTransparency = 1
+        row.Position = UDim2.new(0, 9, 0, rowY)
+        row.Size = UDim2.new(1, -18, 0, 14)
+        row.Visible = false
+        row.Parent = qBox
+
+        local lbl = MakeLabel(row, "Text", UDim2.new(0, 0, 0, 0), UDim2.new(1, -40, 1, 0),
+            "", Color3.fromRGB(224, 232, 248), 10, Enum.Font.Code)
+        local starBadge = MakeLabel(row, "Stars", UDim2.new(1, -36, 0, 0), UDim2.new(0, 36, 1, 0),
+            "", Color3.fromRGB(255, 214, 92), 10, Enum.Font.GothamBold, Enum.TextXAlignment.Right)
+        H.QuestRows[idx] = { row = row, lbl = lbl, star = starBadge }
+    end
+
+    H.Gui = gui
+    H.Backdrop = backdrop
+    H.Card = card
+    H.Header = header
+    H.Body = body
+    H.DimBtn = dimBtn
+    H.ToggleBtn = tglBtn
+    H.BarFill = barFill
+
+    if tglBtn.MouseButton1Click then DK2.Bind(tglBtn.MouseButton1Click, OnToggleCollapse) end
+    if dimBtn.MouseButton1Click then DK2.Bind(dimBtn.MouseButton1Click, OnToggleDim) end
+    BindDrag(header, card)
+
+    if not H.InitFlags then
+        H.InitFlags = true
+        H.Collapsed = Config.HudStartMinimized == true
+        H.Dimmed = Config.HudDimBackdrop == true
+    end
+    ApplyVisualState()
+
+    if not AttachHudParent(gui) then
+        pcall(gui.Destroy, gui)
+        DestroyHud()
+        return false
+    end
+    return true
+end
+
+local function SyncGuiAlive(gui)
+    if not gui or gui.Parent == nil then return false end
+    if gui.Enabled == false then gui.Enabled = true end
+    return true
+end
+
+local function CountTableEntries(t)
+    if type(t) ~= "table" then return 0 end
+    local n = 0
+    for _ in pairs(t) do n = n + 1 end
+    return n
+end
+
+local function ReadEquippedCountFast()
+    local pc = DK2.Mod("PetCmds")
+    if pc and type(pc.GetEquipped) == "function" then
+        local ok, eq = pcall(pc.GetEquipped)
+        if ok and type(eq) == "table" then return CountTableEntries(eq) end
+    end
+    local pp = DK2.Mod("PlayerPet")
+    if pp and type(pp.GetByPlayer) == "function" and DK2.LP then
+        local ok, list = pcall(pp.GetByPlayer, DK2.LP)
+        if ok and type(list) == "table" then return CountTableEntries(list) end
+    end
+    return 0
+end
+
+local function FormatQuestLabel(g)
+    local t = tonumber(g.Type) or 0
+    local base = GOAL_NAMES[t] or ("Goal #" .. tostring(t))
+    if t == 1 and type(g.BreakableType) == "string" and g.BreakableType ~= "" then
+        return tostring(g.BreakableType) .. " Breakables"
+    end
+    return base
+end
+
+function H.Step()
+    if not DK2.IsAlive() then return false end
+    if Config.ShowHud == false then
+        if H.Gui then DestroyHud() end
+        return false
+    end
+
+    local now = clock()
+    if now < H.NextAt then return false end
+    H.NextAt = now + mmax(0.8, tonumber(Config.HudIntervalSec) or 1.5)
+
+    DK2.EnsureIdentity()
+    local okGui, aliveGui = false, false
+    if H.Gui then okGui, aliveGui = pcall(SyncGuiAlive, H.Gui) end
+    if not (okGui and aliveGui) then
+        DestroyHud()
+        if not BuildHud() then return false end
+    end
+
+    local save = DK2.SaveGet(false)
+    if type(save) ~= "table" then return false end
+
+    local rank = tonumber(save.Rank) or 1
+    local stars = tonumber(save.RankStars) or 0
+    local rebirths = tonumber(save.Rebirths) or 0
+    local targetRank = tonumber(Config.TargetRank) or 57
+    local needStars, rankTitle = ResolveRankStarsNeed(rank)
+    local maxZ = W.GetMaxOwnedZone and W.GetMaxOwnedZone() or nil
+    local zNum = (maxZ and tonumber(maxZ.ZoneNumber)) or 1
+    local zName = (maxZ and tostring(maxZ._id or "Spawn")) or "Spawn"
+    local worldN = (maxZ and W.GetZoneWorldNumber) and W.GetZoneWorldNumber(maxZ) or 1
+    local uptimeSec = mmax(1, os.time() - DK2.StartTime)
+    local starsGained = tonumber(DK2.Stats.StarsGained) or 0
+    local starsPerHour = (uptimeSec >= 20) and (starsGained * 3600 / uptimeSec) or 0
+
+    if H.Collapsed then
+        local mini = string.format("DUCK | R%d (%d*) Z%d +%.0f*/h", rank, stars, zNum, starsPerHour)
+        SetDirtyText("title", H.TitleLbl, mini)
+        SetDirtyText("time", H.TimeLbl, FormatClock(uptimeSec))
+        return true
+    end
+
+    local lpName = DK2.LP and DK2.LP.Name or "Duck"
+    SetDirtyText("title", H.TitleLbl, "DUCK KAITUN")
+    SetDirtyText("sub", H.SubLbl, string.format("%s  |  Auto-Rank v%s", lpName, DK2.Version))
+    SetDirtyText("time", H.TimeLbl, FormatClock(uptimeSec))
+
+    local rankHead = rankTitle and string.format("RANK %d • %s   |   RB %d", rank, string.upper(rankTitle), rebirths)
+        or string.format("RANK %d   •   REBIRTH %d", rank, rebirths)
+    SetDirtyText("rankMain", H.RankMainLbl, rankHead)
+    SetDirtyText("rate", H.RateLbl, string.format("%.1f*/h   |   Goal R%d", starsPerHour, targetRank))
+
+    local pct = (needStars > 0) and mclamp(stars / needStars, 0, 1) or 0
+    if needStars > 0 then
+        SetDirtyText("stars", H.StarLbl, string.format("Rank Progress: %d / %d Stars (%d%%)", stars, needStars, mfloor(pct * 100)))
+    else
+        SetDirtyText("stars", H.StarLbl, string.format("Rank Stars: %d", stars))
+    end
+    local fillPx = mclamp(mfloor(pct * 1000), 0, 1000)
+    if H.DirtyCache.fill ~= fillPx and H.BarFill then
+        DK2.EnsureIdentity()
+        H.BarFill.Size = UDim2.new(mclamp(pct, 0.015, 1), 0, 1, 0)
+        H.DirtyCache.fill = fillPx
+    end
+
+    local unlockedZones = CountTableEntries(save.UnlockedZones)
+    local eqCount = ReadEquippedCountFast()
+    local maxEquip = DK2.MaxEquippedPets()
+    local eggSlots = 1 + (tonumber(save.EggSlotsPurchased) or 0)
+    local coins = DK2.Currency("Coins")
+    local gems = DK2.Currency("Diamonds")
+    local hatched = tonumber(DK2.Stats.EggsHatched) or 0
+    local crafted = (tonumber(DK2.Stats.GoldCrafted) or 0) + (tonumber(DK2.Stats.RainbowCrafted) or 0)
+    local orbs = tonumber(DK2.Stats.OrbsCollected) or 0
+    local phase = tostring(DK2.Stats.Phase or "Running")
+
+    local tz = H.Tiles.Zone
+    if tz then
+        SetDirtyText("tz1", tz.v1, string.format("#%d %s", zNum, zName))
+        SetDirtyText("tz2", tz.v2, string.format("World %d  •  %d zones", worldN, unlockedZones))
+    end
+    local tt = H.Tiles.Team
+    if tt then
+        SetDirtyText("tt1", tt.v1, string.format("Pets %d / %d", eqCount, maxEquip))
+        SetDirtyText("tt2", tt.v2, string.format("Egg Slots %d  •  Hatched %s", eggSlots, FormatCompact(hatched)))
+    end
+    local te = H.Tiles.Econ
+    if te then
+        SetDirtyText("te1", te.v1, string.format("Coins: %s", FormatCompact(coins)))
+        SetDirtyText("te2", te.v2, string.format("Gems: %s", FormatCompact(gems)))
+    end
+    local tp = H.Tiles.Perf
+    if tp then
+        SetDirtyText("tp1", tp.v1, phase)
+        SetDirtyText("tp2", tp.v2, string.format("Orbs %s  •  Craft %d", FormatCompact(orbs), crafted))
+    end
+
+    SetDirtyText("qTot", H.QuestTotalsLbl, string.format("Cleared: %d  (+%d*)",
+        tonumber(DK2.Stats.QuestsDone) or 0, starsGained))
+
+    local rawGoals = type(save.Goals) == "table" and save.Goals or nil
+    local gRows = DK2.Buf("rk_hud_grows")
+    if rawGoals then
+        for k, g in pairs(rawGoals) do
+            if type(g) == "table" and tonumber(g.Type) then
+                gRows[#gRows + 1] = {
+                    slot = tostring(k),
+                    label = FormatQuestLabel(g),
+                    prog = mfloor(tonumber(g.Progress) or 0),
+                    amt = mmax(1, mfloor(tonumber(g.Amount) or 1)),
+                    stars = mmax(1, mfloor(tonumber(g.Stars) or 1)),
+                }
+            end
+        end
+        table.sort(gRows, function(a, b)
+            local na, nb = tonumber(a.slot), tonumber(b.slot)
+            if na and nb and na ~= nb then return na < nb end
+            return a.slot < b.slot
+        end)
+    end
+
+    for idx = 1, 4 do
+        local qr = H.QuestRows[idx]
+        local item = gRows[idx]
+        if qr then
+            if item then
+                DK2.EnsureIdentity()
+                qr.row.Visible = true
+                local txt = string.format("[%s] %-16s  %d/%d", item.slot, item.label, item.prog, item.amt)
+                SetDirtyText("qr_" .. tostring(idx), qr.lbl, txt)
+                SetDirtyText("qs_" .. tostring(idx), qr.star, "+" .. tostring(item.stars) .. "*")
+            else
+                DK2.EnsureIdentity()
+                qr.row.Visible = false
+            end
+        end
+    end
+    return true
+end
+
+local function CanStepHud(now)
+    if not DK2.IsAlive() then return false end
+    if Config.ShowHud == false then return H.Gui ~= nil end
+    return now >= H.NextAt
+end
+
+DK2.RegisterStep("Slow", "rank_hud", H.Step, nil, CanStepHud)
+DK2.OnTeardown(function()
+    DestroyHud()
+    table.clear(H.RankNeedCache)
+    table.clear(H.RankTitleCache)
+    H.RankCacheBuilt = false
+end)
+end
+-- <<< 06_rank_hud.lua
 
 -- >>> 99_entrypoint.lua
 do
