@@ -20,7 +20,7 @@
 local DK2_BUILD = {
     name = "Duckky",
     version = "1.0.21",
-    revision = "w47",
+    revision = "w48",
     modules = 7,
 }
 local DK2_DEFAULTS = {
@@ -71,7 +71,7 @@ local DK2_DEFAULTS = {
     SquishyEndZoneFarm = true,
     SquishyGumballAutoCrank = true,
     SquishyBulkBuyerMaxTier = 3,
-    SquishyBulkBuyerMaxLevel = 5,
+    SquishyBulkBuyerMaxLevel = 4,
     SquishyAnniversaryGift = true,
     SquishyAutoLevelUp = true,
     SquishyAutoCombine = true,
@@ -2355,6 +2355,7 @@ local MODULE_PATHS = {
     MSDecorTypes = { "Types", "MysteryStore", "Decor" },
     MSRainbow = { "Util", "MysteryStoreRainbow" },
     MSGumball = { "Util", "MysteryStoreGumball" },
+    MSCombine = { "Util", "MysteryStoreCombine" },
     MSBulk = { "Util", "MysteryStoreBulk" },
     MSParty = { "Util", "MysteryStoreParty" },
     MSBoard2 = { "Util", "MysteryStoreBoard2" },
@@ -3125,6 +3126,7 @@ local SQ = {
     LEVEL_PRICES = { 0, 6000, 160000, 4300000, 115000000, 800000000, 6000000000, 30000000000 },
     COMBINE_RATIO = 5,
     COMBINE_RATIOS = { 5, 5, 5, 5, 3, 3, 3, 3 },
+    CombineRatioAt = -1e9,
     BREAKABLE_CLASSES = { "Chest", "Comet", "Pinata", "LuckyBlock", "Coin", "Present", "Normal" },
     UPGRADE_TRACKS = { "BoothSlots", "PadSpeed", "BoxDrops", "CoinYield", "CustomerFlow" },
     UPGRADE_WEIGHTS = { BoothSlots = 3.2, CoinYield = 2.4, BoxDrops = 2.0, CustomerFlow = 1.6, PadSpeed = 1.3 },
@@ -3419,7 +3421,7 @@ local function FinishPlotInvoke(name, key, ok, res, err)
         Net.ReportOk(key)
         return true, res
     end
-    if ok and res == false and (name == "BX_Recall" or name == "GM_Crank" or name == "BX_Hold") then
+    if ok and res == false and (name == "BX_Recall" or name == "GM_Crank" or name == "BX_Hold" or name == "BX_Merge") then
         if err == nil then
             Net.ReportOk(key)
             return false, nil
@@ -5021,13 +5023,29 @@ local function ComputeCombineSets(tier, ratio, keep, demand, isBxh, totals, prot
     return sets
 end
 
+local function SyncCombineRatios(now)
+    if (now - SQ.CombineRatioAt) < 30 then return SQ.COMBINE_RATIOS end
+    local mc = DK2.Mod("MSCombine")
+    if mc and type(mc.Ratio) == "function" then
+        SQ.CombineRatioAt = now
+        local ratios = SQ.COMBINE_RATIOS
+        for t = 1, 8 do
+            local okR, r = pcall(mc.Ratio, t)
+            if okR and type(r) == "number" and r >= 1 and r == r then
+                ratios[t] = mfloor(r)
+            end
+        end
+    end
+    return SQ.COMBINE_RATIOS
+end
+
 local function StepCombine(plot)
     if Config.SquishyAutoCombine == false then return false end
     local now = clock()
     if now < SQ.Timers.Combine then return false end
-    SQ.Timers.Combine = now + 0.5
+    SQ.Timers.Combine = now + 0.55
     local totals = SQ.BoxTotals
-    local ratios = SQ.COMBINE_RATIOS
+    local ratios = SyncCombineRatios(now)
     local anyReady = false
     for t = 1, 8 do
         if (totals[t] or 0) >= (ratios[t] or 5) then
@@ -5043,40 +5061,46 @@ local function StepCombine(plot)
     local protectRare = Config.SquishyProtectRareBoxes == true
     local demand = SQ.Demand
     local isBxh = DK2.IsBxhGoal()
-    local mergeLimit = isBxh and 16 or 6
-    local merges = 0
+    -- Server enforces a ~0.45-0.5s global debounce across BX_Merge calls; merge max 1 batch per 0.55s tick.
     for tier = 1, 8 do
         local ratio = ratios[tier] or 5
         local sets = ComputeCombineSets(tier, ratio, keep, demand, isBxh, totals, protectRare)
         if sets < 1 then continue end
         local stacks = SQ.BoxStacks[tier]
         for s = 1, SQ.BoxStackN[tier] do
-            if sets <= 0 or merges >= mergeLimit then break end
             local rec = stacks[s]
             local n = math.min(sets, math.floor(rec.amount / ratio), 1000)
             if n >= 1 then
-                local ok = PlotInvoke2(plot, "BX_Merge", rec.uid, n)
-                merges = merges + 1
-                if not ok then break end
+                local ok, err = PlotInvoke2(plot, "BX_Merge", rec.uid, n)
+                if not ok then
+                    SQ.Timers.Combine = now + 0.8
+                    local es = string.lower(tostring(err or ""))
+                    if err ~= nil and not (string.find(es, "fast", 1, true) or string.find(es, "cooldown", 1, true)
+                        or string.find(es, "debounce", 1, true) or string.find(es, "busy", 1, true)
+                        or string.find(es, "backoff", 1, true))
+                    then
+                        DK2.LogThrottled("sq_merge_" .. tier, 30, "WARN", "Box T%d merge failed: %s", tier, tostring(err))
+                    end
+                    return false
+                end
                 rec.amount = rec.amount - n * ratio
                 totals[tier] = totals[tier] - n * ratio
                 totals[tier + 1] = (totals[tier + 1] or 0) + n
                 if SQ.BoxStackN[tier + 1] >= 1 and SQ.BoxStacks[tier + 1][1] then
                     SQ.BoxStacks[tier + 1][1].amount = SQ.BoxStacks[tier + 1][1].amount + n
                 end
-                sets = sets - n
                 SQ.CombineAccum[tier] = (SQ.CombineAccum[tier] or 0) + n
                 DK2.Stats.BoxesCombined = DK2.Stats.BoxesCombined + n
+                DK2.Dirty.Boxes = true
+                SQ.BoxesRev = SQ.BoxesRev + 1
+                SQ.Timers.Combine = now + 0.55
+                FlushCombineLog(false)
+                return true
             end
         end
     end
-    if merges > 0 then
-        DK2.Dirty.Boxes = true
-        SQ.BoxesRev = SQ.BoxesRev + 1
-        SQ.Timers.Combine = now + 0.15
-    end
     FlushCombineLog(false)
-    return merges > 0
+    return false
 end
 
 local function StepLocks(plot, lockMap)
@@ -5094,19 +5118,11 @@ local function StepLocks(plot, lockMap)
     local demand = SQ.Demand
     local nextPrice = (SQ.Level < SQ.MAX_LEVEL) and NextLevelPrice(SQ.Level + 1) or nil
     local earlyRamp = isBxh and SQ.Level <= 4 and nextPrice ~= nil and SQ.Coins < nextPrice
-    local hasSpareT9 = isBxh and (SQ.Booth.tier[9] or 0) >= 1 and (SQ.BoxTotals[9] or 0) >= 1
-    local hasShelfRoom = isBxh and ((SQ.Booth.free or 0) >= 1 or (SQ.Booth.tier[1] or 0) >= 1)
-    local fastRecheck = false
     for tier = SQ.BOX_COUNT, 2, -1 do
         local wantLock = stockTiers[tier] == false
         if isBxh then
             if tier == 9 then
                 wantLock = false
-            elseif hasSpareT9 and hasShelfRoom and tier >= 6 and tier <= 8
-                and (SQ.Booth.tier[tier] or 0) == 0 and (SQ.BoxTotals[tier] or 0) >= 1
-            then
-                wantLock = false
-                fastRecheck = true
             elseif tier >= 4 then
                 wantLock = true
             elseif earlyRamp and tier == 2 then
@@ -5134,9 +5150,6 @@ local function StepLocks(plot, lockMap)
             end
         end
     end
-    if fastRecheck then
-        SQ.Timers.Locks = now + 1.5
-    end
     return lockMap
 end
 
@@ -5149,18 +5162,10 @@ local function ApplyBxhStockSchedule(totals, booth, lockMap, needsShelf, hasOrde
     local forced = now < SQ.ForceStockUntil
     local keep = type(Config.SquishyKeepPerTier) == "table" and Config.SquishyKeepPerTier or nil
     local k1 = keep and math.max(0, math.floor(tonumber(keep[1]) or 0)) or 6
-    local ratios = SQ.COMBINE_RATIOS
-    local hasMergePending = false
-    if (totals[1] or 0) >= (k1 + (ratios[1] or 5)) then
-        hasMergePending = true
-    else
-        for t = 2, 8 do
-            if (totals[t] or 0) >= (ratios[t] or 5) then
-                hasMergePending = true
-                break
-            end
-        end
-    end
+    local ratios = SyncCombineRatios(now)
+    local r1 = ratios[1] or 5
+    -- Only T1->T2 merges consume Box 1; T2..T8 merges never touch Box 1, so never starve booth slots on T2..T8 backlog.
+    local t1MergePending = Config.SquishyAutoCombine ~= false and (totals[1] or 0) >= (k1 + r1)
     local hasBox9Ready = ((totals[9] or 0) > 0) and (booth.free >= 1) and not IsTierLocked(lockMap, 9)
     local inRainbow = (SQ.RainbowPart or 0) >= 1 and SQ.RainbowPos ~= nil
     if inRainbow then
@@ -5171,16 +5176,16 @@ local function ApplyBxhStockSchedule(totals, booth, lockMap, needsShelf, hasOrde
         SQ.StockCooldownUntil = now + 5.0
         return
     end
-    local hasSurplusFloor = (not hasMergePending) and ((booth.tier[9] or 0) == 0) and (booth.free >= 4)
+    local boothEmpty = booth.occupied <= 3 and ((totals[1] or 0) >= 1 or hasBox9Ready or (totals[9] or 0) > 0)
+    local hasSurplusFloor = (not t1MergePending) and ((booth.tier[9] or 0) == 0) and (booth.free >= 4)
         and (booth.occupied < math.min(6, booth.maxSlots - 2))
         and ((totals[1] or 0) >= 1 or ((totals[2] or 0) >= 1 and not IsTierLocked(lockMap, 2)))
-    local boothStarved = (booth.occupied <= 3 and ((totals[9] or 0) > 0 or not hasMergePending))
-        or (needsShelf and booth.occupied <= 5)
-    if hasMergePending and not hasOrderNeed and not forced and not (hasBox9Ready or boothStarved) then
+    local boothStarved = boothEmpty or (needsShelf and booth.occupied <= 5)
+    if t1MergePending and not hasOrderNeed and not forced and not (hasBox9Ready or boothStarved) then
         return
     end
     local urgentDemand = needsShelf or hasOrderNeed or hasBox9Ready or hasSurplusFloor or (booth.occupied <= 2) or forced
-    local hasPassiveLow = (not hasMergePending) and ((booth.tier[9] or 0) == 0)
+    local hasPassiveLow = (not t1MergePending) and ((booth.tier[9] or 0) == 0)
         and booth.occupied <= 3 and now >= (SQ.NextPassiveStockAt or 0)
     if not (urgentDemand or hasPassiveLow) then
         return
@@ -6186,6 +6191,11 @@ local function ClassifyRecallFailure(skipMap, bestSlot, tNow, err)
     elseif string.find(es, "fast", 1, true) or string.find(es, "cooldown", 1, true) or string.find(es, "backoff", 1, true) then
         DK2.LogThrottled("sq_recall_fast", 30, "INFO", "Paced booth recall after server cooldown (%s).", tostring(err))
         return true
+    elseif err == nil then
+        skipMap[bestSlot] = tNow + 15
+        DK2.Dirty.Boxes = true
+        DK2.LogThrottled("sq_recall_nil", 60, "INFO", "Skipped transient recall slot %d.", bestSlot)
+        return false
     end
     skipMap[bestSlot] = tNow + 10
     DK2.LogThrottled("sq_recall", 30, "WARN", "Booth recall slot %d failed: %s", bestSlot, tostring(err))
@@ -6870,7 +6880,7 @@ end
 
 function SQ.StepBulkBuyer(plot, now)
     local maxTier = mfloor(tonumber(Config.SquishyBulkBuyerMaxTier) or 0)
-    local maxLvl = mfloor(tonumber(Config.SquishyBulkBuyerMaxLevel) or 5)
+    local maxLvl = mfloor(tonumber(Config.SquishyBulkBuyerMaxLevel) or 4)
     if maxTier < 1 or SQ.Level > maxLvl or now < (SQ.NextBulkAt or 0) then return false end
     SQ.NextBulkAt = now + 5
     local bulk = DK2.Mod("MSBulk")
