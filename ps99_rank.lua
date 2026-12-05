@@ -2428,6 +2428,7 @@ DK2.OnTeardown(function()
     CachedThings = nil
     netUnreliableFn = nil
     DK2._tpBusy = nil
+    DK2.MachineBusyUntil = 0
     SaveCache.Data = nil
     tclear(ThingsChildren)
     tclear(Net.Remotes)
@@ -2957,6 +2958,11 @@ local W = {
     LastVoidRescueAt = 0,
     ZonePosCache = {},
     FocusLowKillRate = false,
+    HoldZoneUntil = 0,
+    NoSuperMachinePass = false,
+    OwnedMaxZoneNum = 1,
+    NextPetRepairAt = 0,
+    LastEquipCmdAt = 0,
     NextProgAt = 0,
     NextHoverAt = 0,
     HoverStubbed = false,
@@ -3197,15 +3203,22 @@ function W.HasVIP()
     return false
 end
 
+local function TrackOwnedZone(z)
+    if type(z) == "table" and tonumber(z.ZoneNumber) then
+        W.OwnedMaxZoneNum = mmax(1, mfloor(tonumber(z.ZoneNumber)))
+    end
+    return z
+end
+
 function W.GetMaxOwnedZone()
     W.EnsureDirectories()
     local zc = W.Mod("ZoneCmds")
     if zc and type(zc.GetMaxOwnedZone) == "function" then
         local ok, _id, ztbl = DK2.CallAsGame0(zc.GetMaxOwnedZone)
         if ok then
-            if type(ztbl) == "table" and ztbl._id then return ztbl end
-            if type(_id) == "table" and _id._id then return _id end
-            if type(_id) == "string" and W.ZonesById[_id] then return W.ZonesById[_id] end
+            if type(ztbl) == "table" and ztbl._id then return TrackOwnedZone(ztbl) end
+            if type(_id) == "table" and _id._id then return TrackOwnedZone(_id) end
+            if type(_id) == "string" and W.ZonesById[_id] then return TrackOwnedZone(W.ZonesById[_id]) end
         end
     end
     local save = DK2.SaveGet(false)
@@ -3222,9 +3235,9 @@ function W.GetMaxOwnedZone()
                 end
             end
         end
-        if bestZ then return bestZ end
+        if bestZ then return TrackOwnedZone(bestZ) end
     end
-    return W.ZonesByNum[1]
+    return TrackOwnedZone(W.ZonesByNum[1])
 end
 
 function W.GetNextZone()
@@ -3712,7 +3725,7 @@ function W.GoZone(zoneId)
         W.LastRenderWorldAt = nowRw
         Net.Fire1("Breakables_RenderWorld")
     end
-    return W.CurrentZoneId() == zoneId or W.IsInDottedBox() or nowNear
+    return W.CurrentZoneId() == zoneId or nowNear
 end
 
 local function ExtractEggStandPos(ch)
@@ -3875,8 +3888,28 @@ local function IsNonSuperMachine(machineName)
     return machineName == "EquipSlotsMachine" or machineName == "EggSlotsMachine" or machineName == "RebirthShrine"
 end
 
-function W.GoMachine(machineName, fallbackZoneId, allowCrossWorld)
-    if W.CanUseMachine(machineName) then return true end
+local function FindMachineInZone(zoneId, machineName)
+    local zf = FindZoneFolder(zoneId)
+    local inter = zf and zf:FindFirstChild("INTERACT") or nil
+    local machs = inter and inter:FindFirstChild("Machines") or nil
+    return machs and machs:FindFirstChild(machineName) or nil
+end
+
+local function TeleportToMachineInst(inst, waitSec)
+    if not inst then return false end
+    local bp = inst:FindFirstChild("Pad", true) or inst:FindFirstChildWhichIsA("BasePart", true) or (inst:IsA("PVInstance") and inst or nil)
+    if not (bp and bp:IsA("PVInstance")) then return false end
+    local p = bp:GetPivot().Position
+    if DK2.SafeTeleport(CFrame.new(p.X, p.Y + 3, p.Z), 0.14, false) then
+        task.wait(waitSec or 0.26)
+        if type(DK2.EnsureUnanchored) == "function" then DK2.EnsureUnanchored() end
+        return true
+    end
+    return false
+end
+
+function W.GoMachine(machineName, fallbackZoneId, allowCrossWorld, forceMove)
+    if not forceMove and W.CanUseMachine(machineName) then return true end
     local nonSuper = IsNonSuperMachine(machineName)
     local triedSuper = false
 
@@ -3886,11 +3919,14 @@ function W.GoMachine(machineName, fallbackZoneId, allowCrossWorld)
         if ok and type(allM) == "table" then
             local targetEntry = allM[machineName]
             if targetEntry and TryTeleportToMachineObj(targetEntry) then
-                if W.CanUseMachine(machineName) then return true end
-                if #targetEntry >= 1 then return true end
+                if not forceMove and W.CanUseMachine(machineName) then return true end
+                if type(targetEntry) == "table" and (#targetEntry >= 1 or targetEntry.Pad ~= nil or targetEntry.Model ~= nil) then
+                    return true
+                end
+                if typeof(targetEntry) == "Instance" then return true end
             end
             -- Try SuperMachine in current world before leaving current world (never for Daily/Vending/Wheel/Slot/Rebirth)
-            if not nonSuper and allM["SuperMachine"] then
+            if not nonSuper and not W.NoSuperMachinePass and allM["SuperMachine"] then
                 triedSuper = true
                 if TryTeleportToMachineObj(allM["SuperMachine"]) then
                     if W.CanUseMachine(machineName) then return true end
@@ -3904,24 +3940,17 @@ function W.GoMachine(machineName, fallbackZoneId, allowCrossWorld)
     local spawnZ = WORLD_SPAWN_ZONES[curW]
     local save = DK2.SaveGet(false)
     local now = clock()
-    if not nonSuper and not triedSuper and now >= (W.SuperProbeFailUntil or 0)
+    if not nonSuper and not triedSuper and not W.NoSuperMachinePass and now >= (W.SuperProbeFailUntil or 0)
         and spawnZ and type(save) == "table" and (tonumber(save.Rebirths) or 0) >= 4 then
-        if W.GoZone(spawnZ) then
-            local zf = FindZoneFolder(spawnZ)
-            local machs = zf and zf:FindFirstChild("INTERACT") and zf.INTERACT:FindFirstChild("Machines")
-            local sm = machs and machs:FindFirstChild("SuperMachine")
-            if sm and sm:IsA("PVInstance") then
-                local bp = sm:FindFirstChild("Pad", true) or sm:FindFirstChildWhichIsA("BasePart", true) or sm
-                if bp and bp:IsA("PVInstance") then
-                    local p = bp:GetPivot().Position
-                    DK2.SafeTeleport(CFrame.new(p.X, p.Y + 3, p.Z), 0.14, false)
-                    task.wait(0.24)
-                    if type(DK2.EnsureUnanchored) == "function" then DK2.EnsureUnanchored() end
-                    if W.CanUseMachine(machineName) then return true end
-                end
-            end
+        if W.GoZone(spawnZ) and TeleportToMachineInst(FindMachineInZone(spawnZ, "SuperMachine"), 0.24) then
+            if W.CanUseMachine(machineName) then return true end
         end
-        W.SuperProbeFailUntil = clock() + 20
+        -- Backoff 10 min on F2P accounts without SuperMachine pass so we never loop back to Tech/Void Spawn every 20s.
+        W.SuperProbeFailUntil = clock() + 600
+    elseif forceMove and not nonSuper and spawnZ and curW ~= 3 and W.GoZone(spawnZ) then
+        if TeleportToMachineInst(FindMachineInZone(spawnZ, machineName), 0.26) then
+            return true
+        end
     end
 
     if fallbackZoneId then
@@ -3931,19 +3960,8 @@ function W.GoMachine(machineName, fallbackZoneId, allowCrossWorld)
             return false
         end
         if not W.GoZone(fallbackZoneId) then return false end
-        local zf = FindZoneFolder(fallbackZoneId)
-        local machs = zf and zf:FindFirstChild("INTERACT") and zf.INTERACT:FindFirstChild("Machines")
-        local inst = machs and machs:FindFirstChild(machineName)
-        if inst then
-            local bp = inst:FindFirstChild("Pad", true) or inst:FindFirstChildWhichIsA("BasePart", true) or (inst:IsA("PVInstance") and inst or nil)
-            if bp and bp:IsA("PVInstance") then
-                local p = bp:GetPivot().Position
-                if DK2.SafeTeleport(CFrame.new(p.X, p.Y + 3, p.Z), 0.14, false) then
-                    task.wait(0.26)
-                    if type(DK2.EnsureUnanchored) == "function" then DK2.EnsureUnanchored() end
-                    return true
-                end
-            end
+        if TeleportToMachineInst(FindMachineInZone(fallbackZoneId, machineName), 0.26) then
+            return true
         end
     end
     return false
@@ -4061,6 +4079,13 @@ end
 --------------------------------------------------------------------------------
 -- Progression Sub-Steps (Decomposed for O2 register budget & SuperMachine Zero-TP)
 --------------------------------------------------------------------------------
+function W.NotifyEquipBest(t)
+    local now = t or clock()
+    W.LastEquipAt = now
+    W.LastEquipCmdAt = now
+    W.NextPetRepairAt = now + 25
+end
+
 local function StepEquipBestNow(now)
     if W.GetActiveInstanceId() ~= nil then return false end
     if now < (W.LastEquipAt + mmax(5, tonumber(Config.EquipBestIntervalSec) or 12)) then
@@ -4069,22 +4094,21 @@ local function StepEquipBestNow(now)
     W.LastEquipAt = now
     local pc = DK2.Mod("PetCmds")
     if not pc or type(pc.EquipBest) ~= "function" then return false end
-    local eqCount = 0
+    local eqCount, liveCount = 0, 0
     if type(pc.GetEquipped) == "function" then
         local okEq, eqTab = DK2.CallAsGame0(pc.GetEquipped)
         if okEq and type(eqTab) == "table" then
             for _ in pairs(eqTab) do eqCount = eqCount + 1 end
         end
     end
-    if eqCount == 0 then
-        local pp = DK2.Mod("PlayerPet")
-        if pp and type(pp.GetByPlayer) == "function" and DK2.LP then
-            local okP, list = pcall(pp.GetByPlayer, DK2.LP)
-            if okP and type(list) == "table" then
-                for _ in pairs(list) do eqCount = eqCount + 1 end
-            end
+    local pp = DK2.Mod("PlayerPet")
+    if pp and type(pp.GetByPlayer) == "function" and DK2.LP then
+        local okP, list = pcall(pp.GetByPlayer, DK2.LP)
+        if okP and type(list) == "table" then
+            for _ in pairs(list) do liveCount = liveCount + 1 end
         end
     end
+    if eqCount == 0 then eqCount = liveCount end
     if eqCount == 0 then
         local save = DK2.SaveGet(false)
         if type(save) == "table" and type(save.EquippedPets) == "table" then
@@ -4107,13 +4131,21 @@ local function StepEquipBestNow(now)
             targetSlots = mmin(maxSlots, avail)
         end
     end
-    if eqCount < targetSlots then
+    -- Only repair severe missing-pet desync (<75% spawned) after 20-25s post-hatch/equip settle so streaming spawns are never wiped mid-rise.
+    local needRepair = (liveCount > 0 and liveCount < mmax(1, mfloor(targetSlots * 0.75))
+        and now >= (W.NextPetRepairAt or 0)
+        and (now - (W.LastEquipCmdAt or 0)) >= 25
+        and (now - (W.LastHatchAt or 0)) >= 20)
+    if eqCount < targetSlots or needRepair then
+        W.LastEquipCmdAt = now
+        W.NextPetRepairAt = now + 25
         DK2.CallAsGame0(pc.EquipBest)
-        local sig = tostring(eqCount) .. "/" .. tostring(targetSlots)
+        local repCount = needRepair and mmin(eqCount, liveCount) or eqCount
+        local sig = tostring(repCount) .. "/" .. tostring(targetSlots)
         if sig ~= W.LastEquipLogSig or (now - (W.LastEquipLogAt or 0)) >= 180 then
             W.LastEquipLogSig = sig
             W.LastEquipLogAt = now
-            DK2.Log("INFO", "Equipped best pets (%d/%d).", eqCount, targetSlots)
+            DK2.Log("INFO", "Equipped best pets (%d/%d).", repCount, targetSlots)
         end
         return true
     end
@@ -4331,13 +4363,14 @@ end
 
 local function StepZonesAndRebirth(save, now)
     local worked = false
-    if Config.AutoZones ~= false and now >= W.ZoneFailUntil then
+    if Config.AutoZones ~= false and now >= W.ZoneFailUntil and (W.HoldZoneUntil or 0) <= now then
         local zc = W.Mod("ZoneCmds")
         local bal = W.Mod("Balancing")
         local maxZ = W.GetMaxOwnedZone()
         local nxZ = W.GetNextZone()
         if nxZ and bal and type(bal.CalcGatePrice) == "function" then
             local maxZNum = maxZ and tonumber(maxZ.ZoneNumber) or 1
+            W.OwnedMaxZoneNum = maxZNum
             local rebMod = W.Mod("RebirthCmds")
             local nxReb = rebMod and type(rebMod.GetNextRebirth) == "function" and select(2, DK2.CallAsGame0(rebMod.GetNextRebirth)) or nil
             local rebGate = type(nxReb) == "table" and tonumber(nxReb.ZoneNumberRequired) or 999
@@ -5528,6 +5561,12 @@ local function OnWorldTeardown()
     W.LastVoidRescueAt = 0
     tclear(W.ZonePosCache)
     W.FocusLowKillRate = false
+    W.HoldZoneUntil = 0
+    W.NoSuperMachinePass = false
+    W.OwnedMaxZoneNum = 1
+    W.SuperProbeFailUntil = 0
+    W.NextPetRepairAt = 0
+    W.LastEquipCmdAt = 0
     W.LastEquipLogSig = ""
     W.LastEquipLogAt = 0
 end
@@ -5622,6 +5661,8 @@ local C = {
     OpenNextAt = 0,
     OpenFailUntil = {},
     SpawnFailUntil = {},
+    BulkBlockedUntil = {},
+    LastUpgradeInvokeAt = 0,
     VendingFailUntil = {},
     VendingFundsDone = {},
     VendingNextAt = 0,
@@ -5646,25 +5687,36 @@ local TOYS = {
 
 local ENCHANT_PRESETS = {
     farm = {
-        ["Strong Pets"] = 120, ["Criticals"] = 115, ["Tap Power"] = 108, ["Speed"] = 102,
-        ["Treasure Hunter"] = 100, ["Coins"] = 90, ["Diamonds"] = 78, ["Magnet"] = 72,
+        ["Strong Pets"] = 122, ["Criticals"] = 116, ["Happy Pets"] = 128, ["Tap Power"] = 108,
+        ["Speed"] = 110, ["Treasure Hunter"] = 108, ["Super Magnet"] = 104, ["Explosive"] = 104,
+        ["Coins"] = 96, ["Diamonds"] = 82, ["Magnet"] = 78,
+    },
+    farm_oneshot = {
+        ["Happy Pets"] = 136, ["Treasure Hunter"] = 132, ["Speed"] = 124, ["Super Magnet"] = 120,
+        ["Explosive"] = 114, ["Criticals"] = 104, ["Strong Pets"] = 102, ["Coins"] = 92, ["Magnet"] = 84,
     },
     hatch = {
         ["Lucky Eggs"] = 140, ["Huge Hunter"] = 128, ["Shiny Hunter"] = 122,
-        ["Strong Pets"] = 100, ["Coins"] = 92, ["Criticals"] = 88,
+        ["Strong Pets"] = 100, ["Happy Pets"] = 96, ["Coins"] = 92, ["Criticals"] = 88,
     },
     coin = {
-        ["Coins"] = 140, ["Fortune"] = 132, ["Strong Pets"] = 112, ["Criticals"] = 106,
-        ["Tap Power"] = 96, ["Treasure Hunter"] = 88, ["Magnet"] = 72,
+        ["Coins"] = 140, ["Fortune"] = 132, ["Strong Pets"] = 118, ["Criticals"] = 112,
+        ["Happy Pets"] = 116, ["Tap Power"] = 96, ["Treasure Hunter"] = 90, ["Magnet"] = 76,
     },
     diamond = {
-        ["Diamonds"] = 142, ["Fortune"] = 132, ["Treasure Hunter"] = 115,
-        ["Strong Pets"] = 108, ["Criticals"] = 100, ["Magnet"] = 76,
+        ["Diamonds"] = 142, ["Fortune"] = 132, ["Treasure Hunter"] = 118,
+        ["Strong Pets"] = 110, ["Criticals"] = 104, ["Happy Pets"] = 108, ["Magnet"] = 78,
     },
     chest = {
-        ["Superior Chest Mimic"] = 155, ["Chest Mimic"] = 148, ["Boss Chest Mimic"] = 138,
-        ["Treasure Hunter"] = 124, ["Criticals"] = 114, ["Strong Pets"] = 112, ["Speed"] = 104,
+        ["Superior Chest Mimic"] = 158, ["Chest Mimic"] = 150, ["Boss Chest Mimic"] = 140,
+        ["Chest Breaker"] = 138, ["Happy Pets"] = 130, ["Treasure Hunter"] = 126,
+        ["Speed"] = 118, ["Criticals"] = 114, ["Strong Pets"] = 112,
     },
+}
+
+local SINGLE_TIER_ENCHANTS = {
+    ["Happy Pets"] = true, ["Super Magnet"] = true, ["Explosive"] = true,
+    ["Chest Breaker"] = true, ["Speed"] = true, ["Large Taps"] = true, ["Magic Orb"] = true,
 }
 
 local VENDING_SPECS = {
@@ -5773,14 +5825,18 @@ local function CanUseMachineRemote(machineName)
     return W ~= nil and type(W.CanUseMachine) == "function" and W.CanUseMachine(machineName) == true
 end
 
-local function EnsureMachineAccess(machineName, fallbackZone, allowCrossWorld)
-    if CanUseMachineRemote(machineName) then return true end
+local function ReleaseMachineBusy()
+    if type(DK2.SetMachineBusy) == "function" then DK2.SetMachineBusy(false) end
+end
+
+local function EnsureMachineAccess(machineName, fallbackZone, allowCrossWorld, forceMove)
+    if not forceMove and CanUseMachineRemote(machineName) then return true end
     local W = DK2.World
     if not (W and type(W.GoMachine) == "function") then return false end
     if type(DK2.SetMachineBusy) == "function" then DK2.SetMachineBusy(true, 6.0) end
-    local ok = W.GoMachine(machineName, fallbackZone, allowCrossWorld)
+    local ok = W.GoMachine(machineName, fallbackZone, allowCrossWorld, forceMove)
     if not ok then
-        if type(DK2.SetMachineBusy) == "function" then DK2.SetMachineBusy(false) end
+        ReleaseMachineBusy()
         return false
     end
     return true
@@ -5994,16 +6050,25 @@ local function ByPowerDesc(a, b)
     return a.uid < b.uid
 end
 
-local function HandleCraftFailure(kind, id, batch, res, err)
+local function HandleCraftFailure(kind, id, batch, res, err, zeroBuffer)
     local msg = string.lower(tostring(err or res or ""))
-    local notOwned = string.find(msg, "%f[%a]own%f[%A]") ~= nil
+    -- PS99 returns "You don't own this machine!" outside W1 without SuperMachine; never lock pet craft 30m on machine errors.
+    local machineLocked = string.find(msg, "machine", 1, true) ~= nil
+    if machineLocked and DK2.World then
+        DK2.World.NoSuperMachinePass = true
+    end
+    local notOwned = (not machineLocked) and (string.find(msg, "%f[%a]own%f[%A]") ~= nil)
     if notOwned then
         C.CraftFailUntil[kind] = clock() + 1800
         return
     end
+    if not zeroBuffer and DK2.World and DK2.World.NoSuperMachinePass and msg == "backoff" then
+        C.CraftFailUntil[kind] = clock() + 180
+        return
+    end
     local cnt = mmin(5, (C.CraftFailCount[kind] or 0) + 1)
     C.CraftFailCount[kind] = cnt
-    local sec = mmin(120, 10 * (2 ^ (cnt - 1)))
+    local sec = machineLocked and (zeroBuffer and mmin(45, 8 * (2 ^ (cnt - 1))) or 300) or mmin(120, 10 * (2 ^ (cnt - 1)))
     C.CraftFailUntil[kind] = clock() + sec
     DK2.LogThrottled("craft_fail_" .. kind, 30, "WARN", "Craft %s failed (%s x%d, retry %ds): %s",
         kind, tostring(id), batch, sec, tostring(err or res))
@@ -6048,18 +6113,20 @@ local function IsCraftEligible(uid, data, wantPt, cost, zeroBuffer, filterSet, r
     return true, avail, PetPowerApprox(inst, pd)
 end
 
-local function RunCraftPetsInner(kind, targetCount, restrictEggId, zeroBuffer, reserveEggSet)
-    local now = clock()
-    if not DK2.IsRunning() or now < (C.CraftFailUntil[kind] or 0) then return 0 end
+local function CollectCraftCandidates(kind, restrictEggId, zeroBuffer, reserveEggSet, outCands)
+    tclear(outCands)
     local invPets = DK2.Inventory("Pet")
-    if not invPets then return 0 end
+    if not invPets then return 0, 0, 0 end
 
     local wantPt = (kind == "Rainbow") and 1 or 0
-    local invokeName = (kind == "Rainbow") and "RainbowMachine_Activate" or "GoldMachine_Activate"
     local cost = GetCraftCost(kind)
     local filterSet = restrictEggId and ResolveBestEggPetSet(restrictEggId, "rk_egg_petset") or nil
     local keepBuf = zeroBuffer and 0 or mmax(0, mfloor(tonumber(Config.CraftKeepBuffer) or 10))
-    local idleBestKeep = zeroBuffer and 0 or mmax(keepBuf, mfloor(tonumber(Config.CraftBestEggIdleKeep) or 150))
+    local W = DK2.World
+    local ownedZ = (W and (W.OwnedMaxZoneNum or 0)) or 0
+    local lowIdleDef = (W and (W.FocusLowKillRate == true or (ownedZ > 0 and ownedZ < 250))) and 35 or 90
+    local userKeep = (DK2.UserKeys and DK2.UserKeys.CraftBestEggIdleKeep ~= nil) and tonumber(Config.CraftBestEggIdleKeep) or nil
+    local idleBestKeep = zeroBuffer and 0 or mmax(keepBuf, mfloor(userKeep or lowIdleDef))
 
     DK2.CollectDaycareUids(C.DaycareBuf)
     DK2.EquippedCounts(C.EqBuf)
@@ -6067,35 +6134,73 @@ local function RunCraftPetsInner(kind, targetCount, restrictEggId, zeroBuffer, r
 
     local dir = DK2.Mod("Directory")
     local petsDir = dir and DK2.DirLookup(dir, "Pets") or nil
-    local totalOwned = 0
-    local cands = DK2.Buf("rk_craft_cand")
+    local totalOwned, rawCrafts = 0, 0
 
     for uid, data in pairs(invPets) do
         if type(data) == "table" and type(data.id) == "string" then
             totalOwned = totalOwned + mmax(1, mfloor(tonumber(data._am) or 1))
             local okC, avail, power = IsCraftEligible(uid, data, wantPt, cost, zeroBuffer, filterSet, reserveEggSet, petsDir, keepBuf, idleBestKeep)
             if okC then
-                cands[#cands + 1] = {
+                local cr = mfloor(avail / cost)
+                rawCrafts = rawCrafts + cr
+                outCands[#outCands + 1] = {
                     uid = tostring(uid),
                     id = data.id,
                     avail = avail,
-                    crafts = mfloor(avail / cost),
+                    crafts = cr,
                     power = power,
                 }
             end
         end
     end
+    local spare = (Config.CraftReserveTeamSlots ~= false) and mmax(0, totalOwned - maxEquip) or math.huge
+    local spareCrafts = (cost > 1) and mfloor(spare / (cost - 1)) or rawCrafts
+    return cost, spare, mmin(rawCrafts, spareCrafts)
+end
 
-    if #cands == 0 then return 0 end
+function C.CountCraftablePets(kind, restrictEggId, zeroBuffer)
+    local _, _, totalCrafts = CollectCraftCandidates(kind, restrictEggId, zeroBuffer, nil, DK2.Buf("rk_craft_cnt"))
+    return totalCrafts
+end
+
+local function RunCraftPetsInner(kind, targetCount, restrictEggId, zeroBuffer, reserveEggSet)
+    local now = clock()
+    if not DK2.IsRunning() or now < (C.CraftFailUntil[kind] or 0) then return 0 end
+    if not zeroBuffer and kind == "Gold" and DK2.World and DK2.World.NoSuperMachinePass == true
+        and not CanUseMachineRemote("GoldMachine") and SafeCurrentWorld() == 3 then
+        return 0
+    end
+
+    local invokeName = (kind == "Rainbow") and "RainbowMachine_Activate" or "GoldMachine_Activate"
+    local cands = DK2.Buf("rk_craft_cand")
+    local cost, spare, totalCrafts = CollectCraftCandidates(kind, restrictEggId, zeroBuffer, reserveEggSet, cands)
+    if #cands == 0 or totalCrafts <= 0 then return 0 end
     if #cands > 1 then
         tsort(cands, zeroBuffer and ByPowerAsc or ByPowerDesc)
     end
 
-    local spare = (Config.CraftReserveTeamSlots ~= false) and mmax(0, totalOwned - maxEquip) or math.huge
-    local maxBatch = mmax(1, mfloor(tonumber(Config.CraftMaxBatchPerInvoke) or 25))
-    local maxInvokes = mclamp(mfloor(tonumber(Config.CraftMaxInvokesPerCycle) or 6), 1, 12)
+    local maxBatch = zeroBuffer and mmax(50, mfloor(tonumber(Config.CraftMaxBatchPerInvoke) or 25))
+        or mmax(1, mfloor(tonumber(Config.CraftMaxBatchPerInvoke) or 25))
+    local maxInvokes = zeroBuffer and mmax(24, mfloor(tonumber(Config.CraftMaxInvokesPerCycle) or 6))
+        or mclamp(mfloor(tonumber(Config.CraftMaxInvokesPerCycle) or 6), 1, 12)
     local remainingGoal = targetCount and mmax(1, mfloor(targetCount)) or math.huge
-    local crafted, invokes = 0, 0
+    local crafted, invokes, triedPad = 0, 0, false
+
+    if zeroBuffer and kind == "Gold" and DK2.World and DK2.World.NoSuperMachinePass == true
+        and not CanUseMachineRemote("GoldMachine") and SafeCurrentWorld() == 3 then
+        local needMin = (remainingGoal < math.huge) and mmin(remainingGoal, 25) or 25
+        if totalCrafts < needMin then
+            C.CraftFailUntil[kind] = now + 20
+            return 0
+        end
+        if not EnsureMachineAccess("GoldMachine", "Frost Mountains", true, true) then
+            C.CraftFailUntil[kind] = clock() + 30
+            return 0
+        end
+        task.wait(0.22)
+        if type(Net.ReportOk) == "function" then Net.ReportOk(invokeName) end
+        triedPad = true
+    end
 
     for i = 1, #cands do
         local c = cands[i]
@@ -6104,8 +6209,37 @@ local function RunCraftPetsInner(kind, targetCount, restrictEggId, zeroBuffer, r
             local batch = mmin(maxCan, maxBatch)
             invokes = invokes + 1
             local okI, resI, errI = Net.Invoke(invokeName, c.uid, batch)
+            if not (okI and resI == true) and zeroBuffer and not triedPad then
+                local errLow = string.lower(tostring(errI or resI or ""))
+                if string.find(errLow, "far", 1, true) or string.find(errLow, "machine", 1, true) then
+                    if string.find(errLow, "machine", 1, true) and DK2.World then
+                        DK2.World.NoSuperMachinePass = true
+                    end
+                    triedPad = true
+                    local mName = (kind == "Rainbow") and "RainbowMachine" or "GoldMachine"
+                    local fZone = (kind == "Rainbow") and "Mine" or "Frost Mountains"
+                    local reachedPad = EnsureMachineAccess(mName, fZone, false, true)
+                    if not reachedPad then
+                        -- Cross-world W3->W1 hop takes ~45s each way; batch until goal can complete or >= 25 crafts accumulate.
+                        local needMin = (remainingGoal < math.huge) and mmin(remainingGoal, 25) or 25
+                        if totalCrafts >= needMin then
+                            reachedPad = EnsureMachineAccess(mName, fZone, true, true)
+                        else
+                            C.CraftFailUntil[kind] = clock() + 12
+                            return crafted
+                        end
+                    end
+                    if reachedPad then
+                        task.wait(0.22)
+                        if type(Net.ReportOk) == "function" then Net.ReportOk(invokeName) end
+                        invokes = invokes + 1
+                        okI, resI, errI = Net.Invoke(invokeName, c.uid, batch)
+                    end
+                end
+            end
             if not (okI and resI == true) then
-                HandleCraftFailure(kind, c.id, batch, resI, errI)
+                HandleCraftFailure(kind, c.id, batch, resI, errI, zeroBuffer)
+                if triedPad then ReleaseMachineBusy() end
                 return crafted
             end
             C.CraftFailCount[kind] = 0
@@ -6122,11 +6256,15 @@ local function RunCraftPetsInner(kind, targetCount, restrictEggId, zeroBuffer, r
         if crafted >= remainingGoal or invokes >= maxInvokes then break end
     end
 
+    if triedPad and type(DK2.SetMachineBusy) == "function" then DK2.SetMachineBusy(false) end
     if crafted > 0 then
         DK2.MarkDirty()
         DK2.SaveGet(true)
         local pc = DK2.Mod("PetCmds")
-        if pc and type(pc.EquipBest) == "function" then DK2.CallAsGame0(pc.EquipBest) end
+        if pc and type(pc.EquipBest) == "function" then
+            if DK2.World and type(DK2.World.NotifyEquipBest) == "function" then DK2.World.NotifyEquipBest() end
+            DK2.CallAsGame0(pc.EquipBest)
+        end
     end
     return crafted
 end
@@ -6255,6 +6393,7 @@ function C.TriggerFusePets(needAmt)
             break
         end
     end
+    ReleaseMachineBusy()
     return fused > 0
 end
 
@@ -6361,43 +6500,73 @@ local function TryBulkUpgrade(spec, pool, n, rem, gems)
             totalBulk = totalBulk + batch
         end
     end
-    if totalBulk < 1 then return 0 end
-    local okB, resB = Net.Invoke(spec.bulkRemote, bulkMap)
+    if totalBulk < 1 then return 0, nil end
+    local sinceBulk = clock() - (C.LastUpgradeInvokeAt or 0)
+    if sinceBulk < 0.48 then task.wait(0.48 - sinceBulk) end
+    if type(Net.ReportOk) == "function" then Net.ReportOk(spec.bulkRemote) end
+    local okB, resB, errB = Net.Invoke(spec.bulkRemote, bulkMap)
+    C.LastUpgradeInvokeAt = clock()
     if okB and resB ~= false then
         DK2.MarkDirty()
         DK2.Log("INFO", "Bulk-upgraded +%d %s.", totalBulk, spec.label)
-        return totalBulk
+        return totalBulk, nil
     end
-    return 0
+    return 0, tostring(errB or resB or "")
 end
 
 local function RunUpgradeMachine(spec, needAmt)
     local gems = DK2.Currency("Diamonds")
     local n = BuildUpgradeCandidates(spec, gems)
-    if n == 0 then return 0, false end
+    if n == 0 then return 0, false, false end
 
+    local now = clock()
     local pool = C.UpgCandPool
     local rem = mmax(1, mfloor(tonumber(needAmt) or 1))
 
     local bulkPerk = MasteryHasPerk(spec.masteryTree, "BulkCrafting")
-    if Config.AutoBulkUpgrade ~= false and spec.bulkRemote and (bulkPerk == true or (bulkPerk == nil and CanUseMachineRemote(spec.bulkMachine))) and CanUseMachineRemote(spec.bulkMachine) then
-        local bulkDone = TryBulkUpgrade(spec, pool, n, rem, gems)
-        if bulkDone > 0 then return bulkDone, false end
+    if Config.AutoBulkUpgrade ~= false and spec.bulkRemote
+        and now >= (C.BulkBlockedUntil[spec.bulkMachine] or 0)
+        and (bulkPerk == true or (bulkPerk == nil and CanUseMachineRemote(spec.bulkMachine)))
+        and CanUseMachineRemote(spec.bulkMachine)
+    then
+        local bulkDone, bulkErr = TryBulkUpgrade(spec, pool, n, rem, gems)
+        if bulkDone > 0 then return bulkDone, false, false end
+        if type(bulkErr) == "string" then
+            local lowB = string.lower(bulkErr)
+            if string.find(lowB, "unlock", 1, true)
+                or string.find(lowB, "mastery", 1, true)
+                or string.find(lowB, "own", 1, true)
+                or string.find(lowB, "machine", 1, true)
+                or string.find(lowB, "level", 1, true)
+            then
+                C.BulkBlockedUntil[spec.bulkMachine] = clock() + 600
+            end
+        end
     end
 
     gems = DK2.Currency("Diamonds")
-    local upgraded, hadFarFail = 0, false
-    for i = 1, mmin(n, 6) do
+    local upgraded, hadFarFail, sawQuick, triedPad = 0, false, false, false
+    for i = 1, mmin(n, 3) do
         if upgraded >= rem then break end
         local cand = pool[i]
         local aff = (cand.cost > 0) and mfloor(gems / cand.cost) or cand.crafts
         local batch = mmin(cand.crafts, aff, rem - upgraded)
         if batch < 1 then continue end
+        local sinceInv = clock() - (C.LastUpgradeInvokeAt or 0)
+        if sinceInv < 0.48 then task.wait(0.48 - sinceInv) end
+        -- Clear Net backoff when intentionally pacing at >=0.48s so 0.75s sawQuick / post-move retries reach server.
+        if type(Net.ReportOk) == "function" then Net.ReportOk(spec.remote) end
         local ok, res, err = Net.Invoke(spec.remote, cand.uid, batch)
-        if not (ok and res ~= false) and type(err) == "string" and string.find(string.lower(err), "far", 1, true) then
-            if EnsureMachineAccess(spec.machine, spec.w1Zone, false) or EnsureMachineAccess(spec.machine, spec.w1Zone, true) then
-                task.wait(0.2)
+        C.LastUpgradeInvokeAt = clock()
+        local errLow = string.lower(tostring(err or res or ""))
+        if not (ok and res ~= false) and string.find(errLow, "far", 1, true) then
+            if EnsureMachineAccess(spec.machine, spec.w1Zone, false, true) or EnsureMachineAccess(spec.machine, spec.w1Zone, true, true) then
+                triedPad = true
+                task.wait(0.48)
+                if type(Net.ReportOk) == "function" then Net.ReportOk(spec.remote) end
                 ok, res, err = Net.Invoke(spec.remote, cand.uid, batch)
+                C.LastUpgradeInvokeAt = clock()
+                errLow = string.lower(tostring(err or res or ""))
             end
             if not (ok and res ~= false) then
                 hadFarFail = true
@@ -6409,24 +6578,30 @@ local function RunUpgradeMachine(spec, needAmt)
             gems = gems - cand.cost * batch
             DK2.MarkDirty()
             DK2.Log("INFO", "Upgraded +%d %s (Tier %d -> %d).", batch, spec.label, cand.tier, cand.tier + 1)
+        elseif string.find(errLow, "quick", 1, true) or string.find(errLow, "fast", 1, true) then
+            sawQuick = true
+            break
         end
     end
-    return upgraded, hadFarFail
+    if triedPad then ReleaseMachineBusy() end
+    return upgraded, hadFarFail, sawQuick
 end
 
 function C.TriggerUpgradePotion(needAmt)
     local now = clock()
     if now < (C.UpgradePotNextAt or 0) then return false end
-    local done, farFail = RunUpgradeMachine(UPG_POTION_SPEC, needAmt)
-    C.UpgradePotNextAt = (done > 0) and 0 or (now + (farFail and 90 or 12))
+    local done, farFail, sawQuick = RunUpgradeMachine(UPG_POTION_SPEC, needAmt)
+    local doneAt = clock()
+    C.UpgradePotNextAt = (done > 0) and 0 or (doneAt + (farFail and 90 or (sawQuick and 0.75 or 12)))
     return done > 0
 end
 
 function C.TriggerUpgradeEnchant(needAmt)
     local now = clock()
     if now < (C.UpgradeEncNextAt or 0) then return false end
-    local done, farFail = RunUpgradeMachine(UPG_ENCHANT_SPEC, needAmt)
-    C.UpgradeEncNextAt = (done > 0) and 0 or (now + (farFail and 90 or 12))
+    local done, farFail, sawQuick = RunUpgradeMachine(UPG_ENCHANT_SPEC, needAmt)
+    local doneAt = clock()
+    C.UpgradeEncNextAt = (done > 0) and 0 or (doneAt + (farFail and 90 or (sawQuick and 0.75 or 12)))
     return done > 0
 end
 
@@ -6486,6 +6661,7 @@ function C.TriggerUpgradeFruit(needAmt)
         end
     end
     local ok, res = Net.Invoke("UpgradeFruitsMachine_Activate", map)
+    ReleaseMachineBusy()
     if ok and res ~= false then
         C.UpgradeFruitNextAt = 0
         DK2.MarkDirty()
@@ -6874,8 +7050,10 @@ local function TryBuySpecificVending(save, spec, now)
         end
     end
     local qty = ComputeVendingMaxQty(mfloor(stockAmt))
-    if unitCost > 0 and DK2.Currency(curType) < unitCost then return false end
-    if unitCost > 0 then qty = mmin(qty, mmax(1, mfloor(DK2.Currency(curType) / unitCost))) end
+    local resCoins = (curType == "Coins" and DK2.World and DK2.World.CoinsReserve) or 0
+    local spendable = mmax(0, DK2.Currency(curType) - resCoins)
+    if unitCost > 0 and spendable < unitCost then return false end
+    if unitCost > 0 then qty = mmin(qty, mmax(1, mfloor(spendable / unitCost))) end
 
     if not EnsureMachineAccess(id, spec.zone, false) then
         C.VendingFailUntil[id] = now + 90
@@ -6890,10 +7068,11 @@ local function TryBuySpecificVending(save, spec, now)
         ok, res = Net.Invoke("VendingMachines_Purchase", id, 1)
         qty = 1
     end
+    ReleaseMachineBusy()
     if ok and res ~= false then
         DK2.Stats.VendingBought = (DK2.Stats.VendingBought or 0) + qty
         DK2.MarkDirty()
-        DK2.Log("INFO", "Bought %dx from Vending [%s @ %s]!", qty, id, spec.zone)
+        DK2.Log("INFO", "Bought %dx from Vending [%s @ %s]!", qty, id, tostring(spec.zone or ("W" .. tostring(spec.world or "?"))))
         return true
     end
     C.VendingFailUntil[id] = now + 180
@@ -6927,6 +7106,7 @@ function C.TriggerClaimFreeDiamonds()
     if type(save) == "table" and save.UnlockedZones and save.UnlockedZones["Castle"] then
         if EnsureMachineAccess("DailyDiamonds1", "Castle", false) then
             local okR2, resR2 = Net.Invoke("DailyRewards_Redeem", "DailyDiamonds1")
+            ReleaseMachineBusy()
             if okR2 and resR2 ~= false then
                 DK2.MarkDirty()
                 return true
@@ -6970,6 +7150,10 @@ end
 local function ResolveEnchantWeights()
     local weights = DK2.Buf("rk_ench_w")
     local role = C.WantEnchantRole
+    local W = DK2.World
+    if (role == nil or role == "farm") and W and W.FocusLowKillRate == false and (W.OwnedMaxZoneNum or 0) >= 200 then
+        role = "farm_oneshot"
+    end
     local preset = ENCHANT_PRESETS[role] or ENCHANT_PRESETS.farm
     for k, v in pairs(preset) do weights[k] = v end
     local custom = Config.CustomEnchantSet
@@ -6981,6 +7165,17 @@ local function ResolveEnchantWeights()
         end
     end
     return weights
+end
+
+local function EnchantEffectiveTier(id, tn, encDir)
+    if tn == 1 and type(id) == "string" then
+        if SINGLE_TIER_ENCHANTS[id] then return 7 end
+        local def = encDir and DK2.DirLookup(encDir, id) or nil
+        if type(def) == "table" and (tonumber(def.MaxTier) == 1 or (type(def.Tiers) == "table" and #def.Tiers == 1)) then
+            return 7
+        end
+    end
+    return tn
 end
 
 local function EquipEnchantUid(encCmds, uid)
@@ -7014,7 +7209,7 @@ local function ResolveMaxEnchantSlots(encCmds, now)
     return maxSlots
 end
 
-local function ScanEquippedEnchants(inv, weights, eqMap, eqUids, eqCounts)
+local function ScanEquippedEnchants(inv, weights, eqMap, eqUids, eqCounts, encDir)
     tclear(eqUids)
     tclear(eqCounts)
     local cnt = 0
@@ -7037,8 +7232,9 @@ local function ScanEquippedEnchants(inv, weights, eqMap, eqUids, eqCounts)
             local item = inv[uStr] or inv[u]
             local tier = (type(item) == "table") and mmax(1, mfloor(tonumber(item.tn or item.tier or 1) or 1)) or 1
             local id = (type(item) == "table" and type(item.id) == "string") and item.id or nil
+            local effTn = EnchantEffectiveTier(id, tier, encDir)
             local copyPen = id and mmax(0, (eqCounts[id] or 1) - 1) * 28 or 0
-            local sc = ((id and weights[id]) or 0) + tier * 10 - copyPen
+            local sc = ((id and weights[id]) or 0) + effTn * 14 - copyPen
             if sc < wScore then
                 wScore, wUid, wId, wSlot = sc, uStr, id, slotKey
             end
@@ -7047,7 +7243,7 @@ local function ScanEquippedEnchants(inv, weights, eqMap, eqUids, eqCounts)
     return cnt, wUid, wId, wSlot, wScore
 end
 
-local function FindBestEnchant(inv, weights, eqUids, eqCounts, now, ignoreId)
+local function FindBestEnchant(inv, weights, eqUids, eqCounts, now, ignoreId, encDir)
     local bestUid, bestScore, bestId, bestTier = nil, -1, nil, 1
     for uid, data in pairs(inv) do
         local uStr = tostring(uid)
@@ -7060,7 +7256,8 @@ local function FindBestEnchant(inv, weights, eqUids, eqCounts, now, ignoreId)
                     local sameCnt = eqCounts[data.id] or 0
                     if data.id == ignoreId then sameCnt = mmax(0, sameCnt - 1) end
                     if sameCnt < 2 then
-                        local sc = w + tn * 10 - sameCnt * 28
+                        local effTn = EnchantEffectiveTier(data.id, tn, encDir)
+                        local sc = w + effTn * 14 - sameCnt * 28
                         if sc > bestScore then
                             bestUid, bestScore, bestId, bestTier = uStr, sc, data.id, tn
                         end
@@ -7087,15 +7284,17 @@ local function StepEnchants(now)
     local okEq, eqMap = DK2.CallAsGame0(ec.GetEquipped)
     if not okEq or type(eqMap) ~= "table" then return false end
 
+    local dir = DK2.Mod("Directory")
+    local encDir = dir and DK2.DirLookup(dir, "Enchants") or nil
     local maxSlots = ResolveMaxEnchantSlots(ec, now)
     local weights = ResolveEnchantWeights()
     local eqUids, eqCounts = DK2.Buf("rk_enc_uids"), DK2.Buf("rk_enc_cnts")
-    local occupied, weakUid, weakId, weakSlot, weakScore = ScanEquippedEnchants(inv, weights, eqMap, eqUids, eqCounts)
+    local occupied, weakUid, weakId, weakSlot, weakScore = ScanEquippedEnchants(inv, weights, eqMap, eqUids, eqCounts, encDir)
     local prevOccupied = occupied
     local worked = false
 
     while occupied < maxSlots and DK2.IsRunning() do
-        local bestUid, _, bestId, bestTier = FindBestEnchant(inv, weights, eqUids, eqCounts, now, nil)
+        local bestUid, _, bestId, bestTier = FindBestEnchant(inv, weights, eqUids, eqCounts, now, nil, encDir)
         if not bestUid then break end
         if EquipEnchantUid(ec, bestUid) then
             worked = true
@@ -7115,7 +7314,7 @@ local function StepEnchants(now)
         local fresh = DK2.SaveGet(true)
         local eqNow = fresh and type(fresh.EquippedEnchants) == "table" and fresh.EquippedEnchants or nil
         if eqNow then
-            local actualCnt, wU, wI, wS, wSc = ScanEquippedEnchants(inv, weights, eqNow, eqUids, eqCounts)
+            local actualCnt, wU, wI, wS, wSc = ScanEquippedEnchants(inv, weights, eqNow, eqUids, eqCounts, encDir)
             if actualCnt < occupied then
                 C.LockedMaxSlots = mmax(1, actualCnt)
                 C.LockedSlotsUntil = now + 180
@@ -7127,7 +7326,7 @@ local function StepEnchants(now)
     end
 
     if occupied >= maxSlots and weakSlot and weakUid then
-        local bestUid, bestScore, bestId, bestTier = FindBestEnchant(inv, weights, eqUids, eqCounts, now, weakId)
+        local bestUid, bestScore, bestId, bestTier = FindBestEnchant(inv, weights, eqUids, eqCounts, now, weakId, encDir)
         if bestUid and bestUid ~= weakUid and bestScore >= (weakScore + 8) then
             if UnequipEnchantSlot(ec, weakSlot, weakUid) and EquipEnchantUid(ec, bestUid) then
                 task.wait(0.22)
@@ -7891,19 +8090,23 @@ local function StepAutoOpen(now)
         local list = DK2.Buf("rk_autoopen_names")
         local gems = DK2.Currency("Diamonds")
         local triggerGems = tonumber(Config.GiftBagDiamondTrigger) or 2500
+        local needLoot = (DK2.Quests and DK2.Quests.NeedLootCollect == true)
         for name, en in pairs(miscSet) do
             if en == true then
                 local isBag = string.find(name, "Gift Bag", 1, true) ~= nil
-                if not isBag or gems < triggerGems or name == "Mini Chest" then
+                if not isBag or gems < triggerGems or needLoot or name == "Mini Chest" or name == "Rainbow Mini Chest" then
                     list[#list + 1] = name
                 end
             end
         end
+        if needLoot and miscSet["Rainbow Mini Chest"] == nil then
+            list[#list + 1] = "Rainbow Mini Chest"
+        end
         if #list > 0 and C.TriggerOpenMiscByNames(list, tonumber(Config.GiftBagOpenMax) or 50) then
             opened = true
         end
-    elseif DK2.Currency("Diamonds") < (tonumber(Config.GiftBagDiamondTrigger) or 2500) then
-        if C.TriggerOpenMiscByNames({ "Gift Bag", "Large Gift Bag", "Diamond Gift Bag" }, tonumber(Config.GiftBagOpenMax) or 50) then
+    elseif (DK2.Quests and DK2.Quests.NeedLootCollect == true) or DK2.Currency("Diamonds") < (tonumber(Config.GiftBagDiamondTrigger) or 2500) then
+        if C.TriggerOpenMiscByNames({ "Gift Bag", "Large Gift Bag", "Diamond Gift Bag", "Rainbow Mini Chest" }, tonumber(Config.GiftBagOpenMax) or 50) then
             opened = true
         end
     end
@@ -7953,7 +8156,7 @@ function C.StepSlow()
     local k = StepAutoOpen(now)
     if Config.AutoVending ~= false and now >= C.VendingNextAt then
         C.VendingNextAt = now + 90
-        if C.TryVendingBuy("Potion") or C.TryVendingBuy("Enchant") then
+        if C.TryVendingBuy("Potion") or C.TryVendingBuy("Enchant") or C.TryVendingBuy("Bundle") then
             k = true
         end
     end
@@ -8003,6 +8206,10 @@ local function OnConsumablesTeardown()
     tclear(C.FlagBlockedUntil)
     tclear(C.OpenFailUntil)
     tclear(C.SpawnFailUntil)
+    tclear(C.BulkBlockedUntil)
+    C.LastUpgradeInvokeAt = 0
+    C.UpgradePotNextAt = 0
+    C.UpgradeEncNextAt = 0
     tclear(C.VendingFailUntil)
     tclear(C.VendingFundsDone)
     tclear(C.DailyFailUntil)
@@ -8058,6 +8265,10 @@ local Q = {
     ZoneGatePending = false,
     RandEvSnapAt = -1e9,
     RandEvZones = {},
+    RandEvHostZones = {},
+    HoldZoneGraceUntil = 0,
+    W1CraftHoldUntil = 0,
+    NeedLootCollect = false,
     RandEvBreakAt = -1e9,
     RandEvBreakZones = {},
     InstantTryAt = {},
@@ -8202,17 +8413,41 @@ local function RefreshRandEvSnap(now)
     for _, zm in pairs(Q.RandEvZones) do
         tclear(zm)
     end
+    for _, zm in pairs(Q.RandEvHostZones) do
+        tclear(zm)
+    end
+    local lpUid = DK2.LP and DK2.LP.UserId
     local rc = SafeMod("RandomEventCmds")
     if rc and type(rc.GetActive) == "function" then
         local okA, actMap = DK2.CallAsGame0(rc.GetActive)
         if okA and type(actMap) == "table" then
             for _, ev in pairs(actMap) do
                 if type(ev) == "table" and type(ev.id) == "string" then
-                    MarkRandEvZone(Q.RandEvZones, ev.id, tostring(ev.parentID or "*"))
+                    local zKey = tostring(ev.parentID or "*")
+                    MarkRandEvZone(Q.RandEvZones, ev.id, zKey)
+                    if lpUid ~= nil and tostring(ev.hostPlayerID) == tostring(lpUid) then
+                        MarkRandEvZone(Q.RandEvHostZones, ev.id, zKey)
+                    end
                 end
             end
         end
     end
+end
+
+local function HasHostActiveEventInZone(evId, targetZoneId, now)
+    RefreshRandEvSnap(now or clock())
+    local zm = Q.RandEvHostZones[evId]
+    if not zm then return false end
+    return (targetZoneId ~= nil and zm[targetZoneId] == true) or zm["*"] == true
+end
+
+local function HasAnyHostEventInZone(targetZoneId, now)
+    if not targetZoneId then return false end
+    RefreshRandEvSnap(now or clock())
+    for _, zm in pairs(Q.RandEvHostZones) do
+        if zm[targetZoneId] == true then return true end
+    end
+    return false
 end
 
 local function RefreshRandEvBreakSnap(now)
@@ -8375,11 +8610,11 @@ local FRUIT_BUNDLES = { "Fruit Bundle", "Gift Bag", "Large Gift Bag" }
 local POTION_BUNDLES = { "Potion Bundle", "Large Potion Bundle" }
 local ENCHANT_BUNDLES = { "Enchant Bundle", "Large Enchant Bundle" }
 local FRUIT_UPG_BUNDLES = { "Fruit Bundle", "Large Fruit Bundle" }
-local COLLECT_POTION_BUNDLES = { "Potion Bundle", "Large Potion Bundle", "Gift Bag", "Large Gift Bag", "Diamond Gift Bag", "Mini Chest" }
-local COLLECT_ENCHANT_BUNDLES = { "Enchant Bundle", "Large Enchant Bundle", "Gift Bag", "Large Gift Bag", "Diamond Gift Bag", "Mini Chest" }
-local COLLECT_FRUIT_BUNDLES = { "Fruit Bundle", "Gift Bag", "Large Gift Bag", "Diamond Gift Bag", "Mini Chest" }
+local COLLECT_POTION_BUNDLES = { "Potion Bundle", "Large Potion Bundle", "Gift Bag", "Large Gift Bag", "Diamond Gift Bag", "Rainbow Mini Chest", "Mini Chest" }
+local COLLECT_ENCHANT_BUNDLES = { "Enchant Bundle", "Large Enchant Bundle", "Gift Bag", "Large Gift Bag", "Diamond Gift Bag", "Rainbow Mini Chest", "Mini Chest" }
+local COLLECT_FRUIT_BUNDLES = { "Fruit Bundle", "Gift Bag", "Large Gift Bag", "Diamond Gift Bag", "Rainbow Mini Chest", "Mini Chest" }
 local FLAG_BUNDLES = { "Flag Bundle", "Large Flag Bundle" }
-local GIFT_BAGS_ONLY = { "Gift Bag", "Large Gift Bag", "Diamond Gift Bag", "Mini Chest" }
+local GIFT_BAGS_ONLY = { "Gift Bag", "Large Gift Bag", "Diamond Gift Bag", "Rainbow Mini Chest", "Mini Chest" }
 local ALL_FLAG_ITEMS = { "Hasty Flag", "Magnet Flag", "Coins Flag", "Diamonds Flag", "Strength Flag", "Fortune Flag" }
 
 local function TryQuestOpenBundles(namesList, maxQty)
@@ -8586,13 +8821,20 @@ local function ScorePrimaryGoal(g, ctx)
         return gateBoost + 1160 + 80 * stars, "farm_best_weak", nil
     end
 
-    local batchSize = mmin(mmax(1, ctx.maxHatch or 1), mmin(rem, 6))
+    local maxH = mmax(1, ctx.maxHatch or 1)
+    local batchSize = mmin(maxH, mmin(rem, 6))
     local batchCost = (ctx.maxEggPrice or 0) * batchSize
+    local cycles = mfloor((rem + maxH - 1) / maxH)
     if t == GOAL.BEST_EGG then
         if not eggCooling and ctx.maxEggPrice > 0 and ctx.eggBal >= batchCost then
-            return gateBoost + 1060 + 60 * stars - mmin(mfloor(rem / 20), 90), "best_egg", nil
+            -- Fast finishes (<= 6 hatch cycles) take priority; long 400-1500 egg grinds yield to faster breakables/jars.
+            local sc = (cycles <= 6)
+                and (1080 + 60 * stars - cycles * 6)
+                or mmax(780, 845 + 25 * stars - mmin(90, cycles * 4))
+            return gateBoost + sc, "best_egg", nil
         elseif not eggCooling and ctx.maxEggPrice > 0 and ctx.eggBal >= ctx.maxEggPrice then
-            return gateBoost + 860 + 40 * stars - mmin(mfloor(rem / 20), 90), "best_egg", nil
+            local scLow = (cycles <= 6) and (860 + 40 * stars) or mmax(700, 740 + 15 * stars)
+            return gateBoost + scLow, "best_egg", nil
         end
         return gateBoost + 700 + 40 * stars, "farm_coin_for_egg", nil
     elseif t == GOAL.INDEX_PET then
@@ -8604,9 +8846,13 @@ local function ScorePrimaryGoal(g, ctx)
         return gateBoost + 650 + 40 * stars, "farm_coin_for_egg", nil
     elseif t == GOAL.BEST_GOLD_PET or t == GOAL.BEST_RAINBOW_PET then
         if not eggCooling and ctx.maxEggPrice > 0 and ctx.eggBal >= batchCost then
-            return gateBoost + 960 + 55 * stars - mmin(rem, 80), "best_egg", nil
+            local scPet = (cycles <= 6)
+                and (960 + 55 * stars - mmin(rem, 80))
+                or mmax(740, 820 + 25 * stars - mmin(80, cycles * 3))
+            return gateBoost + scPet, "best_egg", nil
         elseif not eggCooling and ctx.maxEggPrice > 0 and ctx.eggBal >= ctx.maxEggPrice then
-            return gateBoost + 780 + 45 * stars - mmin(rem, 80), "best_egg", nil
+            local scPetLow = (cycles <= 6) and (780 + 45 * stars - mmin(rem, 80)) or mmax(680, 710 + 15 * stars)
+            return gateBoost + scPetLow, "best_egg", nil
         end
         return gateBoost + 650 + 40 * stars, "farm_coin_for_egg", nil
     elseif t == GOAL.HATCH_RARE_PET then
@@ -8820,17 +9066,19 @@ local function CheckPowerHatch(maxEggNum, maxEggId, maxEggPrice, eggBal, maxHatc
     if now < (Q.PowerHatchCooldownAt or 0) or now < (Q.EggFailUntil or 0) then return false end
     local maxEq = (type(DK2.MaxEquippedPets) == "function" and DK2.MaxEquippedPets()) or 18
     local bestOwned = (type(W.CountEggPetsOwned) == "function") and W.CountEggPetsOwned(maxEggNum) or 999
+    if (W.HoldZoneUntil or 0) > now and bestOwned >= mmin(maxEq, 12) then return false end
     local wantOwned = (eggBal >= maxEggPrice * mmin(maxHatch, 16)) and mmin(maxEq, 36) or mmin(maxEq, 24)
     local lowTeam = (maxEggNum > Q.PowerEggNum) or (bestOwned < wantOwned)
     local needPower = (Q.KillRateLow == true and ((bestOwned < maxEq) or (maxEggNum > Q.PowerEggNum)) and eggBal >= maxEggPrice)
         or (lowTeam and eggBal >= maxEggPrice * mmin(maxHatch, 4))
     if not needPower then return false end
 
-    Q.PowerHatchCooldownAt = now + 10
+    Q.PowerHatchCooldownAt = now + 25
     local capBatch = (eggBal >= maxEggPrice * 16) and 20 or 8
     local batch = mmin(maxHatch, capBatch)
     local okH, hatched = W.TryHatchEgg(maxEggNum, batch)
     if okH then
+        W.LastHatchAt = now
         W.HatchUntil = now + 0.7
         Q.PowerEggNum = maxEggNum
         Q.FarmBackoff = 0
@@ -8838,7 +9086,10 @@ local function CheckPowerHatch(maxEggNum, maxEggId, maxEggPrice, eggBal, maxHatc
         Q.OrbMonZone = nil
         DK2.SaveGet(true)
         local pc = DK2.Mod("PetCmds")
-        if pc and type(pc.EquipBest) == "function" then DK2.CallAsGame0(pc.EquipBest) end
+        if pc and type(pc.EquipBest) == "function" then
+            if type(W.NotifyEquipBest) == "function" then W.NotifyEquipBest(now) end
+            DK2.CallAsGame0(pc.EquipBest)
+        end
         DK2.Log("INFO", "Power-Hatched %dx BestEgg #%d (%s) to boost DPS!", tonumber(hatched) or batch, maxEggNum, tostring(maxEggId))
         return true
     elseif hatched ~= "debounce" then
@@ -8973,6 +9224,7 @@ function Q.Step()
 
     local maxZ = W.GetMaxOwnedZone()
     local maxZoneNum = (maxZ and tonumber(maxZ.ZoneNumber)) or 1
+    W.OwnedMaxZoneNum = maxZoneNum
     if maxZoneNum ~= Q.LastMaxZoneNum then
         Q.LastMaxZoneNum = maxZoneNum
         Q.FarmBackoff = 0
@@ -9000,7 +9252,29 @@ function Q.Step()
 
     local goalsList, gCount, hasIndexGoal = BuildGoalsList(save, now)
     W.QuestWantMask = ComputeQuestWantMask(goalsList, gCount)
-    RunInstantGoals(goalsList, gCount, maxEggId, now)
+    local needLoot = false
+    for i = 1, gCount do
+        local gt = goalsList[i].Type
+        if gt == GOAL.COLLECT_POTION or gt == GOAL.COLLECT_ENCHANT or gt == GOAL.COLLECT_FRUIT or gt == GOAL.OPEN_LOOTBOX then
+            needLoot = true
+            break
+        end
+    end
+    Q.NeedLootCollect = needLoot
+    local didInstant = RunInstantGoals(goalsList, gCount, maxEggId, now)
+    local curPlaceW = (type(W.CurrentPlaceWorld) == "function") and W.CurrentPlaceWorld() or 1
+    if curPlaceW == 1 and maxWorld > 1 then
+        if didInstant then
+            Q.W1CraftHoldUntil = mmax(Q.W1CraftHoldUntil or 0, now + 4.0)
+        end
+        if now < (Q.W1CraftHoldUntil or 0) then
+            DK2.Stats.Phase = "Crafting:W1"
+            C.CraftNextAt = 0
+            return true
+        end
+    elseif Q.W1CraftHoldUntil and Q.W1CraftHoldUntil > 0 then
+        Q.W1CraftHoldUntil = 0
+    end
 
     if CheckPowerHatch(maxEggNum, maxEggId, maxEggPrice, eggBal, maxHatch, now) then
         tclear(Q.InstantTryAt)
@@ -9056,6 +9330,8 @@ function Q.Step()
         local need = (isBest and bestGoal and bestGoal.Type ~= GOAL.BEST_EGG) and maxHatch or (bestGoal and bestGoal.Remaining or 1)
         local okH, hErr = W.TryHatchEgg(targetEggNum, need)
         if okH then
+            W.LastHatchAt = now
+            Q.OrbMonZone = nil
             W.HatchUntil = (maxEggPrice <= 0 or DK2.Currency(maxEggCur) >= maxEggPrice) and (clock() + 1.8) or 0
             Q.EggFailUntil = 0
             tclear(Q.InstantTryAt)
@@ -9092,7 +9368,10 @@ function Q.Step()
 
             W.TargetZoneId = farmZoneId
             W.BreakableTypeWant = nil
-            if spawnKind then
+            if spawnKind == "CoinJar" then
+                -- CoinJar fills by breaking normal zone breakables quickly (no breakable model); never stall 49 pets on a 1e41 MiniChest.
+                W.Mode = "weak"
+            elseif spawnKind then
                 W.Mode = "special"
             elseif bestAction == "farm_coin_breakable" then
                 W.Mode = "coin"
@@ -9109,19 +9388,30 @@ function Q.Step()
 
             if W.GoZone(farmZoneId) then
                 UpdateKillThroughput(farmZoneId, allowBackoff, now)
-                if spawnKind and now >= (Q.SpawnCooldownUntil[spawnKind] or 0) then
+                local evHeld = false
+                if spawnKind then
                     local evId = (spawnKind == "CoinJar" and "CoinJar")
                         or (spawnKind == "Comet" and "Comet")
                         or (spawnKind == "Pinata" and "Pinata")
                         or "LuckyBlock"
                     local tag = (spawnKind == "CoinJar" and "jar") or (spawnKind == "Comet" and "comet")
                         or (spawnKind == "Pinata" and "pinata") or "lucky"
-                    if not HasActiveRandomEventInZone(evId, tag, farmZoneId, now) then
+                    local evActive = HasActiveRandomEventInZone(evId, tag, farmZoneId, now)
+                    if not evActive and now >= (Q.SpawnCooldownUntil[spawnKind] or 0) then
                         Q.SpawnCooldownUntil[spawnKind] = now + 4
-                        C.TriggerSpawnEvent(spawnKind)
-                        Q.RandEvSnapAt = -1e9
-                        Q.RandEvBreakAt = -1e9
+                        if C.TriggerSpawnEvent(spawnKind) then
+                            evActive = true
+                            Q.HoldZoneGraceUntil = now + 4.5
+                            Q.RandEvSnapAt = -1e9
+                            Q.RandEvBreakAt = -1e9
+                        end
                     end
+                    evHeld = (farmZoneId == bestZoneId) and (evActive or HasHostActiveEventInZone(evId, farmZoneId, now))
+                end
+                if evHeld or (farmZoneId == bestZoneId and HasAnyHostEventInZone(bestZoneId, now)) then
+                    W.HoldZoneUntil = mmax(W.HoldZoneUntil or 0, now + 35)
+                elseif W.HoldZoneUntil and now < W.HoldZoneUntil and now >= (Q.HoldZoneGraceUntil or 0) then
+                    W.HoldZoneUntil = 0
                 end
                 C.MaybeFireTNT(W.TargetCount or 0)
             end
@@ -9150,6 +9440,7 @@ local function OnQuestsTeardown()
     tclear(Q.IndexedNames)
     tclear(Q.RandEvZones)
     tclear(Q.RandEvBreakZones)
+    tclear(Q.RandEvHostZones)
     tclear(Q.InstantTryAt)
     tclear(Q.SpawnCooldownUntil)
     Q.RandEvSnapAt = -1e9
@@ -9157,6 +9448,9 @@ local function OnQuestsTeardown()
     Q.ZoneGateCheckedAt = -1e9
     Q.IndexEggAt = -1e9
     Q.IndexEggCache = nil
+    Q.HoldZoneGraceUntil = 0
+    Q.W1CraftHoldUntil = 0
+    Q.NeedLootCollect = false
     SetKillRateLow(false)
 end
 

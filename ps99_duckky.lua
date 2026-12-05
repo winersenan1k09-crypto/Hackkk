@@ -2666,6 +2666,7 @@ DK2.OnTeardown(function()
     CachedThings = nil
     netUnreliableFn = nil
     DK2._tpBusy = nil
+    DK2.MachineBusyUntil = 0
     SaveCache.Data = nil
     tclear(ThingsChildren)
     tclear(Net.Remotes)
