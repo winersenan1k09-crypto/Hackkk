@@ -20,7 +20,7 @@
 local DK2_BUILD = {
     name = "DuckkyRank",
     version = "2.0.0",
-    revision = "r3",
+    revision = "r4",
     modules = 8,
 }
 local DK2_DEFAULTS = {
@@ -2934,7 +2934,6 @@ local W = {
     PetBuf = {},
     LastDispatchAt = 0,
     PetDeadNextAt = 0,
-    TapBatch = table.create(6),
 
     OrbBorn = {},
     OrbStage = {},
@@ -2986,6 +2985,9 @@ local W = {
     LastWorldTpAt = -1e9,
     NextPruneAt = 0,
 
+    KillsCount = 0,
+    BfMissAt = {},
+
     LowerCache = {},
     LowerCacheN = 0,
     ClassifyCache = {},
@@ -2997,8 +2999,8 @@ local W = {
 }
 DK2.World = W
 
-local NORMAL_WAVES = { 0.8, 2.5 }
-local SLOW_WAVES = { 1.1, 2.8 }
+local NORMAL_WAVES = { 0.45, 1.6 }
+local SLOW_WAVES = { 1.1, 2.6 }
 
 --------------------------------------------------------------------------------
 -- Extra Library Modules
@@ -4105,7 +4107,9 @@ local function StepEquipBestNow(now)
     if pp and type(pp.GetByPlayer) == "function" and DK2.LP then
         local okP, list = pcall(pp.GetByPlayer, DK2.LP)
         if okP and type(list) == "table" then
-            for _ in pairs(list) do liveCount = liveCount + 1 end
+            for _, pet in pairs(list) do
+                if type(pet) ~= "table" or not pet.destroyed then liveCount = liveCount + 1 end
+            end
         end
     end
     if eqCount == 0 then eqCount = liveCount end
@@ -4131,15 +4135,23 @@ local function StepEquipBestNow(now)
             targetSlots = mmin(maxSlots, avail)
         end
     end
-    -- Only repair severe missing-pet desync (<75% spawned) after 20-25s post-hatch/equip settle so streaming spawns are never wiped mid-rise.
-    local needRepair = (liveCount > 0 and liveCount < mmax(1, mfloor(targetSlots * 0.75))
+    -- Respawn missing pets via PetCmds.Restore() when slots are equipped (fallback EquipBest if Restore rejected).
+    local missing = eqCount - liveCount
+    local needRepair = (liveCount > 0 and missing >= mmax(2, mfloor(eqCount * 0.08))
         and now >= (W.NextPetRepairAt or 0)
-        and (now - (W.LastEquipCmdAt or 0)) >= 25
+        and (now - (W.LastEquipCmdAt or 0)) >= 12
         and (now - (W.LastHatchAt or 0)) >= 20)
     if eqCount < targetSlots or needRepair then
         W.LastEquipCmdAt = now
-        W.NextPetRepairAt = now + 25
-        DK2.CallAsGame0(pc.EquipBest)
+        W.NextPetRepairAt = now + 20
+        local didRestore = false
+        if eqCount >= targetSlots and type(pc.Restore) == "function" then
+            local okR, resR = DK2.CallAsGame0(pc.Restore)
+            didRestore = (okR and resR ~= false)
+        end
+        if not didRestore then
+            DK2.CallAsGame0(pc.EquipBest)
+        end
         local repCount = needRepair and mmin(eqCount, liveCount) or eqCount
         local sig = tostring(repCount) .. "/" .. tostring(targetSlots)
         if sig ~= W.LastEquipLogSig or (now - (W.LastEquipLogAt or 0)) >= 180 then
@@ -4655,17 +4667,39 @@ end
 
 local function OnBreakablesRemoveBatch(batch)
     if not DK2.IsAlive() then return end
+    local countFromNet = (W.BreakHookFolder == nil or W.BreakHookFolder.Parent == nil)
     if type(batch) == "table" then
         for _, row in pairs(batch) do
             local uid = type(row) == "table" and row[1] or row
             if uid ~= nil then
-                W.NetBreakables[tostring(uid)] = nil
+                local su = tostring(uid)
+                W.NetBreakables[su] = nil
+                W.BfMissAt[su] = nil
+                if countFromNet then W.KillsCount = (W.KillsCount or 0) + 1 end
             end
         end
     elseif batch ~= nil then
-        W.NetBreakables[tostring(batch)] = nil
+        local su = tostring(batch)
+        W.NetBreakables[su] = nil
+        W.BfMissAt[su] = nil
+        if countFromNet then W.KillsCount = (W.KillsCount or 0) + 1 end
     end
     W.BreakablesDirty = true
+end
+
+local function OnBreakableChildRemoved(child)
+    if not DK2.IsAlive() then return end
+    W.BreakablesDirty = true
+    if child then
+        local uid = child.Name
+        if uid then W.BfMissAt[uid] = nil end
+        local pId = child:GetAttribute("ParentID")
+        if not W.TargetZoneId or pId == nil or tostring(pId) == W.TargetZoneId then
+            W.KillsCount = (W.KillsCount or 0) + 1
+        end
+    else
+        W.KillsCount = (W.KillsCount or 0) + 1
+    end
 end
 
 local function EnsureBreakableHook()
@@ -4694,7 +4728,7 @@ local function EnsureBreakableHook()
     if not folder or folder == bound then return end
     W.BreakHookFolder = folder
     DK2.Bind(folder.ChildAdded, MarkBreakablesDirty)
-    DK2.Bind(folder.ChildRemoved, MarkBreakablesDirty)
+    DK2.Bind(folder.ChildRemoved, OnBreakableChildRemoved)
 end
 
 local function ReadFrontendHealth(bfMod, uid)
@@ -4839,7 +4873,8 @@ function W.RefreshTargets(filterZoneId, bfModArg)
     local rawWant = W.BreakableTypeWant
     local wantSub = (type(rawWant) == "string" and rawWant ~= "") and LowerStr(rawWant) or nil
     local hasVip = W.HasVIP()
-    local bfMod = bfModArg or GetBreakableFrontend(clock())
+    local now = clock()
+    local bfMod = bfModArg or GetBreakableFrontend(now)
     local n = 0
     local seenUids = W.SeenUidScratch
     tclear(seenUids)
@@ -4856,14 +4891,27 @@ function W.RefreshTargets(filterZoneId, bfModArg)
                 if filterZoneId and pId ~= nil and tostring(pId) ~= filterZoneId then continue end
 
                 local uid = child.Name
-                local bfRec = bfMod and type(bfMod.Get) == "function" and select(2, pcall(bfMod.Get, uid)) or nil
+                local hasBfGet = (bfMod ~= nil and type(bfMod.Get) == "function")
+                local okBf, bfRec = false, nil
+                if hasBfGet then
+                    okBf, bfRec = pcall(bfMod.Get, uid)
+                end
                 local hpRatio = nil
-                if type(bfRec) == "table" then
+                if okBf and type(bfRec) == "table" then
+                    W.BfMissAt[uid] = nil
                     if bfRec.disableDamage == true then continue end
                     local hp = tonumber(bfRec.health)
                     local mhp = tonumber(bfRec.maxHealth)
                     if hp ~= nil and hp <= 0 then continue end
                     if hp and mhp and mhp > 0 then hpRatio = hp / mhp end
+                elseif okBf and bfRec == nil and child.Parent == folder and W.NetBreakables[uid] == nil then
+                    -- Guard phantom breakable models absent from both BreakableFrontend & net cache >3s
+                    local missAt = W.BfMissAt[uid]
+                    if missAt == nil then
+                        W.BfMissAt[uid] = now
+                    elseif (now - missAt) >= 3.0 then
+                        continue
+                    end
                 end
 
                 local pos = child:GetPivot().Position
@@ -5039,7 +5087,7 @@ local function DispatchPetsBatch(pets, petCount, n, bfMod)
     end
     if maxPer * n < petCount then maxPer = mceil(petCount / n) end
     local focusCut = (not focusAll and maxPer > 1 and (W.FocusLowKillRate == true or preDropSpecial))
-        and mmax(1, mceil(petCount / maxPer)) or nil
+        and mmin(5, mmax(1, mceil(petCount / maxPer))) or nil
 
     local latch, steer, join = DK2.Buf("rk_latch"), DK2.Buf("rk_steer"), DK2.Buf("rk_join")
     local anyLatch, anyJoin, now = false, false, clock()
@@ -5108,27 +5156,60 @@ function W.DispatchPets(bfModArg)
 end
 
 --------------------------------------------------------------------------------
--- Single-pcall Batch Tap & Dead-Pet Detector
+-- Focused Player Tap (1 focused UID per Heartbeat; zero same-frame drops / allocs)
 --------------------------------------------------------------------------------
-local function FlushTapBatch(ufn, batch, count)
-    for i = 1, count do
-        ufn("Breakables_PlayerDealDamage", batch[i])
+local function CommitOneTap(uid)
+    if not uid then return false end
+    local tapFn = W.CachedTapFn
+    if not tapFn then
+        tapFn = Net.ResolveUnreliable()
+        if tapFn then W.CachedTapFn = tapFn end
     end
-    return true
+    if tapFn then
+        return pcall(tapFn, "Breakables_PlayerDealDamage", uid) == true
+    end
+    return Net.UnreliableFire1("Breakables_PlayerDealDamage", uid)
 end
 
-local function CommitTapBatch(ufn, batch, count)
-    if count == 0 then return false end
-    if ufn then
-        return pcall(FlushTapBatch, ufn, batch, count) == true
+local function PickTapTarget(bfMod, hx, hz)
+    local n = W.TargetCount
+    if n <= 0 then return nil end
+    local tOrder, tUids, tModels, tPx, tPz = W.TargetOrder, W.TargetUids, W.TargetModels, W.TargetPx, W.TargetPz
+    local focusBest = W.FocusLowKillRate == true
+        or btest(W.ActiveTargetFlags or 0, FL_SPECIAL)
+        or (W.ActiveTarget ~= nil and (W.ActiveTarget.score or 0) >= 12000)
+
+    if focusBest then
+        for k = 1, n do
+            local idx = tOrder[k]
+            local uid = tUids[idx]
+            if uid and ModelAlive(tModels[idx], uid, bfMod) then
+                if not hx or ((hx - tPx[idx]) ^ 2 + (hz - tPz[idx]) ^ 2) <= TAP_RANGE_SQ then
+                    W.TapIdx = k
+                    return uid
+                end
+            end
+        end
+        return nil
     end
-    local didTap = false
-    for i = 1, count do
-        if Net.UnreliableFire1("Breakables_PlayerDealDamage", batch[i]) then
-            didTap = true
+
+    local start = (W.TapIdx % n) + 1
+    local passes = (start > 1) and 2 or 1
+    for pass = 1, passes do
+        local lo = (pass == 1) and start or 1
+        local hi = (pass == 1) and n or (start - 1)
+        for k = lo, hi do
+            local idx = tOrder[k]
+            local uid = tUids[idx]
+            if uid and ModelAlive(tModels[idx], uid, bfMod) then
+                if not hx or ((hx - tPx[idx]) ^ 2 + (hz - tPz[idx]) ^ 2) <= TAP_RANGE_SQ then
+                    W.TapIdx = k
+                    return uid
+                end
+            end
         end
     end
-    return didTap
+    return nil
 end
 
 function W.TapStep(bfModArg, nowArg)
@@ -5137,62 +5218,16 @@ function W.TapStep(bfModArg, nowArg)
     local hrpPos = hrp and hrp.Position or nil
     local hx = hrpPos and hrpPos.X or nil
     local hz = hrpPos and hrpPos.Z or nil
-
-    local fpsCap = tonumber(Config.FPSCap) or 0
-    local burst = (Config.CPUSaver ~= false or fpsCap <= 15)
-    local maxQuota = burst and mmin(6, W.TargetCount) or mmin(2, W.TargetCount)
-    local batch = W.TapBatch
-    local bN = 0
-    local bfMod = bfModArg or GetBreakableFrontend(nowArg or clock())
-    local tOrder, tUids, tModels, tPx, tPz = W.TargetOrder, W.TargetUids, W.TargetModels, W.TargetPx, W.TargetPz
-    local firstTappedUid = nil
-
-    local focusSlot1 = btest(W.ActiveTargetFlags or 0, FL_SPECIAL)
-        or (W.ActiveTarget ~= nil and (W.ActiveTarget.score or 0) >= 12000)
-    if W.ActiveTargetUid and focusSlot1
-        and ModelAlive(W.ActiveTargetModel, W.ActiveTargetUid, bfMod)
-    then
-        if not hx or ((hx - W.ActiveTargetPx) ^ 2 + (hz - W.ActiveTargetPz) ^ 2) <= TAP_RANGE_SQ then
-            bN = 1
-            batch[1] = W.ActiveTargetUid
-            firstTappedUid = W.ActiveTargetUid
-        end
-    end
-
-    local n = W.TargetCount
-    if bN < maxQuota and n > 0 then
-        local start = (W.TapIdx % n) + 1
-        local passes = (start > 1) and 2 or 1
-        for pass = 1, passes do
-            if bN >= maxQuota then break end
-            local lo = (pass == 1) and start or 1
-            local hi = (pass == 1) and n or (start - 1)
-            for k = lo, hi do
-                local idx = tOrder[k]
-                local uid = tUids[idx]
-                if uid and uid ~= firstTappedUid and ModelAlive(tModels[idx], uid, bfMod) then
-                    if not hx or ((hx - tPx[idx]) ^ 2 + (hz - tPz[idx]) ^ 2) <= TAP_RANGE_SQ then
-                        W.TapIdx = k
-                        bN = bN + 1
-                        batch[bN] = uid
-                        if bN >= maxQuota then break end
-                    end
-                end
-            end
-        end
-    end
-
-    if bN == 0 then return false end
-    local tapFn = W.CachedTapFn
-    if not tapFn then
-        tapFn = Net.ResolveUnreliable()
-        if tapFn then W.CachedTapFn = tapFn end
-    end
-    return CommitTapBatch(tapFn, batch, bN)
+    local now = nowArg or clock()
+    local bfMod = bfModArg or GetBreakableFrontend(now)
+    local uid1 = PickTapTarget(bfMod, hx, hz)
+    if not uid1 then return false end
+    return CommitOneTap(uid1)
 end
 
-local function ScanDeadPetTargets(pets)
+local function ScanDeadPetTargets(pets, bfMod)
     local hook = W.BreakHookFolder
+    local hasBf = (bfMod ~= nil and type(bfMod.Get) == "function")
     for i = 1, #pets do
         local pet = pets[i]
         if pet and not pet.destroyed and pet.AIHold == "DK2" then
@@ -5207,17 +5242,21 @@ local function ScanDeadPetTargets(pets)
                 local gp = p.Parent
                 if gp ~= nil and gp.Name == "trash" then return true end
             end
+            if hasBf and cur.Name and cur.Name ~= "" then
+                local _, dead = ReadFrontendHealth(bfMod, cur.Name)
+                if dead then return true end
+            end
         end
     end
     return false
 end
 
-local function HasDeadPetTarget(now)
+local function HasDeadPetTarget(now, bfMod)
     if now < (W.PetDeadNextAt or 0) then return false end
     W.PetDeadNextAt = now + 0.25
     local pets = W.PetBuf
     if #pets == 0 then return false end
-    local ok, hit = pcall(ScanDeadPetTargets, pets)
+    local ok, hit = pcall(ScanDeadPetTargets, pets, bfMod)
     return (not ok) or (hit == true)
 end
 
@@ -5313,7 +5352,7 @@ local function FlushOrbs()
     local i = 1
     while i <= total do
         local chunk = DK2.Buf("rk_orbchunk")
-        local last = mmin(i + 49, total)
+        local last = mmin(i + 99, total)
         table.move(queue, i, last, 1, chunk)
         if Net.Fire1("Orbs: Collect", chunk) then
             DK2.Stats.OrbsCollected = DK2.Stats.OrbsCollected + (last - i + 1)
@@ -5389,7 +5428,7 @@ function W.StepFast()
         local bfMod = GetBreakableFrontend(now)
         local needRefresh = W.BreakablesDirty
             or not ModelAlive(W.ActiveTargetModel, W.ActiveTargetUid, bfMod)
-            or HasDeadPetTarget(now)
+            or HasDeadPetTarget(now, bfMod)
         if needRefresh and (now - W.FastTargetAt) >= 0.03 then
             W.FastTargetAt = now
             W.BreakablesDirty = false
@@ -5458,6 +5497,13 @@ function W.StepMedium()
                 W.NetBreakables[uid] = nil
             end
         end
+        local bFolder = W.BreakHookFolder
+        local hasFind = (bFolder ~= nil and type(bFolder.FindFirstChild) == "function")
+        for uid, t in pairs(W.BfMissAt) do
+            if (now - t) > 90 and (not hasFind or bFolder:FindFirstChild(uid) == nil) then
+                W.BfMissAt[uid] = nil
+            end
+        end
     end
     return worked
 end
@@ -5515,7 +5561,6 @@ local function OnWorldTeardown()
     tclear(W.Unlatched)
     tclear(W.SteerCells)
     tclear(W.PetBuf)
-    tclear(W.TapBatch)
     tclear(W.OrbBorn)
     tclear(W.OrbStage)
     tclear(W.OrbSlow)
@@ -5560,6 +5605,8 @@ local function OnWorldTeardown()
     W.LastMapRestoreAt = 0
     W.LastVoidRescueAt = 0
     tclear(W.ZonePosCache)
+    tclear(W.BfMissAt)
+    W.KillsCount = 0
     W.FocusLowKillRate = false
     W.HoldZoneUntil = 0
     W.NoSuperMachinePass = false
@@ -5687,9 +5734,14 @@ local TOYS = {
 
 local ENCHANT_PRESETS = {
     farm = {
-        ["Strong Pets"] = 122, ["Criticals"] = 116, ["Happy Pets"] = 128, ["Tap Power"] = 108,
+        ["Strong Pets"] = 124, ["Criticals"] = 120, ["Happy Pets"] = 126, ["Tap Power"] = 112,
         ["Speed"] = 110, ["Treasure Hunter"] = 108, ["Super Magnet"] = 104, ["Explosive"] = 104,
         ["Coins"] = 96, ["Diamonds"] = 82, ["Magnet"] = 78,
+    },
+    farm_dps = {
+        ["Tap Power"] = 136, ["Strong Pets"] = 134, ["Criticals"] = 130, ["Happy Pets"] = 120,
+        ["Speed"] = 114, ["Tap Teamwork"] = 110, ["Explosive"] = 104, ["Treasure Hunter"] = 96,
+        ["Super Magnet"] = 88, ["Magnet"] = 74,
     },
     farm_oneshot = {
         ["Happy Pets"] = 136, ["Treasure Hunter"] = 132, ["Speed"] = 124, ["Super Magnet"] = 120,
@@ -5709,14 +5761,17 @@ local ENCHANT_PRESETS = {
     },
     chest = {
         ["Superior Chest Mimic"] = 158, ["Chest Mimic"] = 150, ["Boss Chest Mimic"] = 140,
-        ["Chest Breaker"] = 138, ["Happy Pets"] = 130, ["Treasure Hunter"] = 126,
+        ["Chest Breaker"] = 138, ["Happy Pets"] = 130, ["Tap Power"] = 128, ["Treasure Hunter"] = 126,
         ["Speed"] = 118, ["Criticals"] = 114, ["Strong Pets"] = 112,
     },
 }
 
 local SINGLE_TIER_ENCHANTS = {
     ["Happy Pets"] = true, ["Super Magnet"] = true, ["Explosive"] = true,
-    ["Chest Breaker"] = true, ["Speed"] = true, ["Large Taps"] = true, ["Magic Orb"] = true,
+    ["Chest Breaker"] = true, ["Large Taps"] = true, ["Magic Orb"] = true,
+    ["Fortune"] = true, ["Tap Teamwork"] = true,
+    ["Chest Mimic"] = true, ["Boss Chest Mimic"] = true, ["Superior Chest Mimic"] = true,
+    ["Huge Hunter"] = true, ["Shiny Hunter"] = true,
 }
 
 local VENDING_SPECS = {
@@ -6106,8 +6161,10 @@ local function IsCraftEligible(uid, data, wantPt, cost, zeroBuffer, filterSet, r
     end
 
     local am = mmax(1, mfloor(tonumber(data._am) or 1))
-    local thisKeep = (reserveEggSet and reserveEggSet[data.id]) and idleKeep or keepBuf
     local eqCount = (zeroBuffer or Config.CraftProtectEquipped ~= false) and (C.EqBuf[uid] or 0) or 0
+    -- Equipped copies of a stack already protect the team; don't double-subtract idleKeep on top of eqCount.
+    local effIdleKeep = (eqCount > 0) and mmax(keepBuf, idleKeep - eqCount) or idleKeep
+    local thisKeep = (reserveEggSet and reserveEggSet[data.id]) and effIdleKeep or keepBuf
     local avail = am - eqCount - thisKeep
     if avail < cost then return false, 0, nil end
     return true, avail, PetPowerApprox(inst, pd)
@@ -6124,7 +6181,7 @@ local function CollectCraftCandidates(kind, restrictEggId, zeroBuffer, reserveEg
     local keepBuf = zeroBuffer and 0 or mmax(0, mfloor(tonumber(Config.CraftKeepBuffer) or 10))
     local W = DK2.World
     local ownedZ = (W and (W.OwnedMaxZoneNum or 0)) or 0
-    local lowIdleDef = (W and (W.FocusLowKillRate == true or (ownedZ > 0 and ownedZ < 250))) and 35 or 90
+    local lowIdleDef = (W and W.FocusLowKillRate == true) and 10 or ((ownedZ > 0 and ownedZ < 250) and 35 or 90)
     local userKeep = (DK2.UserKeys and DK2.UserKeys.CraftBestEggIdleKeep ~= nil) and tonumber(Config.CraftBestEggIdleKeep) or nil
     local idleBestKeep = zeroBuffer and 0 or mmax(keepBuf, mfloor(userKeep or lowIdleDef))
 
@@ -7167,13 +7224,16 @@ local function ResolveEnchantWeights()
     return weights
 end
 
+local function IsSingleTierEnchant(id, encDir)
+    if type(id) ~= "string" then return false end
+    if SINGLE_TIER_ENCHANTS[id] then return true end
+    local def = encDir and DK2.DirLookup(encDir, id) or nil
+    return type(def) == "table" and (tonumber(def.MaxTier) == 1 or (type(def.Tiers) == "table" and #def.Tiers == 1))
+end
+
 local function EnchantEffectiveTier(id, tn, encDir)
-    if tn == 1 and type(id) == "string" then
-        if SINGLE_TIER_ENCHANTS[id] then return 7 end
-        local def = encDir and DK2.DirLookup(encDir, id) or nil
-        if type(def) == "table" and (tonumber(def.MaxTier) == 1 or (type(def.Tiers) == "table" and #def.Tiers == 1)) then
-            return 7
-        end
+    if tn == 1 and IsSingleTierEnchant(id, encDir) then
+        return 7
     end
     return tn
 end
@@ -7209,6 +7269,12 @@ local function ResolveMaxEnchantSlots(encCmds, now)
     return maxSlots
 end
 
+local function EnchantSlotScore(id, tier, sameCnt, weights, encDir)
+    local effTn = EnchantEffectiveTier(id, tier, encDir)
+    local dupPen = IsSingleTierEnchant(id, encDir) and 52 or 28
+    return ((id and weights[id]) or 0) + effTn * 14 - mmax(0, sameCnt) * dupPen
+end
+
 local function ScanEquippedEnchants(inv, weights, eqMap, eqUids, eqCounts, encDir)
     tclear(eqUids)
     tclear(eqCounts)
@@ -7232,9 +7298,7 @@ local function ScanEquippedEnchants(inv, weights, eqMap, eqUids, eqCounts, encDi
             local item = inv[uStr] or inv[u]
             local tier = (type(item) == "table") and mmax(1, mfloor(tonumber(item.tn or item.tier or 1) or 1)) or 1
             local id = (type(item) == "table" and type(item.id) == "string") and item.id or nil
-            local effTn = EnchantEffectiveTier(id, tier, encDir)
-            local copyPen = id and mmax(0, (eqCounts[id] or 1) - 1) * 28 or 0
-            local sc = ((id and weights[id]) or 0) + effTn * 14 - copyPen
+            local sc = EnchantSlotScore(id, tier, id and ((eqCounts[id] or 1) - 1) or 0, weights, encDir)
             if sc < wScore then
                 wScore, wUid, wId, wSlot = sc, uStr, id, slotKey
             end
@@ -7251,13 +7315,11 @@ local function FindBestEnchant(inv, weights, eqUids, eqCounts, now, ignoreId, en
             local tn = mmax(1, mfloor(tonumber(data.tn or data.tier or 1) or 1))
             if MasteryCan("CanUseEnchant", tn) then
                 local avail = mmax(1, mfloor(tonumber(data._am) or 1)) - (eqUids[uStr] or 0)
-                local w = weights[data.id]
-                if avail >= 1 and w then
+                if avail >= 1 and weights[data.id] then
                     local sameCnt = eqCounts[data.id] or 0
                     if data.id == ignoreId then sameCnt = mmax(0, sameCnt - 1) end
                     if sameCnt < 2 then
-                        local effTn = EnchantEffectiveTier(data.id, tn, encDir)
-                        local sc = w + effTn * 14 - sameCnt * 28
+                        local sc = EnchantSlotScore(data.id, tn, sameCnt, weights, encDir)
                         if sc > bestScore then
                             bestUid, bestScore, bestId, bestTier = uStr, sc, data.id, tn
                         end
@@ -8254,6 +8316,7 @@ local Q = {
     OrbMonZone = nil :: string?,
     OrbMonAt = 0,
     OrbMonStartCount = 0,
+    KillMonStartCount = 0,
     KillRateLow = false,
     FarmBackoff = 0,
     BackoffRetryAt = 0,
@@ -9032,31 +9095,40 @@ end
 
 local function UpdateKillThroughput(zoneId, allowBackoff, now)
     local orbsNow = tonumber(DK2.Stats and DK2.Stats.OrbsCollected) or 0
+    local killsNow = tonumber(W and W.KillsCount) or 0
     if Q.OrbMonZone ~= zoneId or Q.OrbMonAt == 0 then
         Q.OrbMonZone = zoneId
         Q.OrbMonAt = now
         Q.OrbMonStartCount = orbsNow
+        Q.KillMonStartCount = killsNow
         return
     end
     if (now - Q.OrbMonAt) < 12 then return end
     local deltaOrbs = orbsNow - (Q.OrbMonStartCount or orbsNow)
+    local deltaKills = killsNow - (Q.KillMonStartCount or killsNow)
     Q.OrbMonAt = now
     Q.OrbMonStartCount = orbsNow
+    Q.KillMonStartCount = killsNow
 
     local minOrbs = (Q.LastMaxZoneNum >= 100) and 45 or 25
-    if deltaOrbs < minOrbs then
+    local targetN = tonumber(W and W.TargetCount) or 0
+    local inSpecial = (W ~= nil) and (W.Mode == "chest" or W.Mode == "special" or (W.ActiveTarget ~= nil and W.ActiveTarget.isSpecial == true))
+    local lowByKills = (not inSpecial and targetN >= 4 and deltaKills < 18)
+    local isLow = (deltaOrbs < minOrbs) or lowByKills
+    if isLow then
         SetKillRateLow(true)
         -- Only step back zones when breakables actually exist; avoid zone backoff during 0-target/stream stalls.
-        if allowBackoff and Config.AutoAdaptiveZone ~= false and (W.TargetCount or 0) > 0 then
+        if allowBackoff and Config.AutoAdaptiveZone ~= false and targetN > 0 and deltaOrbs < minOrbs then
             local nextBack = mmin(18, (Q.FarmBackoff or 0) + 3)
             if nextBack ~= Q.FarmBackoff then
                 Q.FarmBackoff = nextBack
                 Q.BackoffRetryAt = now + 150
                 Q.OrbMonZone = nil
-                DK2.Log("INFO", "Low kill speed in [%s] (%d orbs/12s); stepping back %d zones.", tostring(zoneId), deltaOrbs, nextBack)
+                DK2.Log("INFO", "Low kill speed in [%s] (%d orbs, %d kills/12s); stepping back %d zones.",
+                    tostring(zoneId), deltaOrbs, deltaKills, nextBack)
             end
         end
-    else
+    elseif (inSpecial or targetN < 4 or deltaKills >= 24) and deltaOrbs >= minOrbs then
         SetKillRateLow(false)
     end
 end
@@ -9066,14 +9138,20 @@ local function CheckPowerHatch(maxEggNum, maxEggId, maxEggPrice, eggBal, maxHatc
     if now < (Q.PowerHatchCooldownAt or 0) or now < (Q.EggFailUntil or 0) then return false end
     local maxEq = (type(DK2.MaxEquippedPets) == "function" and DK2.MaxEquippedPets()) or 18
     local bestOwned = (type(W.CountEggPetsOwned) == "function") and W.CountEggPetsOwned(maxEggNum) or 999
-    if (W.HoldZoneUntil or 0) > now and bestOwned >= mmin(maxEq, 12) then return false end
-    local wantOwned = (eggBal >= maxEggPrice * mmin(maxHatch, 16)) and mmin(maxEq, 36) or mmin(maxEq, 24)
+    -- Preserve HoldZoneUntil guard during healthy kill rates (Test 34G); bypass only when KillRateLow demands team DPS.
+    if (W.HoldZoneUntil or 0) > now and Q.KillRateLow ~= true and bestOwned >= mmin(maxEq, 12) then return false end
+    local wantOwned
+    if Q.KillRateLow == true then
+        wantOwned = (eggBal >= maxEggPrice * mmin(maxHatch, 32)) and mmin(maxEq * 2, 120) or mmin(maxEq, 48)
+    else
+        wantOwned = (eggBal >= maxEggPrice * mmin(maxHatch, 16)) and mmin(maxEq, 36) or mmin(maxEq, 24)
+    end
     local lowTeam = (maxEggNum > Q.PowerEggNum) or (bestOwned < wantOwned)
-    local needPower = (Q.KillRateLow == true and ((bestOwned < maxEq) or (maxEggNum > Q.PowerEggNum)) and eggBal >= maxEggPrice)
+    local needPower = (Q.KillRateLow == true and ((bestOwned < wantOwned) or (maxEggNum > Q.PowerEggNum)) and eggBal >= maxEggPrice)
         or (lowTeam and eggBal >= maxEggPrice * mmin(maxHatch, 4))
     if not needPower then return false end
 
-    Q.PowerHatchCooldownAt = now + 25
+    Q.PowerHatchCooldownAt = now + ((Q.KillRateLow == true and eggBal >= maxEggPrice * mmin(maxHatch, 16)) and 12 or 25)
     local capBatch = (eggBal >= maxEggPrice * 16) and 20 or 8
     local batch = mmin(maxHatch, capBatch)
     local okH, hatched = W.TryHatchEgg(maxEggNum, batch)
@@ -9099,18 +9177,7 @@ local function CheckPowerHatch(maxEggNum, maxEggId, maxEggPrice, eggBal, maxHatc
     return false
 end
 
-local function ResolveLoadoutSynergy(bestAction, goalsList, gCount, maxEggPrice)
-    local needDiam, needCoin, needChest = false, false, false
-    for i = 1, gCount do
-        local t = goalsList[i].Type
-        if t == GOAL.DIAMOND_BREAKABLE then needDiam = true
-        elseif t == GOAL.BEST_MINI_CHEST or t == GOAL.MINI_CHEST or t == GOAL.BEST_SUPERIOR_MINI_CHEST or t == GOAL.SUPERIOR_MINI_CHEST then
-            needChest = true
-        elseif t == GOAL.CURRENCY or t == GOAL.OBTAIN_CURRENCY then
-            needCoin = true
-        end
-    end
-
+local function ResolveLoadoutSynergy(bestAction, _goalsList, _gCount, maxEggPrice)
     C.WantLuckPotion = false
     W.CoinsReserve = 0
     if bestAction == "farm_coin_for_egg" then
@@ -9118,21 +9185,18 @@ local function ResolveLoadoutSynergy(bestAction, goalsList, gCount, maxEggPrice)
         if maxEggPrice > 0 then W.CoinsReserve = maxEggPrice * mmin(3, maxH) end
         C.WantEnchantRole = "coin"
         C.WantFlagId = "Coins Flag"
-    elseif bestAction == "farm_coin_breakable" then
+    elseif bestAction == "farm_coin_breakable" or bestAction == "farm_value" then
         C.WantEnchantRole = "coin"
         C.WantFlagId = "Coins Flag"
     elseif bestAction == "farm_diamond_breakable" then
-        C.WantEnchantRole = "diamond"
+        C.WantEnchantRole = (Q.KillRateLow == true) and "farm_dps" or "diamond"
         C.WantFlagId = "Diamonds Flag"
     elseif bestAction == "farm_best_chest" or bestAction == "farm_any_chest" then
         C.WantEnchantRole = "chest"
-        C.WantFlagId = needDiam and "Diamonds Flag" or "Hasty Flag"
-    elseif bestAction == "farm_value" then
-        C.WantEnchantRole = "coin"
-        C.WantFlagId = "Coins Flag"
+        C.WantFlagId = "Hasty Flag"
     else
-        C.WantEnchantRole = needChest and "chest" or (needDiam and "diamond" or (needCoin and "coin" or "farm"))
-        C.WantFlagId = needDiam and "Diamonds Flag" or "Hasty Flag"
+        C.WantEnchantRole = (Q.KillRateLow == true) and "farm_dps" or "farm"
+        C.WantFlagId = "Hasty Flag"
     end
 end
 
@@ -9451,6 +9515,10 @@ local function OnQuestsTeardown()
     Q.HoldZoneGraceUntil = 0
     Q.W1CraftHoldUntil = 0
     Q.NeedLootCollect = false
+    Q.OrbMonZone = nil
+    Q.OrbMonAt = 0
+    Q.OrbMonStartCount = 0
+    Q.KillMonStartCount = 0
     SetKillRateLow(false)
 end
 
