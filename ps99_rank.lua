@@ -125,6 +125,8 @@ local DK2_DEFAULTS = {
         "Fortune Flag",
     },
     AutoSprinklers = true,
+    AutoQuestOpenBundles = true,
+    EscapeInstances = true,
     AutoOpenBags = true,
     GiftBagOpenMax = 50,
     GiftBagDiamondTrigger = 2500,
@@ -2841,6 +2843,20 @@ local FL_SMALL = 16
 local FL_MEDIUM = 32
 local FL_LARGE = 64
 local FL_PRESENT = 128
+local FL_SUP_CHEST = 256
+local FL_COMET = 512
+local FL_LUCKY = 1024
+local FL_PINATA = 2048
+local FL_JAR = 4096
+
+-- Quest-demand bitmask written by 05_rank_quests (W.QuestWantMask)
+local QW_CHEST = 1
+local QW_SUP_CHEST = 2
+local QW_COMET = 4
+local QW_LUCKY = 8
+local QW_PINATA = 16
+local QW_JAR = 32
+local QW_DIAMOND = 64
 
 local WORLD_SPAWN_ZONES = {
     [1] = "Spawn",
@@ -2876,6 +2892,7 @@ local W = {
     Mode = "weak", -- weak | coin | chest | diamond | special | value
     TargetZoneId = nil,
     BreakableTypeWant = nil,
+    QuestWantMask = 0,
     CoinsReserve = 0,
 
     -- SoA parallel target buffers (zero per-target table allocations)
@@ -2933,6 +2950,11 @@ local W = {
     NextLootAt = 0,
 
     LastEquipAt = 0,
+    LastEquipLogSig = "",
+    LastEquipLogAt = 0,
+    LeaveInstCooldownAt = 0,
+    LastMapRestoreAt = 0,
+    LastVoidRescueAt = 0,
     NextProgAt = 0,
     NextHoverAt = 0,
     HoverStubbed = false,
@@ -3061,14 +3083,23 @@ local function ClassifyBreakable(bId, cls)
     local lowCls = LowerStr(kCls)
     local flags = 0
     local isChest = (lowCls == "chest" or string.find(lowId, "chest", 1, true) ~= nil)
-    if isChest then flags = bbor(flags, FL_CHEST, FL_SPECIAL) end
-    if lowCls == "comet" or lowCls == "pinata" or lowCls == "luckyblock"
-        or string.find(lowId, "jar", 1, true) ~= nil
-        or string.find(lowId, "comet", 1, true) ~= nil
-        or string.find(lowId, "pinata", 1, true) ~= nil
-        or string.find(lowId, "lucky block", 1, true) ~= nil
-    then
-        flags = bbor(flags, FL_SPECIAL)
+    if isChest then
+        flags = bbor(flags, FL_CHEST, FL_SPECIAL)
+        if string.find(lowId, "superior", 1, true) ~= nil then
+            flags = bbor(flags, FL_SUP_CHEST)
+        end
+    end
+    if lowCls == "comet" or string.find(lowId, "comet", 1, true) ~= nil then
+        flags = bbor(flags, FL_SPECIAL, FL_COMET)
+    end
+    if lowCls == "luckyblock" or string.find(lowId, "lucky", 1, true) ~= nil then
+        flags = bbor(flags, FL_SPECIAL, FL_LUCKY)
+    end
+    if lowCls == "pinata" or string.find(lowId, "pinata", 1, true) ~= nil then
+        flags = bbor(flags, FL_SPECIAL, FL_PINATA)
+    end
+    if string.find(lowId, "jar", 1, true) ~= nil then
+        flags = bbor(flags, FL_SPECIAL, FL_JAR)
     end
     if string.find(lowId, "diamond", 1, true) ~= nil then
         flags = bbor(flags, FL_DIAMOND)
@@ -3267,6 +3298,7 @@ function W.CurrentPlaceWorld()
         if ok and type(wn) == "number" and wn >= 1 then return mfloor(wn) end
     end
     local pid = game and game.PlaceId or 0
+    if pid == 8737899170 then return 1 end
     if pid == 16498369169 then return 2 end
     if pid == 17503543197 then return 3 end
     if pid == 140403681187145 then return 4 end
@@ -3366,17 +3398,198 @@ function W.CanUseMachine(machineName)
     return false
 end
 
+function W.GetActiveInstanceId()
+    local lp = DK2.LP
+    if lp and type(lp.GetAttribute) == "function" then
+        local okA, attr = pcall(lp.GetAttribute, lp, "InstanceId")
+        if okA and type(attr) == "string" and attr ~= "" then return attr end
+    end
+    local ic = DK2.Mod("InstancingCmds")
+    if ic and type(ic.GetInstanceID) == "function" then
+        local ok, id = DK2.CallAsGame0(ic.GetInstanceID)
+        if ok and type(id) == "string" and id ~= "" then return id end
+    end
+    return nil
+end
+
+local function FindZoneBreakablesCenter(zoneId)
+    if type(zoneId) ~= "string" or zoneId == "" then return nil end
+    local brF = DK2.Things("Breakables")
+    if not brF then return nil end
+    local sx, sy, sz, n = 0, 0, 0, 0
+    for _, b in ipairs(brF:GetChildren()) do
+        if b:IsA("PVInstance") and b:GetAttribute("ParentID") == zoneId then
+            local p = b:GetPivot().Position
+            sx = sx + p.X
+            sy = sy + p.Y
+            sz = sz + p.Z
+            n = n + 1
+        end
+    end
+    if n == 0 then return nil end
+    return Vector3.new(sx / n, sy / n, sz / n)
+end
+
+local function HasAnyWorkspaceMap(ws)
+    if not ws then return false end
+    for i = 1, 4 do
+        if ws:FindFirstChild(MAP_NAMES[i]) ~= nil then return true end
+    end
+    return false
+end
+
+local function SetParentSafe(inst, parentObj)
+    if typeof(inst) == "Instance" then
+        inst.Parent = parentObj
+    end
+end
+
+function W.RestoreMissingMap(force, savedMaps, savedFg)
+    if W.GetActiveInstanceId() ~= nil then return false end
+    local ws = Svc.Workspace
+    if not ws then return false end
+    local things = DK2.Things() or ws:FindFirstChild("__THINGS")
+    local restored = false
+    if type(savedMaps) == "table" then
+        for inst, origParent in pairs(savedMaps) do
+            if typeof(inst) == "Instance" and inst.Parent == nil and origParent then
+                pcall(SetParentSafe, inst, origParent)
+                if inst.Parent ~= nil then restored = true end
+            end
+        end
+    end
+    if typeof(savedFg) == "Instance" and savedFg.Parent == nil and things then
+        pcall(SetParentSafe, savedFg, things)
+        if savedFg.Parent ~= nil then restored = true end
+    end
+
+    local hasMap = HasAnyWorkspaceMap(ws)
+    local hasFg = (things == nil) or (things:FindFirstChild("__FAKE_GROUND") ~= nil)
+    if hasMap and hasFg then
+        if restored then W.BreakablesDirty = true end
+        return restored
+    end
+
+    local now = clock()
+    if not force and (now - (W.LastMapRestoreAt or 0)) < 4.0 then
+        return restored
+    end
+    W.LastMapRestoreAt = now
+
+    local fn = (type(getgenv) == "function" and getgenv().getnilinstances) or _G.getnilinstances
+    if type(fn) ~= "function" then return restored end
+    local ok, list = pcall(fn)
+    if not ok or type(list) ~= "table" then return restored end
+
+    local curW = W.CurrentPlaceWorld()
+    local wantMap = (curW == 1 and "Map") or ("Map" .. tostring(curW))
+    local fallbackMap = nil
+    for _, inst in ipairs(list) do
+        if typeof(inst) == "Instance" and inst.Parent == nil then
+            local nm = inst.Name
+            if nm == wantMap and not hasMap then
+                pcall(SetParentSafe, inst, ws)
+                if inst.Parent == ws then hasMap = true; restored = true end
+            elseif (nm == "Map" or nm == "Map2" or nm == "Map3" or nm == "Map4") and not fallbackMap then
+                fallbackMap = inst
+            elseif nm == "__FAKE_GROUND" and things and things:FindFirstChild("__FAKE_GROUND") == nil then
+                pcall(SetParentSafe, inst, things)
+                if inst.Parent == things then restored = true end
+            end
+        end
+    end
+    if not hasMap and fallbackMap then
+        pcall(SetParentSafe, fallbackMap, ws)
+        if fallbackMap.Parent == ws then restored = true end
+    end
+    if restored then
+        W.BreakablesDirty = true
+        DK2.Log("WARN", "Restored orphaned Workspace Map/__FAKE_GROUND after renderMap bug.")
+    end
+    return restored
+end
+
+function W.EnsureOutOfInstance(now)
+    if Config.EscapeInstances == false then return false end
+    local instId = W.GetActiveInstanceId()
+    if not instId then return false end
+    local t = now or clock()
+    if t < (W.LeaveInstCooldownAt or 0) then return false end
+    -- PS99 InstancingCmds.Leave wraps Debounce(4, ...); keep >= 5s gap and pass booleans (noTransition, skipChain).
+    W.LeaveInstCooldownAt = t + 5.0
+
+    local ws = Svc.Workspace
+    local things = DK2.Things() or (ws and ws:FindFirstChild("__THINGS"))
+    local savedMaps = {}
+    if ws then
+        for i = 1, 4 do
+            local m = ws:FindFirstChild(MAP_NAMES[i])
+            if m then savedMaps[m] = ws end
+        end
+    end
+    local savedFg = things and things:FindFirstChild("__FAKE_GROUND") or nil
+
+    local ic = DK2.Mod("InstancingCmds")
+    local triedClientLeave = false
+    if ic and type(ic.Leave) == "function" then
+        local inInst = true
+        if type(ic.IsInInstance) == "function" then
+            local okIn, resIn = DK2.CallAsGame0(ic.IsInInstance)
+            inInst = (okIn and resIn == true)
+        end
+        if inInst then
+            triedClientLeave = true
+            DK2.CallAsGame2(ic.Leave, true, true)
+        end
+    end
+    if triedClientLeave then
+        for _ = 1, 8 do
+            task.wait(0.14)
+            if not W.GetActiveInstanceId() then break end
+        end
+    end
+    if W.GetActiveInstanceId() then
+        Net.Fire1("Instancing_PlayerLeaveInstance", instId)
+        task.wait(0.28)
+    end
+    if type(Net.ReportOk) == "function" then
+        Net.ReportOk("Teleports_RequestTeleport")
+    end
+    W.LastEquipAt = -1e9
+    W.LastTpAt = 0
+    W.BreakablesDirty = true
+    if not W.GetActiveInstanceId() then
+        -- Guard against PS99 renderMap() orphaning Map*/__FAKE_GROUND when hideMap table was empty.
+        W.RestoreMissingMap(true, savedMaps, savedFg)
+        W.LastRenderWorldAt = clock()
+        Net.Fire1("Breakables_RenderWorld")
+        local pc = DK2.Mod("PetCmds")
+        if pc and type(pc.EquipBest) == "function" then DK2.CallAsGame0(pc.EquipBest) end
+        DK2.Log("INFO", "Exited trapped instance [%s]; restoring pets & farm.", tostring(instId))
+        return true
+    end
+    return false
+end
+
 function W.GoZone(zoneId)
     if not DK2.IsRunning() then return false end
     W.EnsureDirectories()
     local zd = W.ZonesById[zoneId]
     if not zd then return false end
+    W.EnsureOutOfInstance(clock())
+    W.RestoreMissingMap(false)
     if not W.EnsureWorldForZone(zd) then return false end
 
     local curZ = W.CurrentZoneId()
     local hrp = DK2.HRP()
     local bzPart = FindBreakZonePart(zoneId)
-    local atBreakCenter = (bzPart ~= nil and hrp ~= nil and DK2.HorizontalDist(hrp.Position, bzPart.Position) <= 60 and mabs(hrp.Position.Y - bzPart.Position.Y) <= 25)
+    local tpPos = FindZoneTeleportPos(zoneId)
+    local brCenter = (not bzPart and not tpPos) and FindZoneBreakablesCenter(zoneId) or nil
+    local anchorPos = (bzPart and bzPart.Position) or tpPos or brCenter
+    -- Require <= 18 studs from bzPart center when IsInDottedBox() is false (teleport pads sit ~54 studs away outside zone box!)
+    local atBreakCenter = (bzPart ~= nil and hrp ~= nil
+        and DK2.HorizontalDist(hrp.Position, bzPart.Position) <= 18
+        and mabs(hrp.Position.Y - bzPart.Position.Y) <= 12)
     if curZ == zoneId and (W.IsInDottedBox() or atBreakCenter) then
         if bzPart and hrp and DK2.HorizontalDist(hrp.Position, bzPart.Position) > 60 then
             local bcf = bzPart.CFrame
@@ -3387,8 +3600,12 @@ function W.GoZone(zoneId)
         return true
     end
 
+    -- Recover even when MapCmds curZ stays stale (e.g. stranded at BestEgg while target zone INTERACT streamed out).
+    local farFromAnchor = (anchorPos == nil or hrp == nil
+        or DK2.HorizontalDist(hrp.Position, anchorPos) > 120
+        or mabs(hrp.Position.Y - anchorPos.Y) > 30)
     local tpc = DK2.Mod("TeleportMapCmds")
-    if curZ ~= zoneId and tpc and type(tpc.UnlockedTeleport) == "function" then
+    if (curZ ~= zoneId or (not bzPart and farFromAnchor)) and not W.GetActiveInstanceId() and tpc and type(tpc.UnlockedTeleport) == "function" then
         local okU, unl = DK2.CallAsGame0(tpc.UnlockedTeleport)
         if okU and unl == true and (clock() - W.LastTpAt) >= 2.0 then
             W.LastTpAt = clock()
@@ -3396,40 +3613,46 @@ function W.GoZone(zoneId)
             task.wait(0.26)
             curZ = W.CurrentZoneId()
             bzPart = FindBreakZonePart(zoneId)
+            tpPos = tpPos or FindZoneTeleportPos(zoneId)
+            brCenter = (not bzPart and not tpPos) and FindZoneBreakablesCenter(zoneId) or brCenter
+            anchorPos = (bzPart and bzPart.Position) or tpPos or brCenter
         end
     end
 
     if bzPart then
         local bcf = bzPart.CFrame
-        DK2.SafeTeleport(CFrame.new(bcf.Position.X, bcf.Position.Y + 3.5, bcf.Position.Z), 0.10, false)
-    elseif curZ ~= zoneId then
-        local pos = FindZoneTeleportPos(zoneId)
-        if not pos then return false end
-        DK2.SafeTeleport(CFrame.new(pos.X, pos.Y + 4, pos.Z), 0.14, false)
+        DK2.SafeTeleport(CFrame.new(bcf.Position.X, bcf.Position.Y + 3.5, bcf.Position.Z), 0.12, false)
+    elseif tpPos then
+        DK2.SafeTeleport(CFrame.new(tpPos.X, tpPos.Y + 4, tpPos.Z), 0.14, false)
+    elseif brCenter then
+        DK2.SafeTeleport(CFrame.new(brCenter.X, brCenter.Y + 3, brCenter.Z), 0.12, false)
     elseif type(DK2.EnsureUnanchored) == "function" then
         DK2.EnsureUnanchored()
     end
     if type(DK2.EnsureUnanchored) == "function" then DK2.EnsureUnanchored() end
     W.BreakablesDirty = true
     local nowRw = clock()
-    if (curZ ~= zoneId and (nowRw - W.LastRenderWorldAt) >= 1.5) or (W.TargetCount == 0 and (nowRw - W.LastRenderWorldAt) >= 4.0) then
+    hrp = DK2.HRP()
+    local nowNear = (hrp ~= nil and anchorPos ~= nil and DK2.HorizontalDist(hrp.Position, anchorPos) <= 120 and mabs(hrp.Position.Y - anchorPos.Y) <= 35)
+    if (curZ ~= zoneId and (nowRw - W.LastRenderWorldAt) >= 1.5) or (W.TargetCount == 0 and (nowRw - W.LastRenderWorldAt) >= 3.5) or (not W.IsInDottedBox() and not nowNear) then
         W.LastRenderWorldAt = nowRw
         Net.Fire1("Breakables_RenderWorld")
     end
-    return W.CurrentZoneId() == zoneId or W.IsInDottedBox()
+    return W.CurrentZoneId() == zoneId or W.IsInDottedBox() or nowNear
 end
 
 local function ExtractEggStandPos(ch)
     local floorPart = ch:FindFirstChild("BottomLight") or ch:FindFirstChild("PriceHUD")
     if floorPart and floorPart:IsA("BasePart") then
-        return floorPart.Position
+        return floorPart.Position, true
     end
     if ch:IsA("PVInstance") then
         local pv = ch:GetPivot().Position
-        return Vector3.new(pv.X, pv.Y - 3, pv.Z)
+        return Vector3.new(pv.X, pv.Y - 3, pv.Z), false
     end
     local bp = ch:FindFirstChildWhichIsA("BasePart", true)
-    return bp and bp.Position or nil
+    if bp then return bp.Position, false end
+    return nil, false
 end
 
 local function FindEggStandPos(eggNum, wantWorld)
@@ -3448,9 +3671,9 @@ local function FindEggStandPos(eggNum, wantWorld)
         if folder then
             for _, ch in ipairs(folder:GetChildren()) do
                 if string.find(ch.Name, wantPrefix, 1, true) == 1 then
-                    local pos = ExtractEggStandPos(ch)
+                    local pos, hasFloor = ExtractEggStandPos(ch)
                     if pos then
-                        W.EggPosCache[eggNum] = pos
+                        if hasFloor then W.EggPosCache[eggNum] = pos end
                         return pos
                     end
                 end
@@ -3459,9 +3682,9 @@ local function FindEggStandPos(eggNum, wantWorld)
     end
     for _, ch in ipairs(eggs:GetDescendants()) do
         if string.find(ch.Name, wantPrefix, 1, true) == 1 then
-            local pos = ExtractEggStandPos(ch)
+            local pos, hasFloor = ExtractEggStandPos(ch)
             if pos then
-                W.EggPosCache[eggNum] = pos
+                if hasFloor then W.EggPosCache[eggNum] = pos end
                 return pos
             end
         end
@@ -3469,10 +3692,22 @@ local function FindEggStandPos(eggNum, wantWorld)
     return nil
 end
 
+local function HasEggGroundNear(pos)
+    local ws = Svc.Workspace
+    if not ws or type(ws.Raycast) ~= "function" then return true end
+    local okR, hit = pcall(ws.Raycast, ws, Vector3.new(pos.X, pos.Y + 6, pos.Z), Vector3.new(0, -18, 0))
+    return okR and hit ~= nil
+end
+
+local function ZeroVelocity(hrp)
+    hrp.AssemblyLinearVelocity = Vector3.zero
+end
+
 function W.GoEgg(eggNum)
     if not DK2.IsRunning() then return false end
     local ed = W.EggsByNum[eggNum]
     if not ed then return false end
+    W.EnsureOutOfInstance(clock())
     local wantW = tonumber(ed.worldNumber) or 1
     if wantW ~= W.CurrentPlaceWorld() then
         if (clock() - W.LastWorldTpAt) >= 12 then
@@ -3486,7 +3721,7 @@ function W.GoEgg(eggNum)
     if not pos then
         local firstZ = W.GetFirstZoneInWorld(wantW)
         local tpc = DK2.Mod("TeleportMapCmds")
-        if firstZ and tpc and type(tpc.UnlockedTeleport) == "function" then
+        if firstZ and not W.GetActiveInstanceId() and tpc and type(tpc.UnlockedTeleport) == "function" then
             local okU, unl = DK2.CallAsGame0(tpc.UnlockedTeleport)
             if okU and unl == true and (clock() - W.LastTpAt) >= 2.0 then
                 W.LastTpAt = clock()
@@ -3507,13 +3742,20 @@ function W.GoEgg(eggNum)
         if type(DK2.EnsureUnanchored) == "function" then DK2.EnsureUnanchored() end
         return true
     end
-    if not DK2.SafeTeleport(CFrame.new(pos.X, pos.Y + 3, pos.Z + 1.5), 0.14, false) then
+    local farJump = (hrp == nil or DK2.HorizontalDist(hrp.Position, pos) > 120)
+    if not DK2.SafeTeleport(CFrame.new(pos.X, pos.Y + 3, pos.Z + 1.5), farJump and 0.22 or 0.14, false) then
         return false
     end
-    task.wait(0.20)
+    if farJump and not HasEggGroundNear(pos) then
+        task.wait(0.16)
+    else
+        task.wait(0.18)
+    end
     if type(DK2.EnsureUnanchored) == "function" then DK2.EnsureUnanchored() end
     hrp = DK2.HRP()
-    return hrp ~= nil and DK2.HorizontalDist(hrp.Position, pos) <= 20 and mabs(hrp.Position.Y - pos.Y) <= 14
+    if not hrp or hrp.Position.Y < -20 then return false end
+    pcall(ZeroVelocity, hrp)
+    return DK2.HorizontalDist(hrp.Position, pos) <= 20 and mabs(hrp.Position.Y - pos.Y) <= 14
 end
 
 local function ExtractMachineRecordPos(rec)
@@ -3746,6 +3988,7 @@ end
 -- Progression Sub-Steps (Decomposed for O2 register budget & SuperMachine Zero-TP)
 --------------------------------------------------------------------------------
 local function StepEquipBestNow(now)
+    if W.GetActiveInstanceId() ~= nil then return false end
     if now < (W.LastEquipAt + mmax(5, tonumber(Config.EquipBestIntervalSec) or 12)) then
         return false
     end
@@ -3774,9 +4017,30 @@ local function StepEquipBestNow(now)
             for _ in pairs(save.EquippedPets) do eqCount = eqCount + 1 end
         end
     end
-    if eqCount < DK2.MaxEquippedPets() then
+    local maxSlots = (type(DK2.MaxEquippedPets) == "function") and DK2.MaxEquippedPets() or 4
+    local targetSlots = maxSlots
+    if type(DK2.Inventory) == "function" then
+        local petInv = DK2.Inventory("Pet")
+        if type(petInv) == "table" then
+            local avail = 0
+            for _, pe in pairs(petInv) do
+                if type(pe) == "table" then
+                    avail = avail + mmax(1, mfloor(tonumber(pe._am) or 1))
+                    if avail >= maxSlots then break end
+                end
+            end
+            if avail == 0 then return false end
+            targetSlots = mmin(maxSlots, avail)
+        end
+    end
+    if eqCount < targetSlots then
         DK2.CallAsGame0(pc.EquipBest)
-        DK2.Log("INFO", "Equipped best pets (%d/%d).", eqCount, DK2.MaxEquippedPets())
+        local sig = tostring(eqCount) .. "/" .. tostring(targetSlots)
+        if sig ~= W.LastEquipLogSig or (now - (W.LastEquipLogAt or 0)) >= 180 then
+            W.LastEquipLogSig = sig
+            W.LastEquipLogAt = now
+            DK2.Log("INFO", "Equipped best pets (%d/%d).", eqCount, targetSlots)
+        end
         return true
     end
     return false
@@ -4212,7 +4476,8 @@ end
 function W.StepProgression()
     if not DK2.IsRunning() then return false end
     local now = clock()
-    local worked = StepEquipBestNow(now)
+    local worked = W.EnsureOutOfInstance(now)
+    if StepEquipBestNow(now) then worked = true end
     if now < W.NextProgAt then return worked end
     W.NextProgAt = now + 1.0
 
@@ -4354,21 +4619,38 @@ local function ModelAlive(model, uid, bfMod)
     return true
 end
 
+local function SpecialMatchesQuest(flags, qMask)
+    if qMask == 0 or not btest(flags, FL_SPECIAL) then return false end
+    if btest(flags, FL_SUP_CHEST) and btest(qMask, QW_SUP_CHEST) then return true end
+    if btest(flags, FL_CHEST) and btest(qMask, QW_CHEST) then return true end
+    if btest(flags, FL_COMET) and btest(qMask, QW_COMET) then return true end
+    if btest(flags, FL_LUCKY) and btest(qMask, QW_LUCKY) then return true end
+    if btest(flags, FL_PINATA) and btest(qMask, QW_PINATA) then return true end
+    if btest(flags, FL_JAR) and btest(qMask, QW_JAR) then return true end
+    return false
+end
+
 local function ScoreFlags(flags, bId, d2, hpRatio, mode, wantSub)
     local dPen = d2 * 0.0002
     local isSpec = btest(flags, FL_SPECIAL)
+    local qMask = W.QuestWantMask or 0
+    local wantSpec = isSpec and SpecialMatchesQuest(flags, qMask)
     if mode == "special" then
+        if wantSpec then return 23000 - dPen end
         if isSpec then return 20000 - dPen end
         if btest(flags, FL_SMALL) then return 8000 - dPen end
         if btest(flags, bbor(FL_MEDIUM, FL_PRESENT)) then return 4500 - dPen end
         return 1200 - dPen
     elseif mode == "chest" then
+        if btest(flags, FL_SUP_CHEST) and btest(qMask, QW_SUP_CHEST) then return 24000 - dPen end
         if btest(flags, FL_CHEST) then return 20000 - dPen end
+        if wantSpec then return 18000 - dPen end
         if btest(flags, FL_SMALL) then return 6000 - dPen end
         if btest(flags, bbor(FL_MEDIUM, FL_PRESENT)) then return 4000 - dPen end
         return 1200 - dPen
     elseif mode == "diamond" then
         if btest(flags, FL_DIAMOND) then return 20000 - dPen end
+        if wantSpec then return 18000 - dPen end
         if isSpec then return 5000 - dPen end
         if btest(flags, FL_SMALL) then return 6000 - dPen end
         if btest(flags, bbor(FL_MEDIUM, FL_PRESENT)) then return 4000 - dPen end
@@ -4382,13 +4664,16 @@ local function ScoreFlags(flags, bId, d2, hpRatio, mode, wantSub)
         end
         return 500 - dPen
     elseif mode == "weak" then
+        if wantSpec then return 22000 + (btest(flags, FL_SUP_CHEST) and 1500 or 0) - dPen end
         if isSpec then return 1500 - dPen end
         -- Finish weakened targets in 1 hit (+2000 when partially damaged)
         local finishBonus = (hpRatio and hpRatio < 0.99) and ((1.0 - hpRatio) * 2000) or 0
+        if btest(flags, FL_DIAMOND) and btest(qMask, QW_DIAMOND) then return 12500 + finishBonus - dPen end
         if btest(flags, FL_SMALL) then return 9000 + finishBonus - dPen end
         if btest(flags, bbor(FL_MEDIUM, FL_PRESENT)) then return 6000 + finishBonus - dPen end
         return 3000 + finishBonus - dPen
     end
+    if wantSpec then return 22000 - dPen end
     if isSpec then return 15000 - dPen end
     if btest(flags, FL_LARGE) then return 7000 - dPen end
     return 2500 - dPen
@@ -4572,14 +4857,17 @@ local function SyncPetTarget(pet, model)
     pet.AIHold = "DK2"
 end
 
-local function PickSlotForPet(petIdx, euid, n, focusAll, maxPer)
+local function PickSlotForPet(petIdx, euid, n, focusAll, maxPer, capFirst)
     local tOrder, tUids = W.TargetOrder, W.TargetUids
     local firstSlot = tOrder[1]
     if not firstSlot then return nil end
     if focusAll then return firstSlot end
     local engaged = W.Engaged
-    local stickyUid = (euid ~= "") and W.Sticky[euid] or nil
     local aliveMap = W.TargetAliveMap
+    if capFirst and aliveMap[firstSlot] and (engaged[tUids[firstSlot]] or 0) < capFirst then
+        return firstSlot
+    end
+    local stickyUid = (euid ~= "") and W.Sticky[euid] or nil
     if stickyUid then
         local sj = W.TargetIdx[stickyUid]
         if sj and aliveMap[sj] and (engaged[stickyUid] or 0) < maxPer then
@@ -4621,6 +4909,7 @@ local function DispatchPetsBatch(pets, petCount, n, bfMod)
     local focusAll = (n == 1)
         or ((mode == "special" or mode == "chest") and btest(tFlags[firstSlot], FL_SPECIAL))
         or (mode == "chest" and firstScore >= 19000)
+    local capFirst = (not focusAll and firstScore >= 20000 and n > 2) and mmax(4, mceil(petCount / 2)) or nil
     local maxPer
     if mode == "diamond" and firstScore >= 19000 then
         maxPer = mmax(6, mceil(petCount / 3))
@@ -4637,7 +4926,7 @@ local function DispatchPetsBatch(pets, petCount, n, bfMod)
     for i = 1, petCount do
         local pet = pets[i]
         local euid = (type(pet.euid) == "string") and pet.euid or tostring(pet.euid or "")
-        local slot = PickSlotForPet(i, euid, n, focusAll, maxPer)
+        local slot = PickSlotForPet(i, euid, n, focusAll, maxPer, capFirst)
         if not slot then continue end
         local uid = tUids[slot]
         W.Engaged[uid] = (W.Engaged[uid] or 0) + 1
@@ -4737,7 +5026,9 @@ function W.TapStep(bfModArg, nowArg)
     local tOrder, tUids, tModels, tPx, tPz = W.TargetOrder, W.TargetUids, W.TargetModels, W.TargetPx, W.TargetPz
     local firstTappedUid = nil
 
-    if W.ActiveTargetUid and btest(W.ActiveTargetFlags or 0, FL_SPECIAL)
+    local focusSlot1 = btest(W.ActiveTargetFlags or 0, FL_SPECIAL)
+        or (W.ActiveTarget ~= nil and (W.ActiveTarget.score or 0) >= 12000)
+    if W.ActiveTargetUid and focusSlot1
         and ModelAlive(W.ActiveTargetModel, W.ActiveTargetUid, bfMod)
     then
         if not hx or ((hx - W.ActiveTargetPx) ^ 2 + (hz - W.ActiveTargetPz) ^ 2) <= TAP_RANGE_SQ then
@@ -4995,6 +5286,14 @@ function W.StepMedium()
     local now = clock()
     local worked = W.StepProgression()
     if Config.AutoFarm ~= false and now >= W.HatchUntil then
+        local mapHealed = W.RestoreMissingMap(false)
+        if W.TargetZoneId and not DK2.IsMachineBusy() and (mapHealed or (now - (W.LastVoidRescueAt or 0)) >= 2.5) then
+            local hrp = DK2.HRP()
+            if mapHealed or (hrp and hrp.Position and (hrp.Position.Y < -20 or (hrp.Position.Y > 110 and not W.GetActiveInstanceId()))) then
+                W.LastVoidRescueAt = now
+                if W.GoZone(W.TargetZoneId) then worked = true end
+            end
+        end
         local hookHealthy = W.BreakNetBound and W.BreakHookFolder ~= nil and W.BreakHookFolder.Parent ~= nil
         local interval = hookHealthy and 2.0 or 1.0
         if (now - W.LastDispatchAt) >= interval then
@@ -5135,6 +5434,12 @@ local function OnWorldTeardown()
     W.CachedBfMod = nil
     W.BfRetryAt = 0
     W.CachedTapFn = nil
+    W.QuestWantMask = 0
+    W.LeaveInstCooldownAt = 0
+    W.LastMapRestoreAt = 0
+    W.LastVoidRescueAt = 0
+    W.LastEquipLogSig = ""
+    W.LastEquipLogAt = 0
 end
 DK2.OnTeardown(OnWorldTeardown)
 end
@@ -6131,12 +6436,13 @@ local function ReadMaxActivePotionTiers(pc)
     return maxTierById
 end
 
-function C.TriggerUseLowestPotion(needAmt)
+function C.TriggerUseLowestPotion(needAmt, minTier)
     local now = clock()
     if now < (C.QuestPotionNextAt or 0) then return false end
     local inv = DK2.Inventory("Potion")
     if not inv then return false end
     local pc = DK2.Mod("PotionCmds")
+    local reqTier = mmax(1, mfloor(tonumber(minTier) or 1))
 
     if C.QuestPotionLastUid then
         local cur = inv[C.QuestPotionLastUid]
@@ -6154,7 +6460,7 @@ function C.TriggerUseLowestPotion(needAmt)
         local uStr = tostring(uid)
         if type(e) == "table" and e._lk ~= true and type(e.id) == "string" and now >= (C.QuestPotionSkipUntil[uStr] or 0) then
             local tn = mmax(1, mfloor(tonumber(e.tn or e.tier or 1) or 1))
-            if MasteryCan("CanUsePotion", tn) then
+            if tn >= reqTier and MasteryCan("CanUsePotion", tn) then
                 local amt = mfloor(tonumber(e._am) or 1)
                 local hiActive = activeHigh[e.id] or 0
                 local rankVal = tn + ((tn < hiActive) and 100 or 0)
@@ -7982,13 +8288,22 @@ local FRUIT_UPG_BUNDLES = { "Fruit Bundle", "Large Fruit Bundle" }
 local COLLECT_POTION_BUNDLES = { "Potion Bundle", "Large Potion Bundle", "Gift Bag", "Large Gift Bag", "Diamond Gift Bag", "Mini Chest" }
 local COLLECT_ENCHANT_BUNDLES = { "Enchant Bundle", "Large Enchant Bundle", "Gift Bag", "Large Gift Bag", "Diamond Gift Bag", "Mini Chest" }
 local COLLECT_FRUIT_BUNDLES = { "Fruit Bundle", "Gift Bag", "Large Gift Bag", "Diamond Gift Bag", "Mini Chest" }
+local FLAG_BUNDLES = { "Flag Bundle", "Large Flag Bundle" }
 local GIFT_BAGS_ONLY = { "Gift Bag", "Large Gift Bag", "Diamond Gift Bag", "Mini Chest" }
 local ALL_FLAG_ITEMS = { "Hasty Flag", "Magnet Flag", "Coins Flag", "Diamonds Flag", "Strength Flag", "Fortune Flag" }
+
+local function TryQuestOpenBundles(namesList, maxQty)
+    if Config.AutoQuestOpenBundles == false then return false end
+    return C.TriggerOpenMiscByNames(namesList, maxQty)
+end
 
 local function RunSingleInstantGoal(g, maxEggId)
     local t, rem = g.Type, g.Remaining
     if t == GOAL.USE_POTION then
-        return C.TriggerUseLowestPotion(rem)
+        local reqTier = tonumber(g.Raw.PotionTier or g.Raw.Tier)
+        if C.TriggerUseLowestPotion(rem, reqTier) then return true end
+        if TryQuestOpenBundles(COLLECT_POTION_BUNDLES, 6) then return true end
+        return false
     elseif t == GOAL.USE_FRUIT then
         if C.TriggerUseQuestFruits and C.TriggerUseQuestFruits(rem) then return true end
         if HasFruitAny() then
@@ -8003,39 +8318,39 @@ local function RunSingleInstantGoal(g, maxEggId)
                 end
             end
         else
-            return C.TriggerOpenMiscByNames(FRUIT_BUNDLES, 8)
+            return TryQuestOpenBundles(FRUIT_BUNDLES, 8)
         end
     elseif t == GOAL.UPGRADE_POTION then
         if C.TriggerUpgradePotion(rem) then return true end
-        return C.TriggerOpenMiscByNames(POTION_BUNDLES, 8)
+        return TryQuestOpenBundles(POTION_BUNDLES, 8)
     elseif t == GOAL.UPGRADE_ENCHANT then
         if C.TriggerUpgradeEnchant(rem) then return true end
-        return C.TriggerOpenMiscByNames(ENCHANT_BUNDLES, 8)
+        return TryQuestOpenBundles(ENCHANT_BUNDLES, 8)
     elseif t == GOAL.UPGRADE_FRUIT then
         if C.TriggerUpgradeFruit and C.TriggerUpgradeFruit(rem) then return true end
-        return C.TriggerOpenMiscByNames(FRUIT_UPG_BUNDLES, 8)
+        return TryQuestOpenBundles(FRUIT_UPG_BUNDLES, 8)
     elseif t == GOAL.FUSE_PETS then
         if C.TriggerFusePets and C.TriggerFusePets(rem) then return true end
     elseif t == GOAL.COLLECT_POTION then
-        return C.TriggerOpenMiscByNames(COLLECT_POTION_BUNDLES, 16)
+        return TryQuestOpenBundles(COLLECT_POTION_BUNDLES, 16)
             or C.TriggerUpgradePotion(rem)
             or C.TriggerOpenLootbox()
             or C.TryVendingBuy("Potion")
     elseif t == GOAL.COLLECT_ENCHANT then
-        return C.TriggerOpenMiscByNames(COLLECT_ENCHANT_BUNDLES, 16)
+        return TryQuestOpenBundles(COLLECT_ENCHANT_BUNDLES, 16)
             or C.TriggerUpgradeEnchant(rem)
             or C.TriggerOpenLootbox()
             or C.TryVendingBuy("Enchant")
     elseif t == GOAL.COLLECT_FRUIT then
-        return C.TriggerOpenMiscByNames(COLLECT_FRUIT_BUNDLES, 16)
+        return TryQuestOpenBundles(COLLECT_FRUIT_BUNDLES, 16)
             or C.TriggerOpenLootbox()
             or C.TryVendingBuy("Fruit")
     elseif t == GOAL.OBTAIN_CURRENCY then
-        return C.TriggerOpenMiscByNames(GIFT_BAGS_ONLY, 16)
+        return TryQuestOpenBundles(GIFT_BAGS_ONLY, 16)
             or C.TriggerOpenLootbox()
     elseif t == GOAL.OPEN_LOOTBOX then
         return C.TriggerOpenLootbox()
-            or C.TriggerOpenMiscByNames(GIFT_BAGS_ONLY, 16)
+            or TryQuestOpenBundles(GIFT_BAGS_ONLY, 16)
     elseif t == GOAL.GOLD_PET or t == GOAL.INDEX_PET then
         return C.TryCraftPets("Gold", rem, nil, true) > 0
     elseif t == GOAL.RAINBOW_PET then
@@ -8069,9 +8384,15 @@ local function RunSingleInstantGoal(g, maxEggId)
                 end
             end
         end
-    elseif t == GOAL.USE_FLAG and W.IsInDottedBox() then
-        C.FlagNextAt = 0
-        return C.TriggerPlaceFlags(rem)
+    elseif t == GOAL.USE_FLAG then
+        if W.IsInDottedBox() then
+            C.FlagNextAt = 0
+            if C.TriggerPlaceFlags(rem) then return true end
+        end
+        if not HasMiscItemAny(ALL_FLAG_ITEMS) then
+            return TryQuestOpenBundles(FLAG_BUNDLES, 2)
+        end
+        return false
     elseif t == GOAL.MAP_UPGRADE or t == GOAL.SPECIFIC_ZONE then
         W.NextProgAt = 0
         return false
@@ -8122,14 +8443,16 @@ local function ScorePrimaryGoal(g, ctx)
     end
 
     if t == GOAL.COIN_JAR or t == GOAL.BEST_COIN_JAR then
-        if HasActiveRandomEventInZone("CoinJar", "jar", ctx.bestZoneId, now) or HasMiscItemAny(COIN_JAR_ITEMS) then
+        if HasActiveRandomEventInZone("CoinJar", "jar", ctx.bestZoneId, now) or (HasMiscItemAny(COIN_JAR_ITEMS) and now >= (spFail["CoinJar"] or 0)) then
             return gateBoost + 1220 + 80 * stars, "spawn_coinjar", nil
         end
         return 10, "skip", nil
     elseif t == GOAL.RANDOM_COIN_JAR then
         local ez = FindRandomEventZoneInWorld("CoinJar", ctx.save, ctx.maxWorld, now)
         if ez then return gateBoost + 1260 + 80 * stars, "hop_event", ez end
-        if HasMiscItemAny(COIN_JAR_ITEMS) then return gateBoost + 1200 + 80 * stars, "spawn_coinjar", nil end
+        if HasMiscItemAny(COIN_JAR_ITEMS) and now >= (spFail["CoinJar"] or 0) then
+            return gateBoost + 1200 + 80 * stars, "spawn_coinjar", nil
+        end
         return 10, "skip", nil
     elseif t == GOAL.COMET or t == GOAL.BEST_COMET then
         if HasActiveRandomEventInZone("Comet", "comet", ctx.bestZoneId, now) or (HasMiscItemAny(COMET_ITEMS) and now >= (spFail["Comet"] or 0)) then
@@ -8190,8 +8513,10 @@ local function ScorePrimaryGoal(g, ctx)
         end
         return gateBoost + 650 + 40 * stars, "farm_coin_for_egg", nil
     elseif t == GOAL.BEST_GOLD_PET or t == GOAL.BEST_RAINBOW_PET then
-        if not eggCooling and ctx.maxEggPrice > 0 and ctx.eggBal >= ctx.maxEggPrice then
-            return gateBoost + 830 + 50 * stars - mmin(rem, 80), "best_egg", nil
+        if not eggCooling and ctx.maxEggPrice > 0 and ctx.eggBal >= batchCost then
+            return gateBoost + 960 + 55 * stars - mmin(rem, 80), "best_egg", nil
+        elseif not eggCooling and ctx.maxEggPrice > 0 and ctx.eggBal >= ctx.maxEggPrice then
+            return gateBoost + 780 + 45 * stars - mmin(rem, 80), "best_egg", nil
         end
         return gateBoost + 650 + 40 * stars, "farm_coin_for_egg", nil
     elseif t == GOAL.HATCH_RARE_PET then
@@ -8458,6 +8783,38 @@ local function ResolveLoadoutSynergy(bestAction, goalsList, gCount, maxEggPrice)
     end
 end
 
+local function ComputeQuestWantMask(goalsList, gCount)
+    local bbor = bit32.bor
+    local mask = 0
+    for i = 1, gCount do
+        local g = goalsList[i]
+        local t = g.Type
+        if t == GOAL.MINI_CHEST or t == GOAL.BEST_MINI_CHEST or t == GOAL.RANDOM_MINI_CHEST then
+            mask = bbor(mask, 1)
+        elseif t == GOAL.SUPERIOR_MINI_CHEST or t == GOAL.BEST_SUPERIOR_MINI_CHEST or t == GOAL.RANDOM_SUPERIOR_MINI_CHEST then
+            mask = bbor(mask, 2)
+        elseif t == GOAL.COMET or t == GOAL.BEST_COMET or t == GOAL.RANDOM_COMET then
+            mask = bbor(mask, 4)
+        elseif t == GOAL.LUCKYBLOCK or t == GOAL.BEST_LUCKYBLOCK or t == GOAL.BLACK_LUCKY_BLOCK or t == GOAL.RANDOM_LUCKYBLOCK then
+            mask = bbor(mask, 8)
+        elseif t == GOAL.PINATA or t == GOAL.BEST_PINATA or t == GOAL.RANDOM_PINATA then
+            mask = bbor(mask, 16)
+        elseif t == GOAL.COIN_JAR or t == GOAL.BEST_COIN_JAR or t == GOAL.RANDOM_COIN_JAR then
+            mask = bbor(mask, 32)
+        elseif t == GOAL.DIAMOND_BREAKABLE then
+            mask = bbor(mask, 64)
+        elseif t == GOAL.BREAKABLE and type(g.Raw) == "table" and type(g.Raw.BreakableType) == "string" then
+            local bt = string.lower(tostring(g.Raw.BreakableType))
+            if bt == "chest" or bt == "present" then
+                mask = bbor(mask, 1)
+            elseif bt == "diamond" then
+                mask = bbor(mask, 64)
+            end
+        end
+    end
+    return mask
+end
+
 local ScoreCtx = {
     now = 0,
     save = EMPTY_RO,
@@ -8540,6 +8897,7 @@ function Q.Step()
     local maxHatch = (type(W.GetMaxHatch) == "function") and W.GetMaxHatch() or 1
 
     local goalsList, gCount, hasIndexGoal = BuildGoalsList(save, now)
+    W.QuestWantMask = ComputeQuestWantMask(goalsList, gCount)
     RunInstantGoals(goalsList, gCount, maxEggId, now)
 
     if CheckPowerHatch(maxEggNum, maxEggId, maxEggPrice, eggBal, maxHatch, now) then
@@ -8596,7 +8954,7 @@ function Q.Step()
         local need = (isBest and bestGoal and bestGoal.Type ~= GOAL.BEST_EGG) and maxHatch or (bestGoal and bestGoal.Remaining or 1)
         local okH, hErr = W.TryHatchEgg(targetEggNum, need)
         if okH then
-            W.HatchUntil = clock() + 2.0
+            W.HatchUntil = (maxEggPrice <= 0 or DK2.Currency(maxEggCur) >= maxEggPrice) and (clock() + 1.8) or 0
             Q.EggFailUntil = 0
             tclear(Q.InstantTryAt)
             Q.IndexEggAt = -1e9
