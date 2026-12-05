@@ -20,7 +20,7 @@
 local DK2_BUILD = {
     name = "Duckky",
     version = "1.0.21",
-    revision = "w49",
+    revision = "w50",
     modules = 7,
 }
 local DK2_DEFAULTS = {
@@ -68,6 +68,7 @@ local DK2_DEFAULTS = {
     SquishyBxhMaxPetsPerChest = 6,
     SquishyUseCocktailInBxh = true,
     SquishyRainbowFarm = true,
+    SquishyRainbowStallHop = true,
     SquishyEndZoneFarm = true,
     SquishyGumballAutoCrank = true,
     SquishyBulkBuyerMaxTier = 3,
@@ -3229,6 +3230,10 @@ local SQ = {
     RainbowPart = 0,
     RainbowEndOpen = false,
     RainbowPos = nil,
+    RbStallJob = nil,
+    RbStallPart = 0,
+    RbStallSince = 0,
+    NextRbStallHopAt = 0,
     GumballPos = nil,
     GumballMoveUntil = 0,
     NextGumballAt = 0,
@@ -3334,6 +3339,7 @@ local PLOT_KEYS = {
     BX_Merge = "plot:BX_Merge",
     BX_Hold = "plot:BX_Hold",
     BX_Recall = "plot:BX_Recall",
+    BK_Unload = "plot:BK_Unload",
     DP_Arrange = "plot:DP_Arrange",
 }
 local UP_OFFSET = Vector3.new(0, 3.0, 0)
@@ -3421,7 +3427,7 @@ local function FinishPlotInvoke(name, key, ok, res, err)
         Net.ReportOk(key)
         return true, res
     end
-    if ok and res == false and (name == "BX_Recall" or name == "GM_Crank" or name == "BX_Hold" or name == "BX_Merge") then
+    if ok and res == false and (name == "BX_Recall" or name == "GM_Crank" or name == "BX_Hold" or name == "BX_Merge" or name == "BK_Unload") then
         if err == nil then
             Net.ReportOk(key)
             return false, nil
@@ -3434,6 +3440,9 @@ local function FinishPlotInvoke(name, key, ok, res, err)
                 or string.find(es, "cooldown", 1, true) or string.find(es, "rainbow", 1, true)
                 or string.find(es, "far", 1, true) or string.find(es, "closer", 1, true)
                 or string.find(es, "debounce", 1, true) or string.find(es, "busy", 1, true)
+                or string.find(es, "need", 1, true) or string.find(es, "sold", 1, true)
+                or string.find(es, "close", 1, true) or string.find(es, "open", 1, true)
+                or string.find(es, "already", 1, true)
             then
                 Net.ReportOk(key)
                 return false, err
@@ -4070,6 +4079,81 @@ local function StepUniqueServer(now)
     SQ.NextEnterAt = now + 28
     task.spawn(RunUniqueHopWorker, ts, curPlace, myUid, myJob, peerJobs, #sameServer - 1)
     return true
+end
+
+local function RunRainbowStallW2Hop(curPlace)
+    LeaveMysteryStoreCleanly()
+    if DK2.IsRunning() and game.PlaceId == curPlace then
+        Net.Invoke("World2Teleport")
+    end
+end
+
+function SQ.StepRainbowStall(now)
+    if Config.AutoEvent == false or Config.SquishyRainbowFarm == false or Config.SquishyRainbowStallHop == false then
+        SQ.RbStallPart = 0
+        SQ.RbStallSince = 0
+        return false
+    end
+    local part = SQ.RainbowPart or 0
+    if not SQ.InStore or part < 1 or part >= 11 or DK2.IsTradeActive() then
+        SQ.RbStallPart = 0
+        SQ.RbStallSince = 0
+        return false
+    end
+    local jobId = tostring(game.JobId or "")
+    if jobId == "" then return false end
+    if jobId ~= SQ.RbStallJob or part ~= SQ.RbStallPart then
+        SQ.RbStallJob = jobId
+        SQ.RbStallPart = part
+        SQ.RbStallSince = now
+        return false
+    end
+    if (now - SQ.EnteredAt) < 25 or (now - SQ.RbStallSince) < 180 or now < (SQ.NextRbStallHopAt or 0) or now < SQ.UniqueHopUntil then
+        return false
+    end
+    local ws = Svc.Workspace
+    local closes = ws and tonumber(ws:GetAttribute("MysteryStoreRainbowCloses")) or 0
+    local srvNow = (ws and type(ws.GetServerTimeNow) == "function") and ws:GetServerTimeNow() or 0
+    if closes > 0 and srvNow > 0 and (closes - srvNow) < 240 then
+        return false
+    end
+    local curPlace = game.PlaceId
+    if not SQ.WORLD_BY_PLACE[curPlace] then return false end
+    local allowW2Bounce = (Config.PreferWorld1 ~= false and Config.WorldSpread ~= true and (tonumber(Config.TargetWorld) or 0) <= 1)
+        and Net.Remote("World2Teleport") ~= nil
+    if allowW2Bounce then
+        local tmc = DK2.Mod("TeleportMapCmds")
+        if tmc and type(tmc.CanTeleportToWorld) == "function" then
+            local okC, canW2 = pcall(tmc.CanTeleportToWorld, 2)
+            if okC and canW2 == false then allowW2Bounce = false end
+        end
+    end
+    local shortJob = string.sub(tostring(jobId), 1, 8)
+    if allowW2Bounce then
+        SQ.NextRbStallHopAt = now + 180
+        SQ.RbStallSince = now
+        SQ.UniqueHopUntil = now + 20
+        SQ.NextEnterAt = now + 20
+        SQ.NextWorldTpAt = now + 25
+        DK2.Log("INFO", "Rainbow chest %d stalled >=180s on %s; bouncing via World 2.", part, shortJob)
+        task.spawn(RunRainbowStallW2Hop, curPlace)
+        return true
+    end
+    if not SQ.UniqueHopBlocked then
+        local ts = Svc.TeleportService
+        local myUid = tostring(DK2.LP and DK2.LP.UserId or "")
+        if ts and myUid ~= "" then
+            SQ.NextRbStallHopAt = now + 180
+            SQ.RbStallSince = now
+            SQ.UniqueHopUntil = now + 28
+            SQ.NextServerCheckAt = now + 28
+            SQ.NextEnterAt = now + 28
+            DK2.Log("INFO", "Rainbow chest %d stalled >=180s on %s; hopping public server.", part, shortJob)
+            task.spawn(RunUniqueHopWorker, ts, curPlace, myUid, tostring(jobId), DK2.Buf("sq_rb_peers"), 0)
+            return true
+        end
+    end
+    return false
 end
 
 local function PrepareOutsideWorld(ic, now)
@@ -5061,8 +5145,10 @@ local function StepCombine(plot)
     local protectRare = Config.SquishyProtectRareBoxes == true
     local demand = SQ.Demand
     local isBxh = DK2.IsBxhGoal()
+    local stockingNow = now < SQ.StockUntil
     -- Server enforces a ~0.45-0.5s global debounce across BX_Merge calls; merge max 1 batch per 0.55s tick.
     for tier = 1, 8 do
+        if stockingNow and tier == 1 then continue end
         local ratio = ratios[tier] or 5
         local sets = ComputeCombineSets(tier, ratio, keep, demand, isBxh, totals, protectRare)
         if sets < 1 then continue end
@@ -5074,8 +5160,12 @@ local function StepCombine(plot)
                 local ok, err = PlotInvoke2(plot, "BX_Merge", rec.uid, n)
                 if not ok then
                     SQ.Timers.Combine = now + 0.8
+                    DK2.Dirty.Boxes = true
+                    DK2.MarkDirty()
                     local es = string.lower(tostring(err or ""))
-                    if err ~= nil and not (string.find(es, "fast", 1, true) or string.find(es, "cooldown", 1, true)
+                    if string.find(es, "need", 1, true) or string.find(es, "unknown", 1, true) then
+                        DK2.LogThrottled("sq_merge_sync_" .. tier, 60, "INFO", "Resynced boxes after T%d merge race (%s).", tier, tostring(err))
+                    elseif err ~= nil and not (string.find(es, "fast", 1, true) or string.find(es, "cooldown", 1, true)
                         or string.find(es, "debounce", 1, true) or string.find(es, "busy", 1, true)
                         or string.find(es, "backoff", 1, true))
                     then
@@ -6473,6 +6563,8 @@ local function BuyMerchantOfferSlot(vals, n, p, plinths, offer, slot, usingCache
             if string.find(text, "new offers", 1, true) then
                 m.FetchAt = -1e9
                 SQ.Timers.Merchant = clock() + 1
+            elseif string.find(text, "enough", 1, true) or string.find(text, "afford", 1, true) then
+                SQ.Coins = DK2.Currency(SQ.COIN_ID)
             else
                 DK2.LogThrottled("sq_merch_" .. slot, 30, "WARN", "Decor merchant slot %d failed: %s", slot, text)
             end
@@ -6529,7 +6621,8 @@ function ECO.StepDecorMerchant(plot)
         if s then slots[#slots + 1] = s end
     end
     table.sort(slots)
-    local coins, bought = SQ.Coins, 0
+    local coins, bought = DK2.Currency(SQ.COIN_ID), 0
+    SQ.Coins = coins
     for i = 1, #slots do
         if bought >= 3 then break end
         local slot = slots[i]
@@ -6882,6 +6975,10 @@ function SQ.StepBulkBuyer(plot, now)
     local maxTier = mfloor(tonumber(Config.SquishyBulkBuyerMaxTier) or 0)
     local maxLvl = mfloor(tonumber(Config.SquishyBulkBuyerMaxLevel) or 4)
     if maxTier < 1 or SQ.Level > maxLvl or now < (SQ.NextBulkAt or 0) then return false end
+    if not Net.Allowed(PLOT_KEYS.BK_Unload) then
+        SQ.NextBulkAt = now + 20
+        return false
+    end
     SQ.NextBulkAt = now + 5
     local bulk = DK2.Mod("MSBulk")
     if not bulk or type(bulk.Current) ~= "function" then return false end
@@ -6905,7 +7002,13 @@ function SQ.StepBulkBuyer(plot, now)
         DK2.Log("INFO", "Bulk sold %dx Box T%d (%s).", amt, tier, cur.Id)
         return true
     end
-    DK2.LogThrottled("sq_bulk", 30, "WARN", "Bulk sell failed: %s", tostring(err))
+    SQ.NextBulkAt = now + 20
+    local es = string.lower(tostring(err or ""))
+    if not (es == "backoff" or string.find(es, "sold", 1, true) or string.find(es, "close", 1, true)
+        or string.find(es, "open", 1, true) or string.find(es, "need", 1, true))
+    then
+        DK2.LogThrottled("sq_bulk", 30, "WARN", "Bulk sell failed: %s", tostring(err))
+    end
     return false
 end
 
@@ -7033,6 +7136,7 @@ function SQ.StepSlow()
     if Config.UniqueServerPerTab ~= false then
         worked = StepUniqueServer(now) or worked
     end
+    worked = SQ.StepRainbowStall(now) or worked
     if Config.AutoCollectLootbags ~= false and now >= SQ.NextLootAt then
         SQ.NextLootAt = now + 1.0
         worked = ClaimLootbags() or worked
@@ -7076,6 +7180,10 @@ DK2.OnTeardown(function()
     SQ.UniqueStaggerJob = nil
     SQ.UniqueStaggerUntil = 0
     SQ.UniqueHopBlocked = false
+    SQ.RbStallJob = nil
+    SQ.RbStallPart = 0
+    SQ.RbStallSince = 0
+    SQ.NextRbStallHopAt = 0
     SQ.AntiScamHooked = false
     SQ.TeleportHooked = false
     SQ.PendingHopJob = nil
