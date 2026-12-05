@@ -20,7 +20,7 @@
 local DK2_BUILD = {
     name = "Duckky",
     version = "1.0.21",
-    revision = "w45",
+    revision = "w46",
     modules = 7,
 }
 local DK2_DEFAULTS = {
@@ -3418,7 +3418,7 @@ local function FinishPlotInvoke(name, key, ok, res, err)
         Net.ReportOk(key)
         return true, res
     end
-    if ok and res == false and name == "BX_Recall" then
+    if ok and res == false and (name == "BX_Recall" or name == "GM_Crank") then
         if err == nil then
             Net.ReportOk(key)
             return false, nil
@@ -3428,7 +3428,9 @@ local function FinishPlotInvoke(name, key, ok, res, err)
             if string.find(es, "buying", 1, true) or string.find(es, "brows", 1, true)
                 or string.find(es, "customer", 1, true) or string.find(es, "unknown", 1, true)
                 or string.find(es, "empty", 1, true) or string.find(es, "fast", 1, true)
-                or string.find(es, "cooldown", 1, true)
+                or string.find(es, "cooldown", 1, true) or string.find(es, "rainbow", 1, true)
+                or string.find(es, "far", 1, true) or string.find(es, "debounce", 1, true)
+                or string.find(es, "busy", 1, true)
             then
                 Net.ReportOk(key)
                 return false, err
@@ -6677,7 +6679,20 @@ local function PruneExpiredTracking(now)
 end
 
 local function FindRainbowFolder(plotModel)
-    local instFolder = DK2.Things("Instances")
+    local things = DK2.Things()
+    local ic = things and things:FindFirstChild("__INSTANCE_CONTAINER")
+    local act = ic and ic:FindFirstChild("Active")
+    local actMs = act and act:FindFirstChild(SQ.INSTANCE_ID)
+    if actMs then
+        local rb = actMs:FindFirstChild("RAINBOW")
+        if rb then return rb end
+        local actModels = actMs:FindFirstChild("Models")
+        if actModels then
+            rb = actModels:FindFirstChild("RAINBOW")
+            if rb then return rb end
+        end
+    end
+    local instFolder = things and things:FindFirstChild("Instances")
     local storeInst = instFolder and instFolder:FindFirstChild(SQ.INSTANCE_ID)
     local models = (storeInst and storeInst:FindFirstChild("Models")) or plotModel
     local rb = models and models:FindFirstChild("RAINBOW")
@@ -6735,12 +6750,20 @@ function SQ.RefreshRainbowContext(plotModel)
             SQ.RainbowPos = target
             return
         end
+        local gm = rb and rb:FindFirstChild("GumballMachine")
+        local gmPad = gm and (gm:FindFirstChild("Pad") or gm.PrimaryPart or gm:FindFirstChildWhichIsA("BasePart"))
+        if gmPad and gmPad:IsA("BasePart") then
+            SQ.RainbowPos = gmPad.Position + UP_OFFSET
+            return
+        end
         local sec = rb and rb:FindFirstChild("Sections")
         local lastSec = sec and (sec:FindFirstChild("10") or sec:FindFirstChild("9"))
         if lastSec then
             SQ.RainbowPos = lastSec:GetPivot().Position + UP_OFFSET
             return
         end
+        SQ.RainbowPos = nil
+        return
     else
         local key = tostring(SQ.RainbowPart)
         local chests = rb and rb:FindFirstChild("Chests")
@@ -6802,25 +6825,30 @@ function SQ.StepGumball(plot, plotModel, now)
     local rb = FindRainbowFolder(plotModel)
     local gm = rb and rb:FindFirstChild("GumballMachine")
     local pad = gm and (gm:FindFirstChild("Pad") or gm.PrimaryPart or gm:FindFirstChildWhichIsA("BasePart"))
-    if pad and pad:IsA("BasePart") then
-        local targetPos = pad.Position + UP_OFFSET
-        SQ.GumballPos = targetPos
-        local hrp = DK2.HRP()
-        if hrp and DK2.HorizontalDist(hrp.Position, targetPos) > 15 then
-            SQ.GumballMoveUntil = now + 4.5
-            return true
-        end
+    if not (pad and pad:IsA("BasePart")) then
+        SQ.GumballMoveUntil = 0
+        SQ.NextGumballAt = now + 2
+        return false
     end
-    SQ.GumballMoveUntil = 0
-    SQ.NextGumballAt = now + 1.5
+    local targetPos = pad.Position + UP_OFFSET
+    SQ.GumballPos = targetPos
+    local hrp = DK2.HRP()
+    if hrp and (hrp.Position - targetPos).Magnitude > 10 then
+        SQ.GumballMoveUntil = now + 4.5
+        return true
+    end
     local cnt = mmin(10, tokens)
     local ok, err = PlotInvoke1(plot, "GM_Crank", cnt)
     if ok then
+        local rem = tokens - cnt
+        SQ.GumballMoveUntil = (rem >= 1) and (now + 2.5) or 0
+        SQ.NextGumballAt = now + (rem >= 1 and 0.65 or 2.0)
         DK2.MarkDirty()
-        DK2.Log("INFO", "Cranked Gumball Machine x%d (%d tokens left).", cnt, tokens - cnt)
+        DK2.Log("INFO", "Cranked Gumball Machine x%d (%d tokens left).", cnt, rem)
         return true
     end
-    SQ.NextGumballAt = now + 4
+    SQ.GumballMoveUntil = 0
+    SQ.NextGumballAt = now + 3
     DK2.LogThrottled("sq_gm", 30, "WARN", "Gumball crank failed: %s", tostring(err))
     return false
 end
@@ -9305,7 +9333,7 @@ function MW.StepWebhook()
     if not fallbackUrl and not hasAnyCat then
         MW.HookNextAt = now + 60
         MW.HookFullAt = now
-        DK2.LogThrottled("hook_url", 300, "WARN", "WebhookEnabled but WebhookUrl is not a valid Discord webhook.")
+        DK2.LogThrottled("hook_url", 3600, "WARN", "WebhookEnabled but WebhookUrl is not a valid Discord webhook.")
         return false
     end
     if now >= MW.HookNextAt and (DK2.Dirty.Webhook or (now - MW.HookFullAt) >= 30) then
@@ -9444,8 +9472,10 @@ local function ReadLeaderboardSnapshot()
             end
             if type(lg.GetMyRank) == "function" then
                 local okR, rVal = pcall(lg.GetMyRank)
-                if okR and type(rVal) == "number" then
-                    MW.LeagueRank = rVal
+                if okR then
+                    local rNum = type(rVal) == "number" and rVal
+                        or (type(rVal) == "table" and (tonumber(rVal.Rank) or tonumber(rVal.Place) or tonumber(rVal.Position)))
+                    if rNum then MW.LeagueRank = rNum end
                 end
             end
         end
