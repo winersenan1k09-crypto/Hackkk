@@ -20,7 +20,7 @@
 local DK2_BUILD = {
     name = "Duckky",
     version = "1.0.21",
-    revision = "w44",
+    revision = "w45",
     modules = 7,
 }
 local DK2_DEFAULTS = {
@@ -2004,7 +2004,7 @@ local MS_PATCH_METHODS = {
     DecorFx = { "Placed", "ChipChanged" },
     UpgradeFeel = { "OnFeel", "OnMaxed", "MaxedSelf" },
     SaleMoments = { "Breath", "Release" },
-    ChaseFx = { "Slab", "Away", "Neon", "Firework", "Debris", "Pillar", "Light" },
+    ChaseFx = { "Slab", "Away", "Firework", "Debris", "Pillar", "Light" },
     RainbowClimb = { "Start", "Update" },
     PartyLooks = { "OnJoin" },
     PartyCrowd = { "OnJoin" },
@@ -4953,18 +4953,27 @@ local function ReadBooth(plot)
 end
 
 local function ReadLockMap()
+    local src = nil
     local ms = DK2.Mod("MysteryStoreCmds")
     if ms and type(ms.Instance) == "function" then
         local ok, inst = pcall(ms.Instance)
         if ok and inst then
             local okV, tbl = Call1(inst, "GetSavedValue", "BoxLocks")
-            if okV and type(tbl) == "table" then return tbl end
+            if okV and type(tbl) == "table" then src = tbl end
         end
     end
-    local save = DK2.SaveGet(false)
-    local vars = save and save.InstanceVars and save.InstanceVars[SQ.INSTANCE_ID]
-    if type(vars) == "table" and type(vars.BoxLocks) == "table" then return vars.BoxLocks end
-    return nil
+    if not src then
+        local save = DK2.SaveGet(false)
+        local vars = save and save.InstanceVars and save.InstanceVars[SQ.INSTANCE_ID]
+        if type(vars) == "table" and type(vars.BoxLocks) == "table" then src = vars.BoxLocks end
+    end
+    local out = DK2.Buf("sq_locks")
+    if type(src) == "table" then
+        for k, v in pairs(src) do
+            out[k] = v
+        end
+    end
+    return out
 end
 
 local function IsTierLocked(lockMap, tier)
