@@ -20,7 +20,7 @@
 local DK2_BUILD = {
     name = "DuckkyRank",
     version = "2.0.0",
-    revision = "r4",
+    revision = "r5",
     modules = 8,
 }
 local DK2_DEFAULTS = {
@@ -2849,6 +2849,7 @@ local FL_COMET = 512
 local FL_LUCKY = 1024
 local FL_PINATA = 2048
 local FL_JAR = 4096
+local FL_EVENT_NONCHEST = bbor(FL_COMET, FL_LUCKY, FL_PINATA, FL_JAR)
 
 -- Quest-demand bitmask written by 05_rank_quests (W.QuestWantMask)
 local QW_CHEST = 1
@@ -2881,6 +2882,10 @@ local UPGRADE_PRIORITY = {
 
 local W = {
     InitDone = false,
+    FL_COMET = FL_COMET,
+    FL_LUCKY = FL_LUCKY,
+    FL_PINATA = FL_PINATA,
+    FL_JAR = FL_JAR,
     ZonesById = {},
     ZonesByNum = {},
     MaxZoneNum = 0,
@@ -4763,7 +4768,7 @@ end
 local function SpecialMatchesQuest(flags, qMask)
     if qMask == 0 or not btest(flags, FL_SPECIAL) then return false end
     if btest(flags, FL_SUP_CHEST) and btest(qMask, QW_SUP_CHEST) then return true end
-    if btest(flags, FL_CHEST) and btest(qMask, QW_CHEST) then return true end
+    if btest(flags, FL_CHEST) and not btest(flags, FL_SUP_CHEST) and not btest(flags, FL_EVENT_NONCHEST) and btest(qMask, QW_CHEST) then return true end
     if btest(flags, FL_COMET) and btest(qMask, QW_COMET) then return true end
     if btest(flags, FL_LUCKY) and btest(qMask, QW_LUCKY) then return true end
     if btest(flags, FL_PINATA) and btest(qMask, QW_PINATA) then return true end
@@ -4784,8 +4789,9 @@ local function ScoreFlags(flags, bId, d2, hpRatio, mode, wantSub)
         return 1200 - dPen
     elseif mode == "chest" then
         if btest(flags, FL_SUP_CHEST) and btest(qMask, QW_SUP_CHEST) then return 24000 - dPen end
-        if btest(flags, FL_CHEST) then return 20000 - dPen end
-        if wantSpec then return 18000 - dPen end
+        if wantSpec then return 22500 - dPen end
+        if btest(flags, FL_CHEST) and not btest(flags, FL_EVENT_NONCHEST) then return 19500 - dPen end
+        if btest(flags, FL_DIAMOND) and btest(qMask, QW_DIAMOND) then return 12000 - dPen end
         if btest(flags, FL_SMALL) then return 6000 - dPen end
         if btest(flags, bbor(FL_MEDIUM, FL_PRESENT)) then return 4000 - dPen end
         return 1200 - dPen
@@ -5525,6 +5531,32 @@ end
 
 DK2.RegisterStep("Fast", "rank_world_fast", W.StepFast, nil, CanStepWorldFast)
 DK2.RegisterStep("Medium", "rank_world_med", W.StepMedium, nil, CanStepWorldMedium)
+
+function W.HasLiveQuestChest(wantSuperior)
+    local n = W.TargetCount or 0
+    local ord, tFlags = W.TargetOrder, W.TargetFlags
+    if not ord or not tFlags or n <= 0 then return false end
+    for i = 1, n do
+        local fl = tFlags[ord[i]] or 0
+        if wantSuperior then
+            if btest(fl, FL_SUP_CHEST) then return true end
+        elseif btest(fl, FL_CHEST) and not btest(fl, FL_SUP_CHEST) and not btest(fl, FL_EVENT_NONCHEST) then
+            return true
+        end
+    end
+    return false
+end
+
+function W.HasLiveQuestEvent(evBit)
+    if not evBit or evBit <= 0 then return false end
+    local n = W.TargetCount or 0
+    local ord, tFlags = W.TargetOrder, W.TargetFlags
+    if not ord or not tFlags or n <= 0 then return false end
+    for i = 1, n do
+        if btest(tFlags[ord[i]] or 0, evBit) then return true end
+    end
+    return false
+end
 
 local function OnWorldTeardown()
     if W.HoverStubbed then
@@ -7271,7 +7303,7 @@ end
 
 local function EnchantSlotScore(id, tier, sameCnt, weights, encDir)
     local effTn = EnchantEffectiveTier(id, tier, encDir)
-    local dupPen = IsSingleTierEnchant(id, encDir) and 52 or 28
+    local dupPen = IsSingleTierEnchant(id, encDir) and 92 or 28
     return ((id and weights[id]) or 0) + effTn * 14 - mmax(0, sameCnt) * dupPen
 end
 
@@ -7762,6 +7794,7 @@ local function StepDaycare(now)
                     end
                 end
             end
+            ReleaseMachineBusy()
         else
             C.DaycareNextAt = now + 120
         end
@@ -7814,6 +7847,7 @@ local function StepDailyAndWheelAndPerks(now)
                         local last = tonumber(tsMap[id]) or 0
                         if (nowSec - last) >= cd and EnsureMachineAccess(idStr, nil, false) then
                             local okR, resR = Net.Invoke("DailyRewards_Redeem", id)
+                            ReleaseMachineBusy()
                             if okR and resR ~= false then
                                 DK2.MarkDirty()
                                 worked = true
@@ -7855,6 +7889,7 @@ local function StepDailyAndWheelAndPerks(now)
                 if type(save) == "table" and save.UnlockedZones and save.UnlockedZones[wheelZone] then
                     if EnsureMachineAccess("SpinnyWheel", wheelZone, false) then
                         local okS, resS = Net.Invoke("Spinny Wheel: Request Spin", wheelId)
+                        ReleaseMachineBusy()
                         if okS and resS ~= false then
                             DK2.MarkDirty()
                             worked = true
@@ -8318,6 +8353,7 @@ local Q = {
     OrbMonStartCount = 0,
     KillMonStartCount = 0,
     KillRateLow = false,
+    KillLowHoldUntil = 0,
     FarmBackoff = 0,
     BackoffRetryAt = 0,
     LastMaxZoneNum = 0,
@@ -8822,6 +8858,8 @@ local function ScorePrimaryGoal(g, ctx)
     local now = ctx.now
     local eggCooling = now < (Q.EggFailUntil or 0)
     local spFail = C.SpawnFailUntil or EMPTY_RO
+    local bestZoneReady = (W.TargetZoneId == nil or W.TargetZoneId == ctx.bestZoneId)
+    local hasLiveEv = W.HasLiveQuestEvent
 
     if t == GOAL.EGG or t == GOAL.PET then
         if not eggCooling and ctx.cheapPrice > 0 and ctx.cheapBal >= ctx.cheapPrice then
@@ -8831,50 +8869,74 @@ local function ScorePrimaryGoal(g, ctx)
     end
 
     if t == GOAL.COIN_JAR or t == GOAL.BEST_COIN_JAR then
-        if HasActiveRandomEventInZone("CoinJar", "jar", ctx.bestZoneId, now) or (HasMiscItemAny(COIN_JAR_ITEMS) and now >= (spFail["CoinJar"] or 0)) then
+        if HasActiveRandomEventInZone("CoinJar", "jar", ctx.bestZoneId, now)
+            or (bestZoneReady and hasLiveEv and W.FL_JAR and hasLiveEv(W.FL_JAR))
+            or (HasMiscItemAny(COIN_JAR_ITEMS) and now >= (spFail["CoinJar"] or 0))
+        then
             return gateBoost + 1220 + 80 * stars, "spawn_coinjar", nil
         end
         return 10, "skip", nil
     elseif t == GOAL.RANDOM_COIN_JAR then
         local ez = FindRandomEventZoneInWorld("CoinJar", ctx.save, ctx.maxWorld, now)
         if ez then return gateBoost + 1260 + 80 * stars, "hop_event", ez end
-        if HasMiscItemAny(COIN_JAR_ITEMS) and now >= (spFail["CoinJar"] or 0) then
+        if HasActiveRandomEventInZone("CoinJar", "jar", ctx.bestZoneId, now)
+            or (bestZoneReady and hasLiveEv and W.FL_JAR and hasLiveEv(W.FL_JAR))
+            or (HasMiscItemAny(COIN_JAR_ITEMS) and now >= (spFail["CoinJar"] or 0))
+        then
             return gateBoost + 1200 + 80 * stars, "spawn_coinjar", nil
         end
         return 10, "skip", nil
     elseif t == GOAL.COMET or t == GOAL.BEST_COMET then
-        if HasActiveRandomEventInZone("Comet", "comet", ctx.bestZoneId, now) or (HasMiscItemAny(COMET_ITEMS) and now >= (spFail["Comet"] or 0)) then
+        if HasActiveRandomEventInZone("Comet", "comet", ctx.bestZoneId, now)
+            or (bestZoneReady and hasLiveEv and W.FL_COMET and hasLiveEv(W.FL_COMET))
+            or (HasMiscItemAny(COMET_ITEMS) and now >= (spFail["Comet"] or 0))
+        then
             return gateBoost + 1220 + 80 * stars, "spawn_comet", nil
         end
         return 10, "skip", nil
     elseif t == GOAL.RANDOM_COMET then
         local ez = FindRandomEventZoneInWorld("Comet", ctx.save, ctx.maxWorld, now)
         if ez then return gateBoost + 1260 + 80 * stars, "hop_event", ez end
-        if HasMiscItemAny(COMET_ITEMS) and now >= (spFail["Comet"] or 0) then
+        if HasActiveRandomEventInZone("Comet", "comet", ctx.bestZoneId, now)
+            or (bestZoneReady and hasLiveEv and W.FL_COMET and hasLiveEv(W.FL_COMET))
+            or (HasMiscItemAny(COMET_ITEMS) and now >= (spFail["Comet"] or 0))
+        then
             return gateBoost + 1200 + 80 * stars, "spawn_comet", nil
         end
         return 10, "skip", nil
     elseif t == GOAL.PINATA or t == GOAL.BEST_PINATA then
-        if HasActiveRandomEventInZone("Pinata", "pinata", ctx.bestZoneId, now) or (HasMiscItemAny(PINATA_ITEMS) and now >= (spFail["Pinata"] or 0)) then
+        if HasActiveRandomEventInZone("Pinata", "pinata", ctx.bestZoneId, now)
+            or (bestZoneReady and hasLiveEv and W.FL_PINATA and hasLiveEv(W.FL_PINATA))
+            or (HasMiscItemAny(PINATA_ITEMS) and now >= (spFail["Pinata"] or 0))
+        then
             return gateBoost + 1210 + 80 * stars, "spawn_pinata", nil
         end
         return 10, "skip", nil
     elseif t == GOAL.RANDOM_PINATA then
         local ez = FindRandomEventZoneInWorld("Pinata", ctx.save, ctx.maxWorld, now)
         if ez then return gateBoost + 1250 + 80 * stars, "hop_event", ez end
-        if HasMiscItemAny(PINATA_ITEMS) and now >= (spFail["Pinata"] or 0) then
+        if HasActiveRandomEventInZone("Pinata", "pinata", ctx.bestZoneId, now)
+            or (bestZoneReady and hasLiveEv and W.FL_PINATA and hasLiveEv(W.FL_PINATA))
+            or (HasMiscItemAny(PINATA_ITEMS) and now >= (spFail["Pinata"] or 0))
+        then
             return gateBoost + 1190 + 80 * stars, "spawn_pinata", nil
         end
         return 10, "skip", nil
     elseif t == GOAL.LUCKYBLOCK or t == GOAL.BEST_LUCKYBLOCK or t == GOAL.BLACK_LUCKY_BLOCK then
-        if HasActiveRandomEventInZone("LuckyBlock", "lucky", ctx.bestZoneId, now) or (HasMiscItemAny(LUCKY_ITEMS) and now >= (spFail["LuckyBlock"] or 0)) then
+        if HasActiveRandomEventInZone("LuckyBlock", "lucky", ctx.bestZoneId, now)
+            or (bestZoneReady and hasLiveEv and W.FL_LUCKY and hasLiveEv(W.FL_LUCKY))
+            or (HasMiscItemAny(LUCKY_ITEMS) and now >= (spFail["LuckyBlock"] or 0))
+        then
             return gateBoost + 1210 + 80 * stars, "spawn_luckyblock", nil
         end
         return 10, "skip", nil
     elseif t == GOAL.RANDOM_LUCKYBLOCK then
         local ez = FindRandomEventZoneInWorld("LuckyBlock", ctx.save, ctx.maxWorld, now)
         if ez then return gateBoost + 1250 + 80 * stars, "hop_event", ez end
-        if HasMiscItemAny(LUCKY_ITEMS) and now >= (spFail["LuckyBlock"] or 0) then
+        if HasActiveRandomEventInZone("LuckyBlock", "lucky", ctx.bestZoneId, now)
+            or (bestZoneReady and hasLiveEv and W.FL_LUCKY and hasLiveEv(W.FL_LUCKY))
+            or (HasMiscItemAny(LUCKY_ITEMS) and now >= (spFail["LuckyBlock"] or 0))
+        then
             return gateBoost + 1190 + 80 * stars, "spawn_luckyblock", nil
         end
         return 10, "skip", nil
@@ -8940,9 +9002,19 @@ local function ScorePrimaryGoal(g, ctx)
     elseif t == GOAL.DIAMOND_BREAKABLE then
         return gateBoost + 630 + 35 * stars - mmin(mfloor(rem / 10), 80), "farm_diamond_breakable", nil
     elseif t == GOAL.BEST_MINI_CHEST or t == GOAL.BEST_SUPERIOR_MINI_CHEST then
-        return gateBoost + 520 + 35 * stars - mmin(rem * 8, 80), "farm_best_chest", nil
+        local isSup = (t == GOAL.BEST_SUPERIOR_MINI_CHEST)
+        local hasChest = bestZoneReady and (type(W.HasLiveQuestChest) == "function") and W.HasLiveQuestChest(isSup) or false
+        if hasChest then
+            return gateBoost + 1140 + 60 * stars - mmin(rem * 8, 80), "farm_best_chest", nil
+        end
+        return gateBoost + 340 + 25 * stars - mmin(rem * 8, 80), "farm_best_chest", nil
     elseif t == GOAL.MINI_CHEST or t == GOAL.RANDOM_MINI_CHEST or t == GOAL.SUPERIOR_MINI_CHEST or t == GOAL.RANDOM_SUPERIOR_MINI_CHEST then
-        return gateBoost + 500 + 35 * stars - mmin(rem * 8, 80), "farm_any_chest", nil
+        local isSup = (t == GOAL.SUPERIOR_MINI_CHEST or t == GOAL.RANDOM_SUPERIOR_MINI_CHEST)
+        local hasChest = (type(W.HasLiveQuestChest) == "function") and W.HasLiveQuestChest(isSup) or false
+        if hasChest then
+            return gateBoost + 1100 + 60 * stars - mmin(rem * 8, 80), "farm_any_chest", nil
+        end
+        return gateBoost + 320 + 25 * stars - mmin(rem * 8, 80), "farm_any_chest", nil
     elseif t == GOAL.CURRENCY or t == GOAL.ZONE or t == GOAL.SPECIFIC_ZONE or t == GOAL.COLLECT_LOOTBAG or t == GOAL.OBTAIN_CURRENCY then
         return gateBoost + 640 + 40 * stars, "farm_value", nil
     end
@@ -9088,6 +9160,7 @@ end
 local function SetKillRateLow(isLow)
     local low = (isLow == true)
     Q.KillRateLow = low
+    if not low then Q.KillLowHoldUntil = 0 end
     if type(W) == "table" then
         W.FocusLowKillRate = low
     end
@@ -9117,6 +9190,7 @@ local function UpdateKillThroughput(zoneId, allowBackoff, now)
     local isLow = (deltaOrbs < minOrbs) or lowByKills
     if isLow then
         SetKillRateLow(true)
+        Q.KillLowHoldUntil = now + 45
         -- Only step back zones when breakables actually exist; avoid zone backoff during 0-target/stream stalls.
         if allowBackoff and Config.AutoAdaptiveZone ~= false and targetN > 0 and deltaOrbs < minOrbs then
             local nextBack = mmin(18, (Q.FarmBackoff or 0) + 3)
@@ -9128,7 +9202,9 @@ local function UpdateKillThroughput(zoneId, allowBackoff, now)
                     tostring(zoneId), deltaOrbs, deltaKills, nextBack)
             end
         end
-    elseif (inSpecial or targetN < 4 or deltaKills >= 24) and deltaOrbs >= minOrbs then
+    elseif deltaOrbs >= minOrbs and ((not inSpecial and targetN >= 4 and deltaKills >= 24)
+        or ((inSpecial or targetN < 4) and now >= (Q.KillLowHoldUntil or 0)))
+    then
         SetKillRateLow(false)
     end
 end
@@ -9177,7 +9253,16 @@ local function CheckPowerHatch(maxEggNum, maxEggId, maxEggPrice, eggBal, maxHatc
     return false
 end
 
-local function ResolveLoadoutSynergy(bestAction, _goalsList, _gCount, maxEggPrice)
+local function HasQuestChestLive(bestAction, bestGoal, farmZoneId, bestZoneId)
+    if bestAction ~= "farm_best_chest" and bestAction ~= "farm_any_chest" then return false end
+    if bestAction == "farm_best_chest" and bestZoneId and farmZoneId ~= bestZoneId then return false end
+    if W.TargetZoneId ~= nil and farmZoneId and W.TargetZoneId ~= farmZoneId then return false end
+    local wantSup = (bestGoal ~= nil) and (bestGoal.Type == GOAL.BEST_SUPERIOR_MINI_CHEST
+        or bestGoal.Type == GOAL.SUPERIOR_MINI_CHEST or bestGoal.Type == GOAL.RANDOM_SUPERIOR_MINI_CHEST)
+    return (type(W.HasLiveQuestChest) == "function") and W.HasLiveQuestChest(wantSup) or false
+end
+
+local function ResolveLoadoutSynergy(bestAction, maxEggPrice, hasLiveChest)
     C.WantLuckPotion = false
     W.CoinsReserve = 0
     if bestAction == "farm_coin_for_egg" then
@@ -9185,14 +9270,17 @@ local function ResolveLoadoutSynergy(bestAction, _goalsList, _gCount, maxEggPric
         if maxEggPrice > 0 then W.CoinsReserve = maxEggPrice * mmin(3, maxH) end
         C.WantEnchantRole = "coin"
         C.WantFlagId = "Coins Flag"
-    elseif bestAction == "farm_coin_breakable" or bestAction == "farm_value" then
+    elseif bestAction == "farm_coin_breakable" then
         C.WantEnchantRole = "coin"
+        C.WantFlagId = "Coins Flag"
+    elseif bestAction == "farm_value" then
+        C.WantEnchantRole = (Q.KillRateLow == true) and "farm_dps" or "coin"
         C.WantFlagId = "Coins Flag"
     elseif bestAction == "farm_diamond_breakable" then
         C.WantEnchantRole = (Q.KillRateLow == true) and "farm_dps" or "diamond"
         C.WantFlagId = "Diamonds Flag"
     elseif bestAction == "farm_best_chest" or bestAction == "farm_any_chest" then
-        C.WantEnchantRole = "chest"
+        C.WantEnchantRole = hasLiveChest and "chest" or ((Q.KillRateLow == true) and "farm_dps" or "farm")
         C.WantFlagId = "Hasty Flag"
     else
         C.WantEnchantRole = (Q.KillRateLow == true) and "farm_dps" or "farm"
@@ -9428,7 +9516,8 @@ function Q.Step()
                 or bestAction == "farm_value")
             farmZoneId = ResolveFarmZone(save, maxZ, allowBackoff, now)
             DK2.Stats.Phase = "Farming:" .. tostring(farmZoneId)
-            ResolveLoadoutSynergy(bestAction, goalsList, gCount, maxEggPrice)
+            local hasLiveChest = HasQuestChestLive(bestAction, bestGoal, farmZoneId, bestZoneId)
+            ResolveLoadoutSynergy(bestAction, maxEggPrice, hasLiveChest)
 
             W.TargetZoneId = farmZoneId
             W.BreakableTypeWant = nil
@@ -9441,7 +9530,7 @@ function Q.Step()
                 W.Mode = "coin"
                 W.BreakableTypeWant = "Coin"
             elseif bestAction == "farm_best_chest" or bestAction == "farm_any_chest" then
-                W.Mode = "chest"
+                W.Mode = hasLiveChest and "chest" or "weak"
             elseif bestAction == "farm_diamond_breakable" then
                 W.Mode = "diamond"
             elseif bestAction == "farm_weak_breakable" or bestAction == "farm_best_weak" then
