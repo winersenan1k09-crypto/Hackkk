@@ -2955,6 +2955,8 @@ local W = {
     LeaveInstCooldownAt = 0,
     LastMapRestoreAt = 0,
     LastVoidRescueAt = 0,
+    ZonePosCache = {},
+    FocusLowKillRate = false,
     NextProgAt = 0,
     NextHoverAt = 0,
     HoverStubbed = false,
@@ -3352,19 +3354,9 @@ local function FindZoneFolder(zoneId)
     return nil
 end
 
-local function FindBreakZonePart(zoneId)
-    local zf = FindZoneFolder(zoneId)
-    if not zf then return nil, nil end
-    local inter = zf:FindFirstChild("INTERACT")
-    local bz = inter and inter:FindFirstChild("BREAK_ZONES")
-    local part = bz and bz:FindFirstChildWhichIsA("BasePart", true) or nil
-    if part then return part, zf end
-    return nil, zf
-end
+local FindZoneBreakablesCenter
 
-local function FindZoneTeleportPos(zoneId)
-    local part, zf = FindBreakZonePart(zoneId)
-    if part then return part.Position, part.CFrame end
+local function FindZonePadPos(zf)
     if not zf then return nil, nil end
     local pers = zf:FindFirstChild("PERSISTENT")
     local tp = pers and pers:FindFirstChild("Teleport") or zf:FindFirstChild("Teleport", true)
@@ -3373,6 +3365,84 @@ local function FindZoneTeleportPos(zoneId)
         return cf.Position, cf
     end
     return nil, nil
+end
+
+local function IsRestrictedZonePart(part, bzRoot)
+    local cur = part
+    while cur and cur ~= bzRoot do
+        local up = string.upper(cur.Name or "")
+        if string.find(up, "VIP", 1, true) or string.find(up, "BOSS", 1, true) then
+            return true
+        end
+        cur = cur.Parent
+    end
+    return false
+end
+
+local function GetSafeZoneCacheCf(zoneId, zd)
+    local cf = W.ZonePosCache and W.ZonePosCache[zoneId]
+    if not cf then return nil end
+    if not zd or W.GetZoneWorldNumber(zd) ~= W.CurrentPlaceWorld() then return nil end
+    return cf
+end
+
+local function FindBreakZonePart(zoneId)
+    local zf = FindZoneFolder(zoneId)
+    if not zf then return nil, nil end
+    local inter = zf:FindFirstChild("INTERACT")
+    local bz = inter and inter:FindFirstChild("BREAK_ZONES")
+    if not bz then return nil, zf end
+    local nodes = (type(bz.GetDescendants) == "function") and bz:GetDescendants()
+        or ((type(bz.GetChildren) == "function") and bz:GetChildren() or nil)
+    if type(nodes) ~= "table" then
+        local part = (type(bz.FindFirstChildWhichIsA) == "function") and bz:FindFirstChildWhichIsA("BasePart", true) or nil
+        if part then W.ZonePosCache[zoneId] = part.CFrame end
+        return part, zf
+    end
+    local candidates = {}
+    local allParts = {}
+    for _, ch in ipairs(nodes) do
+        if ch:IsA("BasePart") then
+            allParts[#allParts + 1] = ch
+            if not IsRestrictedZonePart(ch, bz) then
+                candidates[#candidates + 1] = ch
+            end
+        end
+    end
+    local pool = (#candidates > 0) and candidates or allParts
+    local best = pool[1]
+    if not best then
+        best = bz:FindFirstChildWhichIsA("BasePart", true)
+        if best then W.ZonePosCache[zoneId] = best.CFrame end
+        return best, zf
+    end
+    if #pool > 1 then
+        -- Multi-part zones (e.g. 200 | Void Spawn) list distant VIP/BOSS rooms first; pick nearest to spawn pad or breakables.
+        local refPos = FindZonePadPos(zf)
+        if not refPos and type(FindZoneBreakablesCenter) == "function" then
+            refPos = FindZoneBreakablesCenter(zoneId)
+        end
+        if refPos then
+            local bestD2 = math.huge
+            for _, p in ipairs(pool) do
+                local dx = p.Position.X - refPos.X
+                local dz = p.Position.Z - refPos.Z
+                local d2 = dx * dx + dz * dz
+                if d2 < bestD2 then
+                    bestD2 = d2
+                    best = p
+                end
+            end
+        end
+    end
+    W.ZonePosCache[zoneId] = best.CFrame
+    return best, zf
+end
+
+local function FindZoneTeleportPos(zoneId)
+    local part, zf = FindBreakZonePart(zoneId)
+    if part then return part.Position, part.CFrame end
+    return FindZonePadPos(zf)
 end
 
 function W.EnsureWorldForZone(zd)
@@ -3412,7 +3482,7 @@ function W.GetActiveInstanceId()
     return nil
 end
 
-local function FindZoneBreakablesCenter(zoneId)
+FindZoneBreakablesCenter = function(zoneId)
     if type(zoneId) ~= "string" or zoneId == "" then return nil end
     local brF = DK2.Things("Breakables")
     if not brF then return nil end
@@ -3582,10 +3652,11 @@ function W.GoZone(zoneId)
 
     local curZ = W.CurrentZoneId()
     local hrp = DK2.HRP()
-    local bzPart = FindBreakZonePart(zoneId)
-    local tpPos = FindZoneTeleportPos(zoneId)
+    local bzPart, zf = FindBreakZonePart(zoneId)
+    local tpPos = (bzPart and bzPart.Position) or FindZonePadPos(zf)
     local brCenter = (not bzPart and not tpPos) and FindZoneBreakablesCenter(zoneId) or nil
-    local anchorPos = (bzPart and bzPart.Position) or tpPos or brCenter
+    local cachedCf = (not bzPart and not tpPos and not brCenter) and GetSafeZoneCacheCf(zoneId, zd) or nil
+    local anchorPos = (bzPart and bzPart.Position) or tpPos or brCenter or (cachedCf and cachedCf.Position) or nil
     -- Require <= 18 studs from bzPart center when IsInDottedBox() is false (teleport pads sit ~54 studs away outside zone box!)
     local atBreakCenter = (bzPart ~= nil and hrp ~= nil
         and DK2.HorizontalDist(hrp.Position, bzPart.Position) <= 18
@@ -3612,10 +3683,11 @@ function W.GoZone(zoneId)
             Net.Invoke("Teleports_RequestTeleport", zoneId)
             task.wait(0.26)
             curZ = W.CurrentZoneId()
-            bzPart = FindBreakZonePart(zoneId)
-            tpPos = tpPos or FindZoneTeleportPos(zoneId)
+            bzPart, zf = FindBreakZonePart(zoneId)
+            tpPos = tpPos or (bzPart and bzPart.Position) or FindZonePadPos(zf)
             brCenter = (not bzPart and not tpPos) and FindZoneBreakablesCenter(zoneId) or brCenter
-            anchorPos = (bzPart and bzPart.Position) or tpPos or brCenter
+            cachedCf = (not bzPart and not tpPos and not brCenter) and GetSafeZoneCacheCf(zoneId, zd) or cachedCf
+            anchorPos = (bzPart and bzPart.Position) or tpPos or brCenter or (cachedCf and cachedCf.Position) or nil
         end
     end
 
@@ -3626,6 +3698,8 @@ function W.GoZone(zoneId)
         DK2.SafeTeleport(CFrame.new(tpPos.X, tpPos.Y + 4, tpPos.Z), 0.14, false)
     elseif brCenter then
         DK2.SafeTeleport(CFrame.new(brCenter.X, brCenter.Y + 3, brCenter.Z), 0.12, false)
+    elseif cachedCf then
+        DK2.SafeTeleport(CFrame.new(cachedCf.Position.X, cachedCf.Position.Y + 3.5, cachedCf.Position.Z), 0.12, false)
     elseif type(DK2.EnsureUnanchored) == "function" then
         DK2.EnsureUnanchored()
     end
@@ -4857,7 +4931,7 @@ local function SyncPetTarget(pet, model)
     pet.AIHold = "DK2"
 end
 
-local function PickSlotForPet(petIdx, euid, n, focusAll, maxPer, capFirst)
+local function PickSlotForPet(petIdx, euid, n, focusAll, maxPer, capFirst, focusCut)
     local tOrder, tUids = W.TargetOrder, W.TargetUids
     local firstSlot = tOrder[1]
     if not firstSlot then return nil end
@@ -4870,8 +4944,17 @@ local function PickSlotForPet(petIdx, euid, n, focusAll, maxPer, capFirst)
     local stickyUid = (euid ~= "") and W.Sticky[euid] or nil
     if stickyUid then
         local sj = W.TargetIdx[stickyUid]
-        if sj and aliveMap[sj] and (engaged[stickyUid] or 0) < maxPer then
+        local sEng = engaged[stickyUid] or 0
+        if sj and aliveMap[sj] and sEng < maxPer and (not focusCut or sj <= focusCut or sEng > 0) then
             return sj
+        end
+    end
+    if focusCut and maxPer > 1 then
+        for k = 1, n do
+            local j = tOrder[k]
+            if aliveMap[j] and (engaged[tUids[j]] or 0) < maxPer then
+                return j
+            end
         end
     end
     local bestLoad, bestSlot = math.huge, nil
@@ -4911,14 +4994,19 @@ local function DispatchPetsBatch(pets, petCount, n, bfMod)
         or (mode == "chest" and firstScore >= 19000)
     local capFirst = (not focusAll and firstScore >= 20000 and n > 2) and mmax(4, mceil(petCount / 2)) or nil
     local maxPer
+    local preDropSpecial = (mode == "special" and not btest(tFlags[firstSlot], FL_SPECIAL))
     if mode == "diamond" and firstScore >= 19000 then
         maxPer = mmax(6, mceil(petCount / 3))
+    elseif preDropSpecial then
+        maxPer = W.FocusLowKillRate and mmax(12, mceil(petCount / 2)) or mmax(6, mceil(petCount / 4))
     elseif mode == "weak" or mode == "coin" or mode == "diamond" then
-        maxPer = 1
+        maxPer = W.FocusLowKillRate and mmax(10, mceil(petCount / 4)) or 1
     else
         maxPer = mceil(petCount / n)
     end
     if maxPer * n < petCount then maxPer = mceil(petCount / n) end
+    local focusCut = (not focusAll and maxPer > 1 and (W.FocusLowKillRate == true or preDropSpecial))
+        and mmax(1, mceil(petCount / maxPer)) or nil
 
     local latch, steer, join = DK2.Buf("rk_latch"), DK2.Buf("rk_steer"), DK2.Buf("rk_join")
     local anyLatch, anyJoin, now = false, false, clock()
@@ -4926,7 +5014,7 @@ local function DispatchPetsBatch(pets, petCount, n, bfMod)
     for i = 1, petCount do
         local pet = pets[i]
         local euid = (type(pet.euid) == "string") and pet.euid or tostring(pet.euid or "")
-        local slot = PickSlotForPet(i, euid, n, focusAll, maxPer, capFirst)
+        local slot = PickSlotForPet(i, euid, n, focusAll, maxPer, capFirst, focusCut)
         if not slot then continue end
         local uid = tUids[slot]
         W.Engaged[uid] = (W.Engaged[uid] or 0) + 1
@@ -5438,6 +5526,8 @@ local function OnWorldTeardown()
     W.LeaveInstCooldownAt = 0
     W.LastMapRestoreAt = 0
     W.LastVoidRescueAt = 0
+    tclear(W.ZonePosCache)
+    W.FocusLowKillRate = false
     W.LastEquipLogSig = ""
     W.LastEquipLogAt = 0
 end
@@ -8668,6 +8758,7 @@ local function ResolveFarmZone(save, maxZ, allowBackoff, now)
     if now >= (Q.BackoffRetryAt or 0) then
         Q.FarmBackoff = 0
         Q.KillRateLow = false
+        if type(W) == "table" then W.FocusLowKillRate = false end
         return bestZoneId
     end
     local maxNum = (maxZ and tonumber(maxZ.ZoneNumber)) or 1
@@ -8685,6 +8776,14 @@ local function ResolveFarmZone(save, maxZ, allowBackoff, now)
     return bestZoneId
 end
 
+local function SetKillRateLow(isLow)
+    local low = (isLow == true)
+    Q.KillRateLow = low
+    if type(W) == "table" then
+        W.FocusLowKillRate = low
+    end
+end
+
 local function UpdateKillThroughput(zoneId, allowBackoff, now)
     local orbsNow = tonumber(DK2.Stats and DK2.Stats.OrbsCollected) or 0
     if Q.OrbMonZone ~= zoneId or Q.OrbMonAt == 0 then
@@ -8699,9 +8798,10 @@ local function UpdateKillThroughput(zoneId, allowBackoff, now)
     Q.OrbMonStartCount = orbsNow
 
     local minOrbs = (Q.LastMaxZoneNum >= 100) and 45 or 25
-    if (W.TargetCount or 0) > 0 and deltaOrbs < minOrbs then
-        Q.KillRateLow = true
-        if allowBackoff and Config.AutoAdaptiveZone ~= false then
+    if deltaOrbs < minOrbs then
+        SetKillRateLow(true)
+        -- Only step back zones when breakables actually exist; avoid zone backoff during 0-target/stream stalls.
+        if allowBackoff and Config.AutoAdaptiveZone ~= false and (W.TargetCount or 0) > 0 then
             local nextBack = mmin(18, (Q.FarmBackoff or 0) + 3)
             if nextBack ~= Q.FarmBackoff then
                 Q.FarmBackoff = nextBack
@@ -8711,16 +8811,18 @@ local function UpdateKillThroughput(zoneId, allowBackoff, now)
             end
         end
     else
-        Q.KillRateLow = false
+        SetKillRateLow(false)
     end
 end
 
 local function CheckPowerHatch(maxEggNum, maxEggId, maxEggPrice, eggBal, maxHatch, now)
     if Config.AutoPowerHatch == false or maxEggNum < 4 or maxEggPrice <= 0 then return false end
     if now < (Q.PowerHatchCooldownAt or 0) or now < (Q.EggFailUntil or 0) then return false end
+    local maxEq = (type(DK2.MaxEquippedPets) == "function" and DK2.MaxEquippedPets()) or 18
     local bestOwned = (type(W.CountEggPetsOwned) == "function") and W.CountEggPetsOwned(maxEggNum) or 999
-    local lowTeam = (maxEggNum > Q.PowerEggNum) or (bestOwned < mmin(DK2.MaxEquippedPets(), 18))
-    local needPower = (Q.KillRateLow == true and eggBal >= maxEggPrice)
+    local wantOwned = (eggBal >= maxEggPrice * mmin(maxHatch, 16)) and mmin(maxEq, 36) or mmin(maxEq, 24)
+    local lowTeam = (maxEggNum > Q.PowerEggNum) or (bestOwned < wantOwned)
+    local needPower = (Q.KillRateLow == true and ((bestOwned < maxEq) or (maxEggNum > Q.PowerEggNum)) and eggBal >= maxEggPrice)
         or (lowTeam and eggBal >= maxEggPrice * mmin(maxHatch, 4))
     if not needPower then return false end
 
@@ -8732,7 +8834,7 @@ local function CheckPowerHatch(maxEggNum, maxEggId, maxEggPrice, eggBal, maxHatc
         W.HatchUntil = now + 0.7
         Q.PowerEggNum = maxEggNum
         Q.FarmBackoff = 0
-        Q.KillRateLow = false
+        SetKillRateLow(false)
         Q.OrbMonZone = nil
         DK2.SaveGet(true)
         local pc = DK2.Mod("PetCmds")
@@ -8874,7 +8976,7 @@ function Q.Step()
     if maxZoneNum ~= Q.LastMaxZoneNum then
         Q.LastMaxZoneNum = maxZoneNum
         Q.FarmBackoff = 0
-        Q.KillRateLow = false
+        SetKillRateLow(false)
         Q.OrbMonZone = nil
         Q.ZoneGateCheckedAt = -1e9
         Q.IndexEggAt = -1e9
@@ -9055,6 +9157,7 @@ local function OnQuestsTeardown()
     Q.ZoneGateCheckedAt = -1e9
     Q.IndexEggAt = -1e9
     Q.IndexEggCache = nil
+    SetKillRateLow(false)
 end
 
 DK2.RegisterStep("Medium", "rank_quests", Q.Step, nil, CanStepQuests)
