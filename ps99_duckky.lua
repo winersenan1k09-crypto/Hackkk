@@ -20,7 +20,7 @@
 local DK2_BUILD = {
     name = "Duckky",
     version = "1.0.21",
-    revision = "w46",
+    revision = "w47",
     modules = 7,
 }
 local DK2_DEFAULTS = {
@@ -1165,6 +1165,7 @@ local VISUAL_LOOP_MARKERS = {
     "Scripts.GUIs.Teleport Map V2",
     "Scripts.Game.Hoverboard Manager",
     "Scripts.Game.Rebirth Shrine",
+    "Scripts.Game.Misc.Rebirth VFX",
     "Scripts.Game.Infinity Egg",
     "Scripts.Game.Upgrades Frontend 2",
     "Scripts.Game.EventUpgrades Frontend",
@@ -3418,7 +3419,7 @@ local function FinishPlotInvoke(name, key, ok, res, err)
         Net.ReportOk(key)
         return true, res
     end
-    if ok and res == false and (name == "BX_Recall" or name == "GM_Crank") then
+    if ok and res == false and (name == "BX_Recall" or name == "GM_Crank" or name == "BX_Hold") then
         if err == nil then
             Net.ReportOk(key)
             return false, nil
@@ -3429,8 +3430,8 @@ local function FinishPlotInvoke(name, key, ok, res, err)
                 or string.find(es, "customer", 1, true) or string.find(es, "unknown", 1, true)
                 or string.find(es, "empty", 1, true) or string.find(es, "fast", 1, true)
                 or string.find(es, "cooldown", 1, true) or string.find(es, "rainbow", 1, true)
-                or string.find(es, "far", 1, true) or string.find(es, "debounce", 1, true)
-                or string.find(es, "busy", 1, true)
+                or string.find(es, "far", 1, true) or string.find(es, "closer", 1, true)
+                or string.find(es, "debounce", 1, true) or string.find(es, "busy", 1, true)
             then
                 Net.ReportOk(key)
                 return false, err
@@ -4982,7 +4983,6 @@ local function IsTierLocked(lockMap, tier)
     if tier <= 1 then return false end
     local key = TIER_KEYS[tier] or tostring(tier)
     local v = lockMap and lockMap[key]
-    if v == nil then return tier >= 2 and tier <= 8 and DK2.IsBxhGoal() end
     return v == true
 end
 
@@ -5094,11 +5094,19 @@ local function StepLocks(plot, lockMap)
     local demand = SQ.Demand
     local nextPrice = (SQ.Level < SQ.MAX_LEVEL) and NextLevelPrice(SQ.Level + 1) or nil
     local earlyRamp = isBxh and SQ.Level <= 4 and nextPrice ~= nil and SQ.Coins < nextPrice
-    for tier = 2, SQ.BOX_COUNT do
+    local hasSpareT9 = isBxh and (SQ.Booth.tier[9] or 0) >= 1 and (SQ.BoxTotals[9] or 0) >= 1
+    local hasShelfRoom = isBxh and ((SQ.Booth.free or 0) >= 1 or (SQ.Booth.tier[1] or 0) >= 1)
+    local fastRecheck = false
+    for tier = SQ.BOX_COUNT, 2, -1 do
         local wantLock = stockTiers[tier] == false
         if isBxh then
             if tier == 9 then
                 wantLock = false
+            elseif hasSpareT9 and hasShelfRoom and tier >= 6 and tier <= 8
+                and (SQ.Booth.tier[tier] or 0) == 0 and (SQ.BoxTotals[tier] or 0) >= 1
+            then
+                wantLock = false
+                fastRecheck = true
             elseif tier >= 4 then
                 wantLock = true
             elseif earlyRamp and tier == 2 then
@@ -5117,10 +5125,17 @@ local function StepLocks(plot, lockMap)
                 end
                 DK2.Log("INFO", "%s box tier %d%s.", wantLock and "Locked" or "Unlocked", tier,
                     (earlyRamp and tier == 2 and not wantLock) and " (coin ramp)" or "")
+                SQ.Timers.Locks = now + 0.45
+                return lockMap
             else
                 DK2.LogThrottled("sq_lock_" .. tier, 60, "WARN", "Box tier %d lock change failed: %s", tier, tostring(err))
+                SQ.Timers.Locks = now + 0.8
+                return lockMap
             end
         end
+    end
+    if fastRecheck then
+        SQ.Timers.Locks = now + 1.5
     end
     return lockMap
 end
@@ -6833,7 +6848,7 @@ function SQ.StepGumball(plot, plotModel, now)
     local targetPos = pad.Position + UP_OFFSET
     SQ.GumballPos = targetPos
     local hrp = DK2.HRP()
-    if hrp and (hrp.Position - targetPos).Magnitude > 10 then
+    if hrp and (hrp.Position - targetPos).Magnitude > 7 then
         SQ.GumballMoveUntil = now + 4.5
         return true
     end
@@ -6841,7 +6856,7 @@ function SQ.StepGumball(plot, plotModel, now)
     local ok, err = PlotInvoke1(plot, "GM_Crank", cnt)
     if ok then
         local rem = tokens - cnt
-        SQ.GumballMoveUntil = (rem >= 1) and (now + 2.5) or 0
+        SQ.GumballMoveUntil = (rem >= 1) and (now + 3.0) or 0
         SQ.NextGumballAt = now + (rem >= 1 and 0.65 or 2.0)
         DK2.MarkDirty()
         DK2.Log("INFO", "Cranked Gumball Machine x%d (%d tokens left).", cnt, rem)
