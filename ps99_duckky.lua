@@ -20,7 +20,7 @@
 local DK2_BUILD = {
     name = "Duckky",
     version = "1.0.21",
-    revision = "w48",
+    revision = "w49",
     modules = 7,
 }
 local DK2_DEFAULTS = {
@@ -5177,7 +5177,7 @@ local function ApplyBxhStockSchedule(totals, booth, lockMap, needsShelf, hasOrde
         return
     end
     local boothEmpty = booth.occupied <= 3 and ((totals[1] or 0) >= 1 or hasBox9Ready or (totals[9] or 0) > 0)
-    local hasSurplusFloor = (not t1MergePending) and ((booth.tier[9] or 0) == 0) and (booth.free >= 4)
+    local hasSurplusFloor = (not t1MergePending) and (booth.free >= 4)
         and (booth.occupied < math.min(6, booth.maxSlots - 2))
         and ((totals[1] or 0) >= 1 or ((totals[2] or 0) >= 1 and not IsTierLocked(lockMap, 2)))
     local boothStarved = boothEmpty or (needsShelf and booth.occupied <= 5)
@@ -5185,7 +5185,7 @@ local function ApplyBxhStockSchedule(totals, booth, lockMap, needsShelf, hasOrde
         return
     end
     local urgentDemand = needsShelf or hasOrderNeed or hasBox9Ready or hasSurplusFloor or (booth.occupied <= 2) or forced
-    local hasPassiveLow = (not t1MergePending) and ((booth.tier[9] or 0) == 0)
+    local hasPassiveLow = (not t1MergePending)
         and booth.occupied <= 3 and now >= (SQ.NextPassiveStockAt or 0)
     if not (urgentDemand or hasPassiveLow) then
         return
