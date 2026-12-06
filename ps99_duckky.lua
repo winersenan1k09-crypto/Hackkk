@@ -4543,9 +4543,17 @@ local function BelongsToStore(model, attrs, bzCf, bzSize)
     local rbPart = SQ.RainbowPart or 0
     if Config.SquishyRainbowFarm ~= false and rbPart >= 1 then
         if SQ.RainbowEndOpen and Config.SquishyEndZoneFarm ~= false then
-            local bId = tostring((type(attrs) == "table" and (attrs.BreakableID or attrs.id)) or model:GetAttribute("BreakableID") or "")
-            if areaId == "MysteryStoreRainbowEnd" or bId == "Vault (Mystery Store)" then
+            if areaId == "MysteryStoreRainbowEnd" then
                 return true, nil
+            end
+            if areaId == "" and SQ.RainbowPos ~= nil then
+                local bId = tostring((type(attrs) == "table" and (attrs.BreakableID or attrs.id)) or model:GetAttribute("BreakableID") or "")
+                if bId == "Vault (Mystery Store)" then
+                    local pos = model:GetPivot().Position
+                    if DK2.HorizontalDist(pos, SQ.RainbowPos) <= 95 then
+                        return true, pos
+                    end
+                end
             end
         elseif rbPart <= 10 then
             local bId = tostring((type(attrs) == "table" and (attrs.BreakableID or attrs.id)) or model:GetAttribute("BreakableID") or "")
