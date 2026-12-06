@@ -20,7 +20,7 @@
 local DK2_BUILD = {
     name = "Duckky",
     version = "1.0.21",
-    revision = "w51",
+    revision = "w52",
     modules = 7,
 }
 local DK2_DEFAULTS = {
@@ -4284,6 +4284,7 @@ end
 local function MarkBreakablesDirty()
     if not DK2.IsAlive() then return end
     SQ.BreakablesDirty = true
+    SQ.PetDeadNextAt = 0
 end
 
 local function EnsureBreakableHook()
@@ -4317,12 +4318,14 @@ end
 
 local function ScoreBreakable(bId, isSpecial, dist)
     local low = LowerId(bId)
-    local bonus = 1000
     if string.find(low, "rainbow chest", 1, true) then
-        bonus = 25000
+        return 25000 - dist * 0.15
     elseif SQ.RainbowEndOpen and string.find(low, "vault", 1, true) then
-        bonus = 18000
-    elseif isSpecial
+        -- Equal deterministic score lets ByScoreDesc pick shared Vault UIDs across siblings for >=2% MinShare co-op.
+        return 18000
+    end
+    local bonus = 1000
+    if isSpecial
         or string.find(low, "vault", 1, true)
         or string.find(low, "safe", 1, true)
         or string.find(low, "chest", 1, true)
@@ -4454,6 +4457,12 @@ local function CheckTargetBounds(model, attrs, inStore, bzCf, bzSize, myPos, rad
     return d2 <= radiusSq, pos, d2
 end
 
+local function IsHeavyBreakable(cls, bId)
+    if cls ~= "Normal" then return true end
+    local low = LowerId(bId)
+    return string.find(low, "vault", 1, true) ~= nil or string.find(low, "safe", 1, true) ~= nil
+end
+
 local function RefreshTargets(inStore, bzCf, bzSize)
     local hrp = DK2.HRP()
     local myPos = hrp and hrp.Position
@@ -4476,7 +4485,7 @@ local function RefreshTargets(inStore, bzCf, bzSize)
                 if keep then
                     local cls = tostring(data.class or m:GetAttribute("BreakableClass") or "Normal")
                     local bId = tostring(data.breakableId or data.id or m:GetAttribute("BreakableID") or cls)
-                    n = PushTarget(n, uid, m, bId, cls ~= "Normal", myPos, pos, d2)
+                    n = PushTarget(n, uid, m, bId, IsHeavyBreakable(cls, bId), myPos, pos, d2)
                 end
             end
         end
@@ -4489,7 +4498,7 @@ local function RefreshTargets(inStore, bzCf, bzSize)
                     if keep then
                         local cls = tostring(child:GetAttribute("BreakableClass") or "Normal")
                         local bId = tostring(child:GetAttribute("BreakableID") or cls)
-                        n = PushTarget(n, child.Name, child, bId, cls ~= "Normal", myPos, pos, d2)
+                        n = PushTarget(n, child.Name, child, bId, IsHeavyBreakable(cls, bId), myPos, pos, d2)
                     end
                 end
             end
@@ -4525,16 +4534,17 @@ end
 --------------------------------------------------------------------------------
 -- Pet dispatch: SW_Latch / SW_Steer / Breakables_JoinPetBulk (reused payloads)
 --------------------------------------------------------------------------------
-local function TargetAlive(e)
-    if e == nil then return false end
-    local m = e.model
-    if m == nil then return false end
+local function ModelInTrash(m)
+    if m == nil then return true end
     local p = m.Parent
-    if p == nil then return false end
-    if p == SQ.BreakHookFolder then return true end
+    if p == nil then return true end
+    if p == SQ.BreakHookFolder then return false end
     local gp = p.Parent
-    if gp ~= nil and gp.Name == "trash" then return false end
-    return p.Name ~= "trash"
+    return p.Name == "trash" or (gp ~= nil and gp.Name == "trash")
+end
+
+local function TargetAlive(e)
+    return e ~= nil and not ModelInTrash(e.model)
 end
 
 local function ReadPetTarget(pet)
@@ -4571,7 +4581,7 @@ local function PickPetTargetEntry(petCount, petIdx, euid, n, focusAll, chestSpli
     local aliveMap = SQ.TargetAliveMap
     if stickyUid then
         local sj = SQ.TargetIdx[stickyUid]
-        if sj and aliveMap[sj] then
+        if sj and sj <= n and aliveMap[sj] then
             local capJ = (sj == 1 and chestSplit) and chestCap or maxPer
             if (engaged[stickyUid] or 0) < capJ then
                 return targets[sj]
@@ -4654,12 +4664,14 @@ local function DispatchPets()
     end
 
     local first = targets[1]
-    local bxhSplit = DK2.IsBxhGoal() and n > 1
+    local endZoneMode = SQ.RainbowEndOpen == true
+    local effN = endZoneMode and mmin(n, mmax(1, mfloor(tonumber(Config.SquishyEndZoneMaxTargets) or 3))) or n
+    local bxhSplit = (not endZoneMode) and DK2.IsBxhGoal() and effN > 1
     local chestCap = bxhSplit and mmax(1, mfloor(tonumber(Config.SquishyBxhMaxPetsPerChest) or 6)) or petCount
-    if bxhSplit and n <= 3 then chestCap = mmax(chestCap, mceil(petCount / mmax(1, n))) end
-    local focusAll = (first ~= nil and aliveMap[1] == true) and (n == 1 or (first.isChest and (not bxhSplit or petCount <= chestCap)))
-    local chestSplit = (not focusAll) and bxhSplit and (first ~= nil and aliveMap[1] == true) and first.isChest
-    local maxPer = chestSplit and mmax(1, mceil((petCount - chestCap) / mmax(1, n - 1))) or mmax(1, mceil(petCount / n))
+    if bxhSplit and effN <= 3 then chestCap = mmax(chestCap, mceil(petCount / mmax(1, effN))) end
+    local focusAll = (first ~= nil and aliveMap[1] == true) and (effN == 1 or ((not endZoneMode) and first.isChest and (not bxhSplit or petCount <= chestCap)))
+    local chestSplit = (not endZoneMode) and (not focusAll) and bxhSplit and (first ~= nil and aliveMap[1] == true) and first.isChest
+    local maxPer = chestSplit and mmax(1, mceil((petCount - chestCap) / mmax(1, effN - 1))) or mmax(1, mceil(petCount / effN))
 
     local latch, steer, join = DK2.Buf("dk2_latch"), DK2.Buf("dk2_steer"), DK2.Buf("dk2_join")
     local anyLatch, anyJoin, now = false, false, clock()
@@ -4667,7 +4679,7 @@ local function DispatchPets()
     for i = 1, petCount do
         local pet = pets[i]
         local euid = (type(pet.euid) == "string") and pet.euid or tostring(pet.euid or "")
-        local entry = PickPetTargetEntry(petCount, i, euid, n, focusAll, chestSplit, chestCap, maxPer)
+        local entry = PickPetTargetEntry(petCount, i, euid, effN, focusAll, chestSplit, chestCap, maxPer)
         if not entry then continue end
         local entryUid = entry.uid
         SQ.Engaged[entryUid] = (SQ.Engaged[entryUid] or 0) + 1
@@ -4871,7 +4883,7 @@ local function TapTarget(hrpPos)
     local hx, hz = hrpPos.X, hrpPos.Z
     local batch = SQ.TapBatch
     local batchN = 0
-    if active and active.isChest then
+    if active and active.isChest and not SQ.RainbowEndOpen then
         local am = active.model
         if am ~= nil and am.Parent ~= nil then
             local dx, dz = hx - active.px, hz - active.pz
@@ -4887,15 +4899,16 @@ local function TapTarget(hrpPos)
     end
     local n = SQ.TargetCount
     if n == 0 then return CommitTapBatch(ufn, batch, batchN) end
+    local tapN = SQ.RainbowEndOpen and mmin(n, mmax(1, mfloor(tonumber(Config.SquishyEndZoneMaxTargets) or 3))) or n
     local tUids, tModels, tPx, tPz = SQ.TargetUids, SQ.TargetModels, SQ.TargetPx, SQ.TargetPz
-    local start = (SQ.TapIdx % n) + 1
-    local maxQuota = burst and mmin(6, n) or 1
+    local start = (SQ.TapIdx % tapN) + 1
+    local maxQuota = burst and mmin(6, tapN) or 1
     local extraQuota = (tappedUid ~= nil and burst) and mmax(0, maxQuota - 1) or maxQuota
     if extraQuota > 0 then
         local passes = (start > 1) and 2 or 1
         for pass = 1, passes do
             local lo = (pass == 1) and start or 1
-            local hi = (pass == 1) and n or (start - 1)
+            local hi = (pass == 1) and tapN or (start - 1)
             for idx = lo, hi do
                 local uid = tUids[idx]
                 local em = tModels[idx]
@@ -6752,7 +6765,7 @@ local function ScanDeadPetTargets(pets)
             local fnG = pet.GetTarget
             if type(fnG) ~= "function" then return true end
             local cur = fnG(pet)
-            if cur == nil or cur.Parent == nil then
+            if cur == nil or ModelInTrash(cur) then
                 return true
             end
         end
@@ -6762,7 +6775,7 @@ end
 
 local function HasDeadPetTarget(now)
     if now < (SQ.PetDeadNextAt or 0) then return false end
-    SQ.PetDeadNextAt = now + 0.25
+    SQ.PetDeadNextAt = now + 0.06
     local pets = SQ.PetBuf
     if #pets == 0 then return false end
     local ok, hit = pcall(ScanDeadPetTargets, pets)
@@ -6781,13 +6794,18 @@ function SQ.StepFast()
     local farm = Config.AutoFarm ~= false
     if SQ.InStore and SQ.Plot and farm then
         EnsureBreakableHook()
-        local needRefresh = SQ.BreakablesDirty or not TargetAlive(SQ.ActiveTarget) or HasDeadPetTarget(now)
+        local deadCheck = HasDeadPetTarget(now)
+        local needRefresh = SQ.BreakablesDirty or not TargetAlive(SQ.ActiveTarget) or deadCheck
         if needRefresh and (now - SQ.FastTargetAt) >= 0.03 then
             SQ.FastTargetAt = now
             SQ.BreakablesDirty = false
             RefreshTargets(true, SQ.LastBzCf, SQ.LastBzSize)
             SQ.LastDispatchAt = now
-            worked = DispatchPets() or worked
+            local dispatched = DispatchPets()
+            if deadCheck and not dispatched then
+                SQ.PetDeadNextAt = now + 0.25
+            end
+            worked = dispatched or worked
         end
     end
     if Config.AutoTap ~= false and farm and SQ.TargetCount > 0 then
@@ -7326,6 +7344,7 @@ local CC = {
     EnchantsNextAt = 0,
     EnchantsRev = -1,
     EnchantFailUntil = {},
+    EnchantMasteryLvl = -1,
     LockedMaxSlots = nil,
     LockedSlotsUntil = 0,
     CustomWeights = nil,
@@ -8178,7 +8197,24 @@ local function UnequipEnchantSlot(encCmds, slotKey, uid)
     return true
 end
 
-local function FindBestEnchant(inv, weights, eqUids, eqCounts, now, ignoreId)
+local function CurrentEnchantMastery()
+    local mc = DK2.Mod("MasteryCmds")
+    if mc and type(mc.GetLevel) == "function" then
+        local ok, lvl = DK2.CallAsGame1(mc.GetLevel, "Enchants")
+        if ok and type(lvl) == "number" then return mfloor(lvl) end
+    end
+    return 0
+end
+
+local function CanUseEnchantTier(mc, tier)
+    if mc and type(mc.CanUseEnchant) == "function" then
+        local ok, allowed = DK2.CallAsGame1(mc.CanUseEnchant, tier)
+        if ok and allowed ~= nil then return allowed == true end
+    end
+    return true
+end
+
+local function FindBestEnchant(inv, weights, eqUids, eqCounts, now, ignoreId, mc)
     local bestUid, bestScore, bestId, bestTier = nil, -1, nil, 1
     for uid, data in pairs(inv) do
         local uStr = tostring(uid)
@@ -8188,9 +8224,11 @@ local function FindBestEnchant(inv, weights, eqUids, eqCounts, now, ignoreId)
             local usedSame = (eqCounts[data.id] or 0) - ((ignoreId == data.id) and 1 or 0)
             if avail >= 1 and baseW and usedSame < 3 then
                 local tier = math.max(1, math.floor(tonumber(data.tn or data.tier or 1) or 1))
-                local sc = baseW + tier * 10 - usedSame * 28
-                if sc > bestScore then
-                    bestUid, bestScore, bestId, bestTier = uStr, sc, data.id, tier
+                if CanUseEnchantTier(mc, tier) then
+                    local sc = baseW + tier * 10 - usedSame * 28
+                    if sc > bestScore then
+                        bestUid, bestScore, bestId, bestTier = uStr, sc, data.id, tier
+                    end
                 end
             end
         end
@@ -8246,14 +8284,14 @@ local function ScanEquippedEnchants(inv, weights, eqMap, eqUids, eqCounts)
     return cnt, wUid, wId, wSlot, wScore
 end
 
-local function TryUpgradeWeakestEnchant(encCmds, inv, weights, eqUids, eqCounts, weakUid, weakId, weakSlot, weakScore, now)
-    local bestUid, bestScore, bestId, bestTier = FindBestEnchant(inv, weights, eqUids, eqCounts, now, weakId)
+local function TryUpgradeWeakestEnchant(encCmds, inv, weights, eqUids, eqCounts, weakUid, weakId, weakSlot, weakScore, now, mc)
+    local bestUid, bestScore, bestId, bestTier = FindBestEnchant(inv, weights, eqUids, eqCounts, now, weakId, mc)
     if not bestUid or bestUid == weakUid or bestScore < (weakScore + 8) then
         return false
     end
     local swapped = false
     if UnequipEnchantSlot(encCmds, weakSlot, weakUid) and EquipEnchantUid(encCmds, bestUid) then
-        task.wait(0.25)
+        task.wait(0.35)
         local swappedSave = DK2.SaveGet(true)
         local eqAfter = swappedSave and type(swappedSave.EquippedEnchants) == "table" and swappedSave.EquippedEnchants or nil
         local newVal = eqAfter and eqAfter[tostring(weakSlot)] or nil
@@ -8263,18 +8301,19 @@ local function TryUpgradeWeakestEnchant(encCmds, inv, weights, eqUids, eqCounts,
         end
     end
     if not swapped then
-        CC.EnchantFailUntil[bestUid] = now + 180
-        CC.EnchantFailUntil[weakUid] = now + 180
+        local tNow = clock()
+        CC.EnchantFailUntil[bestUid] = tNow + 180
+        CC.EnchantFailUntil[weakUid] = tNow + 180
     end
     return swapped
 end
 
 local EMPTY_RO_ENCHANTS = table.freeze({})
 
-local function FillEmptyEnchantSlots(encCmds, inv, weights, eqUids, eqCounts, occupied, maxSlots, now)
+local function FillEmptyEnchantSlots(encCmds, inv, weights, eqUids, eqCounts, occupied, maxSlots, now, mc)
     local triedEquip = false
     while occupied < maxSlots and DK2.IsRunning() do
-        local bestUid, _, bestId, bestTier = FindBestEnchant(inv, weights, eqUids, eqCounts, now, nil)
+        local bestUid, _, bestId, bestTier = FindBestEnchant(inv, weights, eqUids, eqCounts, now, nil, mc)
         if not bestUid then break end
         if EquipEnchantUid(encCmds, bestUid) then
             triedEquip = true
@@ -8282,32 +8321,33 @@ local function FillEmptyEnchantSlots(encCmds, inv, weights, eqUids, eqCounts, oc
             eqUids[bestUid] = (eqUids[bestUid] or 0) + 1
             eqCounts[bestId] = (eqCounts[bestId] or 0) + 1
             DK2.Log("INFO", "Equipped Enchant [%s Tier %d].", tostring(bestId), bestTier)
-            if occupied < maxSlots then task.wait(0.08) end
+            if occupied < maxSlots then task.wait(0.12) end
         else
-            CC.EnchantFailUntil[bestUid] = now + 60
+            CC.EnchantFailUntil[bestUid] = clock() + 60
             break
         end
     end
     return occupied, triedEquip
 end
 
-local function VerifyEnchantSlotsPostEquip(inv, weights, eqUids, eqCounts, occupied, maxSlots, prevOccupied, now)
-    task.wait(0.20)
+local function VerifyEnchantSlotsPostEquip(inv, weights, eqUids, eqCounts, occupied, maxSlots, prevOccupied)
+    task.wait(0.45)
+    local tNow = clock()
     local fresh = DK2.SaveGet(true)
     local eqNow = fresh and type(fresh.EquippedEnchants) == "table" and fresh.EquippedEnchants or nil
     if not eqNow then
-        return false, nil, nil, nil, 0, occupied, maxSlots, (occupied > prevOccupied)
+        return false, nil, nil, nil, 0, occupied, maxSlots, (occupied > prevOccupied), tNow
     end
     local actualCnt, weakUid, weakId, weakSlot, weakScore = ScanEquippedEnchants(inv, weights, eqNow, eqUids, eqCounts)
     if actualCnt < occupied then
         -- Extra enchant slots reported by GetMaxEquipped are rank-locked; cap and fall through to swap.
         CC.LockedMaxSlots = math.max(1, actualCnt)
-        CC.LockedSlotsUntil = now + 180
+        CC.LockedSlotsUntil = tNow + 180
         DK2.LogThrottled("ench_slotcap", 120, "INFO", "Enchant slots capped at %d/%d (remaining locked); upgrading active slots.",
             actualCnt, maxSlots)
     end
-    maxSlots = math.min(maxSlots, (now < CC.LockedSlotsUntil and CC.LockedMaxSlots) or maxSlots)
-    return true, weakUid, weakId, weakSlot, weakScore, actualCnt, maxSlots, (actualCnt > prevOccupied)
+    maxSlots = math.min(maxSlots, (tNow < CC.LockedSlotsUntil and CC.LockedMaxSlots) or maxSlots)
+    return true, weakUid, weakId, weakSlot, weakScore, actualCnt, maxSlots, (actualCnt > prevOccupied), tNow
 end
 
 function CC.StepEnchants()
@@ -8331,6 +8371,14 @@ function CC.StepEnchants()
     end
 
     local maxSlots = ResolveMaxEnchantSlots(encCmds, now)
+    local mc = DK2.Mod("MasteryCmds")
+    local mstLvl = CurrentEnchantMastery()
+    if CC.EnchantMasteryLvl >= 0 and mstLvl > CC.EnchantMasteryLvl then
+        table.clear(CC.EnchantFailUntil)
+        CC.LockedMaxSlots = nil
+        CC.LockedSlotsUntil = 0
+    end
+    CC.EnchantMasteryLvl = mstLvl
     local weights, allowSwap = ResolveEnchantWeights()
     local eqUids = DK2.Buf("dk2_equids")
     local eqCounts = DK2.Buf("dk2_eqcnts")
@@ -8340,12 +8388,13 @@ function CC.StepEnchants()
     local prevOccupied = occupied
 
     local triedEquip
-    occupied, triedEquip = FillEmptyEnchantSlots(encCmds, inv, weights, eqUids, eqCounts, occupied, maxSlots, now)
+    occupied, triedEquip = FillEmptyEnchantSlots(encCmds, inv, weights, eqUids, eqCounts, occupied, maxSlots, now, mc)
     local changed = triedEquip
 
     if triedEquip then
-        local hasFresh, fWeakUid, fWeakId, fWeakSlot, fWeakScore, actualCnt, effMax, didGain =
-            VerifyEnchantSlotsPostEquip(inv, weights, eqUids, eqCounts, occupied, maxSlots, prevOccupied, now)
+        local hasFresh, fWeakUid, fWeakId, fWeakSlot, fWeakScore, actualCnt, effMax, didGain, tNow =
+            VerifyEnchantSlotsPostEquip(inv, weights, eqUids, eqCounts, occupied, maxSlots, prevOccupied)
+        now = tNow
         if hasFresh then
             weakUid, weakId, weakSlot, weakScore = fWeakUid, fWeakId, fWeakSlot, fWeakScore
             occupied, maxSlots, changed = actualCnt, effMax, didGain
@@ -8353,7 +8402,8 @@ function CC.StepEnchants()
     end
 
     if not changed and allowSwap and occupied >= maxSlots and weakUid and weakSlot ~= nil then
-        changed = TryUpgradeWeakestEnchant(encCmds, inv, weights, eqUids, eqCounts, weakUid, weakId, weakSlot, weakScore, now)
+        changed = TryUpgradeWeakestEnchant(encCmds, inv, weights, eqUids, eqCounts, weakUid, weakId, weakSlot, weakScore, now, mc)
+        now = clock()
     end
 
     CC.EnchantsNextAt = now + (changed and 15 or 90)
@@ -8865,6 +8915,10 @@ DK2.OnTeardown(function()
     CC.GiftsDone = false
     CC.GiftsLastPlaytime = -1
     CC.RankDoneSig = ""
+    table.clear(CC.EnchantFailUntil)
+    CC.EnchantMasteryLvl = -1
+    CC.LockedMaxSlots = nil
+    CC.LockedSlotsUntil = 0
     SyncEggOpeningFrontend(false)
 end)
 end
