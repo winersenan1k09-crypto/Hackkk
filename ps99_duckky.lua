@@ -20,7 +20,7 @@
 local DK2_BUILD = {
     name = "Duckky",
     version = "1.0.21",
-    revision = "w53",
+    revision = "w54",
     modules = 7,
 }
 local DK2_DEFAULTS = {
@@ -58,6 +58,8 @@ local DK2_DEFAULTS = {
     AutoCollectLootbags = true,
     EquipBestIntervalSec = 25,
     AutoEquipBestOnlyInStore = true,
+    HideOtherPlots = true,
+    HideCustomers = true,
     AutoEvent = true,
     SquishyGoal = "bxh",
     SquishyMaxLevel = 8,
@@ -78,7 +80,7 @@ local DK2_DEFAULTS = {
     SquishyAutoCombine = true,
     SquishyBox5Target = 99,
     SquishyKeepPerTier = {
-        6,
+        12,
         0,
         0,
         0,
@@ -782,7 +784,7 @@ local function NormalizeSquishyTrading(cfg, userKeys)
         if st.AutoCombine.Enable ~= nil then cfg.SquishyAutoCombine = st.AutoCombine.Enable == true end
         local boxes = st.AutoCombine.Boxes
         if type(boxes) == "table" then
-            local keep = DeepCopy(type(cfg.SquishyKeepPerTier) == "table" and cfg.SquishyKeepPerTier or { 6, 0, 0, 0, 0, 0, 0, 0 })
+            local keep = DeepCopy(type(cfg.SquishyKeepPerTier) == "table" and cfg.SquishyKeepPerTier or { 12, 0, 0, 0, 0, 0, 0, 0 })
             for tier = 1, 8 do
                 local rule = boxes["MysteryStore Box " .. tier]
                 if rule == true then
@@ -876,7 +878,7 @@ local function NormalizeConfig(cfg, userKeys)
 
     if cfg.SquishyGoal == "bxh" then
         if not userKeys.SquishyBox5Target then cfg.SquishyBox5Target = cfg.SquishyBxhBox5Cap end
-        if not userKeys.SquishyKeepPerTier then cfg.SquishyKeepPerTier = { 6, 0, 0, buf4, 0, 0, 0, 0 } end
+        if not userKeys.SquishyKeepPerTier then cfg.SquishyKeepPerTier = { 12, 0, 0, buf4, 0, 0, 0, 0 } end
         if not userKeys.SquishyStockTiers then cfg.SquishyStockTiers = { true, false, false, false, false, false, false, false, true } end
         if not userKeys.SquishyProtectRareBoxes then cfg.SquishyProtectRareBoxes = false end
         if cfg.SquishyUseCocktailInBxh == true and not userKeys.Potions and type(cfg.Potions) == "table" then
@@ -1023,6 +1025,8 @@ local CPU = {
     Stripping = false,
     StripQueue = {},
     StripQueued = setmetatable({}, { __mode = "k" }),
+    DimQueue = {},
+    DimQueued = setmetatable({}, { __mode = "k" }),
     StripDestroyed = 0,
     ZombieSoundsPurged = false,
     Applied3d = nil,
@@ -1784,15 +1788,121 @@ local function DestroyStripItem(inst)
     end
 end
 
-local LEAF_SCAN_FOLDERS = { "PetsHidden", "Plots", "CustomEggs", "InfinityEggs", "RenderedEggs" }
+local LEAF_SCAN_FOLDERS = { "PetsHidden", "CustomEggs", "InfinityEggs", "RenderedEggs" }
+
+local function HideDimPart(p)
+    p.LocalTransparencyModifier = 1
+    p.CastShadow = false
+end
+
+local function DimVisualItem(inst)
+    if not inst or not inst.Parent then return end
+    if inst:IsA("BasePart") then
+        if inst.LocalTransparencyModifier ~= 1 or inst.CastShadow ~= false then
+            pcall(HideDimPart, inst)
+        end
+    elseif inst:IsA("BillboardGui") or inst:IsA("SurfaceGui") then
+        if inst.Enabled ~= false then
+            pcall(DisableEffect, inst)
+        end
+    end
+end
+
+local function EnqueueDim(dimQueue, inst)
+    if inst and not CPU.DimQueued[inst] then
+        CPU.DimQueued[inst] = true
+        dimQueue[#dimQueue + 1] = inst
+    end
+end
+
+local function QueueDimAndVfx(queue, dimQueue, root, dimVisuals)
+    if not root then return end
+    local okD, desc = pcall(root.GetDescendants, root)
+    if not okD or type(desc) ~= "table" then return end
+    for i = 1, #desc do
+        local d = desc[i]
+        if d then
+            local cn = d.ClassName
+            if cn and LEAF_VFX_CLASSES[cn] then
+                if not (cn == "Highlight" and d.Parent and d.Parent.Name == "RenderedEggs") then
+                    EnqueueStrip(queue, d)
+                end
+            elseif dimVisuals then
+                if d:IsA("BasePart") then
+                    if d.LocalTransparencyModifier ~= 1 or d.CastShadow ~= false then
+                        EnqueueDim(dimQueue, d)
+                    end
+                elseif d:IsA("BillboardGui") or d:IsA("SurfaceGui") then
+                    if d.Enabled ~= false then
+                        EnqueueDim(dimQueue, d)
+                    end
+                end
+            end
+        end
+    end
+end
+
+local function IsOwnPlot(plotModel, myPlot, myPlotId, lpUserId)
+    if not plotModel then return false end
+    if plotModel == myPlot then return true end
+    if myPlot and type(myPlot.IsDescendantOf) == "function" then
+        local okD, isDesc = pcall(myPlot.IsDescendantOf, myPlot, plotModel)
+        if okD and isDesc == true then return true end
+    end
+    if myPlotId and tostring(plotModel.Name) == myPlotId then return true end
+    if lpUserId ~= "" then
+        local okO, own = pcall(plotModel.GetAttribute, plotModel, "Owner")
+        if okO and tostring(own or "") == lpUserId then return true end
+        local okU, ownUid = pcall(plotModel.GetAttribute, plotModel, "OwnerUserId")
+        if okU and tostring(ownUid or "") == lpUserId then return true end
+    end
+    return false
+end
+
+local function ScanPlots(things, queue, dimQueue)
+    local plots = things and things:FindFirstChild("Plots")
+    if not plots then return end
+    local sq = DK2.Squishy
+    local myPlot = sq and sq.PlotModel or nil
+    if Config.HideOtherPlots == false or Config.CPUSaver == false or not myPlot then
+        QueueLeafVfx(queue, plots, false)
+        return
+    end
+    local myPlotId = nil
+    if sq and sq.Plot then
+        local rawId = sq.Plot.Id
+        if rawId == nil and type(sq.Plot.GetId) == "function" then
+            local okId, gid = pcall(sq.Plot.GetId, sq.Plot)
+            if okId then rawId = gid end
+        end
+        if rawId ~= nil then myPlotId = tostring(rawId) end
+    end
+    local lpUserId = DK2.LP and tostring(DK2.LP.UserId or "") or ""
+    local okP, list = pcall(plots.GetChildren, plots)
+    if not okP or type(list) ~= "table" then return end
+    for i = 1, #list do
+        local plotModel = list[i]
+        if plotModel then
+            local own = IsOwnPlot(plotModel, myPlot, myPlotId, lpUserId)
+            QueueDimAndVfx(queue, dimQueue, plotModel, not own)
+        end
+    end
+end
 
 local function RunStripPass()
     local queue = CPU.StripQueue
-    table.clear(queue)
+    local dimQueue = CPU.DimQueue
+    tclear(queue)
+    tclear(dimQueue)
+    tclear(CPU.StripQueued)
+    tclear(CPU.DimQueued)
     local ws = Svc.Workspace
     if not ws then return end
     QueueChildren(queue, ws, IsClutter)
     QueueChildren(queue, ws:FindFirstChild("__DEBRIS"), IsDebrisDisposable)
+    if Config.HideCustomers ~= false and Config.CPUSaver ~= false then
+        QueueDimAndVfx(queue, dimQueue, ws:FindFirstChild("__MysteryStoreCustomers"), true)
+    end
     local things = (DK2.Things and DK2.Things()) or ws:FindFirstChild("__THINGS")
     if things then
         for i = 1, #THINGS_STATIC do
@@ -1801,6 +1911,7 @@ local function RunStripPass()
         for i = 1, #LEAF_SCAN_FOLDERS do
             QueueLeafVfx(queue, things:FindFirstChild(LEAF_SCAN_FOLDERS[i]), false)
         end
+        ScanPlots(things, queue, dimQueue)
         local instCont = things:FindFirstChild("__INSTANCE_CONTAINER")
         local activeInst = instCont and instCont:FindFirstChild("Active")
         local msModel = activeInst and activeInst:FindFirstChild("MysteryStore")
@@ -1850,8 +1961,21 @@ local function RunStripPass()
             sliceStart = clock()
         end
     end
+    for i = 1, #dimQueue do
+        if not DK2.IsAlive() then break end
+        DimVisualItem(dimQueue[i])
+        dimQueue[i] = false
+        ops = ops + 1
+        if ops >= chunk or (clock() - sliceStart) >= budgetSec then
+            ops = 0
+            task.wait()
+            sliceStart = clock()
+        end
+    end
     tclear(queue)
+    tclear(dimQueue)
     tclear(CPU.StripQueued)
+    tclear(CPU.DimQueued)
 end
 CPU.RunStripPass = RunStripPass
 
@@ -2261,7 +2385,10 @@ DK2.OnTeardown(function(reason)
     CPU.LastLoopInStore = nil
     tclear(CPU.StoreDisabledLoops)
     tclear(CPU.CheckedStoreLoopFns)
+    tclear(CPU.StripQueue)
     tclear(CPU.StripQueued)
+    tclear(CPU.DimQueue)
+    tclear(CPU.DimQueued)
     tclear(CPU.MutedRemotes)
     tclear(CPU.ExtraMutes)
     tclear(CPU.UnboundRender)
@@ -5034,7 +5161,7 @@ local function ReadBooth(plot)
     end
     local tiers = booth.tier
     local prevMask, pBit = 0, 1
-    for t = 4, SQ.BOX_COUNT do
+    for t = 3, SQ.BOX_COUNT do
         if (tiers[t] or 0) > 0 then prevMask = prevMask + pBit end
         pBit = pBit * 2
     end
@@ -5058,7 +5185,7 @@ local function ReadBooth(plot)
         end
     end
     local nextMask, nBit = 0, 1
-    for t = 4, SQ.BOX_COUNT do
+    for t = 3, SQ.BOX_COUNT do
         if (tiers[t] or 0) > 0 then nextMask = nextMask + nBit end
         nBit = nBit * 2
     end
@@ -5119,21 +5246,22 @@ local function FlushCombineLog(force)
     DK2.Log("INFO", "Combined boxes: %s", table.concat(parts, ", "))
 end
 
-local function HasSurplusT9ForTier(tier, totals, booth, ramp)
+local function HasSurplusT9ForTier(tier, totals, booth)
     if not booth or (booth.maxSlots or 0) < 8 then return false end
     local t9 = (totals[9] or 0) + ((booth.tier and booth.tier[9]) or 0)
-    if ramp and t9 >= 1 and tier >= 6 and tier <= 8 then
+    if t9 >= 1 and tier >= 6 and tier <= 8 then
         return true
     end
-    return ((tier == 8 or tier == 7) and t9 >= 2)
-        or ((tier == 6 or tier == 5) and t9 >= 3)
-        or (tier == 4 and t9 >= 4 and (booth.maxSlots or 0) >= 12)
+    if t9 >= 2 and tier >= 4 and tier <= 5 then
+        return true
+    end
+    return tier == 3 and t9 >= 3 and (booth.maxSlots or 0) >= 12
 end
 
-local function ComputeCombineSets(tier, ratio, keep, demand, isBxh, totals, protectRare, ramp)
+local function ComputeCombineSets(tier, ratio, keep, demand, isBxh, totals, protectRare)
     local reserve = keep and math.max(0, math.floor(tonumber(keep[tier]) or 0)) or 0
     if isBxh then
-        if HasSurplusT9ForTier(tier, totals, SQ.Booth, ramp) and (SQ.Booth.tier[tier] or 0) == 0 then
+        if HasSurplusT9ForTier(tier, totals, SQ.Booth) and (SQ.Booth.tier[tier] or 0) == 0 then
             reserve = math.max(reserve, 1)
         end
     else
@@ -5188,13 +5316,12 @@ local function StepCombine(plot)
     local protectRare = Config.SquishyProtectRareBoxes == true
     local demand = SQ.Demand
     local isBxh = DK2.IsBxhGoal()
-    local ramp = isBxh and Config.SquishyAutoLevelUp ~= false and SQ.Level < SQ.MAX_LEVEL and SQ.Level <= 6 and (NextLevelPrice(SQ.Level + 1) or 0) > SQ.Coins
     local stockingNow = now < SQ.StockUntil
     -- Server enforces a ~0.45-0.5s global debounce across BX_Merge calls; merge max 1 batch per 0.55s tick.
     for tier = 1, 8 do
         if stockingNow and tier == 1 then continue end
         local ratio = ratios[tier] or 5
-        local sets = ComputeCombineSets(tier, ratio, keep, demand, isBxh, totals, protectRare, ramp)
+        local sets = ComputeCombineSets(tier, ratio, keep, demand, isBxh, totals, protectRare)
         if sets < 1 then continue end
         local stacks = SQ.BoxStacks[tier]
         for s = 1, SQ.BoxStackN[tier] do
@@ -5257,7 +5384,7 @@ local function StepLocks(plot, lockMap)
         if isBxh then
             if tier == 9 then
                 wantLock = false
-            elseif tier >= 4 and HasSurplusT9ForTier(tier, SQ.BoxTotals, SQ.Booth, earlyRamp) then
+            elseif tier >= 3 and HasSurplusT9ForTier(tier, SQ.BoxTotals, SQ.Booth) then
                 wantLock = (SQ.Booth.tier[tier] or 0) >= math.max(1, demand.orderNeed[tier] or 0)
             elseif tier >= 4 then
                 wantLock = true
@@ -5297,7 +5424,7 @@ end
 local function ApplyBxhStockSchedule(totals, booth, lockMap, needsShelf, hasOrderNeed, now)
     local forced = now < SQ.ForceStockUntil
     local keep = type(Config.SquishyKeepPerTier) == "table" and Config.SquishyKeepPerTier or nil
-    local k1 = keep and math.max(0, math.floor(tonumber(keep[1]) or 0)) or 6
+    local k1 = keep and math.max(0, math.floor(tonumber(keep[1]) or 0)) or 12
     local ratios = SyncCombineRatios(now)
     local r1 = ratios[1] or 5
     -- Only T1->T2 merges consume Box 1; T2..T8 merges never touch Box 1, so never starve booth slots on T2..T8 backlog.
@@ -5310,24 +5437,26 @@ local function ApplyBxhStockSchedule(totals, booth, lockMap, needsShelf, hasOrde
         local crankingNow = SQ.RainbowEndOpen and now < (SQ.GumballMoveUntil or 0)
         local endZoneRestock = SQ.RainbowEndOpen and not crankingNow and (
             needsShelf or hasOrderNeed
-            or (booth.occupied <= math.max(3, math.floor(booth.maxSlots * 0.5)) and (totals[1] or 0) >= 1)
+            or (booth.occupied <= math.max(4, math.floor(booth.maxSlots * 0.65)) and (totals[1] or 0) >= 1)
         )
         if not (priorityRainbow or emptyClimb or endZoneRestock) then return end
         SQ.StockUntil = now + 2.8
         SQ.StockCooldownUntil = now + (forced and 0.4 or (priorityRainbow and 5.0 or 12.0))
         return
     end
-    local boothEmpty = booth.occupied <= 3 and ((totals[1] or 0) >= 1 or hasBox9Ready or (totals[9] or 0) > 0)
-    local hasSurplusFloor = (not t1MergePending) and (booth.free >= 4)
-        and (booth.occupied < math.min(6, booth.maxSlots - 2))
+    local boothStarvedMin = math.max(4, math.floor(booth.maxSlots * 0.4))
+    local boothFloor = math.min(booth.maxSlots - 1, math.max(8, math.floor(booth.maxSlots * 0.8)))
+    local boothEmpty = booth.occupied <= boothStarvedMin and ((totals[1] or 0) >= 1 or hasBox9Ready or (totals[9] or 0) > 0)
+    local hasSurplusFloor = (not t1MergePending) and (booth.free >= 2)
+        and (booth.occupied < boothFloor)
         and ((totals[1] or 0) >= 1 or ((totals[2] or 0) >= 1 and not IsTierLocked(lockMap, 2)))
-    local boothStarved = boothEmpty or (needsShelf and booth.occupied <= 5)
+    local boothStarved = boothEmpty or (needsShelf and booth.occupied <= math.max(5, boothStarvedMin))
     if t1MergePending and not hasOrderNeed and not forced and not (hasBox9Ready or boothStarved) then
         return
     end
     local urgentDemand = needsShelf or hasOrderNeed or hasBox9Ready or hasSurplusFloor or (booth.occupied <= 2) or forced
     local hasPassiveLow = (not t1MergePending)
-        and booth.occupied <= 3 and now >= (SQ.NextPassiveStockAt or 0)
+        and booth.occupied <= math.max(5, math.floor(booth.maxSlots * 0.5)) and now >= (SQ.NextPassiveStockAt or 0)
     if not (urgentDemand or hasPassiveLow) then
         return
     end
@@ -6299,7 +6428,7 @@ local function ResolveRecallPlan(plot, booth, d, totals, locks, isBxh, now)
             end
         end
         if isBxh and recallTier == 0 then
-            for t = SQ.BOX_COUNT, 4, -1 do
+            for t = SQ.BOX_COUNT, 3, -1 do
                 if (totals[t] or 0) > 0 and (booth.tier[t] or 0) == 0 and not IsTierLocked(locks, t) then
                     recallTier = t
                     break
@@ -6309,12 +6438,17 @@ local function ResolveRecallPlan(plot, booth, d, totals, locks, isBxh, now)
     end
     local isBox1Sweep = false
     local ratio1 = SQ.COMBINE_RATIOS[1] or SQ.COMBINE_RATIO
-    if isBxh and recallTier == 0 and (booth.tier[1] or 0) >= 1 then
-        local rem = (totals[1] or 0) % ratio1
-        local needForMerge = ratio1 - rem
+    local keepCfg = type(Config.SquishyKeepPerTier) == "table" and Config.SquishyKeepPerTier or nil
+    local k1 = keepCfg and math.max(0, math.floor(tonumber(keepCfg[1]) or 0)) or 12
+    local keepBoothB1 = math.max(4, math.floor(booth.maxSlots * 0.45))
+    local b1OnBooth = booth.tier[1] or 0
+    if isBxh and recallTier == 0 and b1OnBooth > keepBoothB1 then
         local recallableB1 = CountRecallableBox1(plot, booth, SQ.RecallSkipUntil, now)
-        if (rem >= 1 and recallableB1 >= needForMerge and needForMerge >= 1)
-            or ((booth.tier[1] or 0) >= 6 and recallableB1 >= 1) then
+        local excessB1 = math.min(recallableB1, b1OnBooth - keepBoothB1)
+        local bag1 = totals[1] or 0
+        local needToMerge = (k1 + ratio1) - bag1
+        if excessB1 >= 1 and ((needToMerge >= 1 and excessB1 >= needToMerge)
+            or (booth.free == 0 and b1OnBooth >= math.max(9, booth.maxSlots - 3) and bag1 >= k1)) then
             isBox1Sweep = true
         end
     end
@@ -8118,27 +8252,42 @@ local function SuppressEggAnimation(now)
     SyncEggOpeningFrontend(true)
 end
 
+local SINGLE_COPY_ENCHANTS = {
+    ["Chest Breaker"] = true,
+    ["Happy Pets"] = true,
+    ["Super Lightning"] = true,
+    ["Explosive"] = true,
+    ["Large Taps"] = true,
+    ["Blast"] = true,
+}
+
 local ENCHANT_WEIGHTS_FARM = {
+    ["Happy Pets"] = 176,
+    ["Chest Breaker"] = 178,
+    ["Super Lightning"] = 170,
+    ["Explosive"] = 168,
+    ["Blast"] = 164,
+    ["Large Taps"] = 158,
     ["Strong Pets"] = 110,
     ["Criticals"] = 105,
     ["Treasure Hunter"] = 100,
     ["Tap Power"] = 95,
-    ["Explosive"] = 90,
-    ["Super Lightning"] = 90,
-    ["Chest Breaker"] = 90,
     ["Coins"] = 85,
     ["Magnet"] = 70,
     ["Diamonds"] = 50,
 }
 
 local ENCHANT_WEIGHTS_BXH = {
-    ["Strong Pets"] = 124,
-    ["Chest Breaker"] = 122,
-    ["Criticals"] = 120,
-    ["Treasure Hunter"] = 116,
-    ["Tap Power"] = 108,
-    ["Explosive"] = 102,
-    ["Super Lightning"] = 102,
+    ["Chest Breaker"] = 196,
+    ["Happy Pets"] = 194,
+    ["Super Lightning"] = 190,
+    ["Explosive"] = 188,
+    ["Blast"] = 184,
+    ["Large Taps"] = 180,
+    ["Strong Pets"] = 128,
+    ["Criticals"] = 124,
+    ["Treasure Hunter"] = 120,
+    ["Tap Power"] = 96,
     ["Speed"] = 88,
     ["Magnet"] = 70,
     ["Coins"] = 45,
@@ -8146,6 +8295,7 @@ local ENCHANT_WEIGHTS_BXH = {
 }
 
 local ENCHANT_WEIGHTS_HATCH = {
+    ["Happy Pets"] = 160,
     ["Strong Pets"] = 105,
     ["Treasure Hunter"] = 100,
     ["Criticals"] = 95,
@@ -8241,10 +8391,12 @@ local function FindBestEnchant(inv, weights, eqUids, eqCounts, now, ignoreId, mc
             local avail = math.max(1, math.floor(tonumber(data._am) or 1)) - (eqUids[uStr] or 0)
             local baseW = weights[data.id]
             local usedSame = (eqCounts[data.id] or 0) - ((ignoreId == data.id) and 1 or 0)
-            if avail >= 1 and baseW and usedSame < 3 then
+            local maxCopies = SINGLE_COPY_ENCHANTS[data.id] and 1 or 3
+            if avail >= 1 and baseW and usedSame < maxCopies then
                 local tier = math.max(1, math.floor(tonumber(data.tn or data.tier or 1) or 1))
                 if CanUseEnchantTier(mc, tier) then
-                    local sc = baseW + tier * 10 - usedSame * 28
+                    local dupPen = SINGLE_COPY_ENCHANTS[data.id] and 150 or 38
+                    local sc = baseW + tier * 10 - usedSame * dupPen
                     if sc > bestScore then
                         bestUid, bestScore, bestId, bestTier = uStr, sc, data.id, tier
                     end
@@ -8293,7 +8445,8 @@ local function ScanEquippedEnchants(inv, weights, eqMap, eqUids, eqCounts)
             local item = inv[uStr] or inv[rawUid]
             local tier = (type(item) == "table") and mmax(1, mfloor(tonumber(item.tn or item.tier or 1) or 1)) or 1
             local id = (type(item) == "table" and type(item.id) == "string") and item.id or nil
-            local copyPen = id and mmax(0, (eqCounts[id] or 1) - 1) * 28 or 0
+            local dupPen = (id and SINGLE_COPY_ENCHANTS[id]) and 150 or 38
+            local copyPen = id and mmax(0, (eqCounts[id] or 1) - 1) * dupPen or 0
             local sc = ((id and weights[id]) or 0) + tier * 10 - copyPen
             if sc < wScore then
                 wScore, wUid, wId, wSlot = sc, uStr, id, slotKey
@@ -8437,7 +8590,7 @@ local function StepUltimate(now)
     if sq and (sq.TargetCount or 0) <= 0 then return false end
     local uc = DK2.Mod("UltimateCmds")
     if not uc or type(uc.GetEquippedItem) ~= "function" or type(uc.Activate) ~= "function" then return false end
-    local okEq, eq = pcall(uc.GetEquippedItem)
+    local okEq, eq = DK2.CallAsGame0(uc.GetEquippedItem)
     if not okEq or eq == nil then return false end
     local idStr = nil
     if type(eq) == "string" then
@@ -8448,26 +8601,32 @@ local function StepUltimate(now)
             or (type(eq.data) == "table" and eq.data.id)
             or nil
         if not idStr and type(eq.GetId) == "function" then
-            local okId, gid = pcall(eq.GetId, eq)
+            local okId, gid = DK2.CallAsGame1(eq.GetId, eq)
             if okId and type(gid) == "string" then idStr = gid end
         end
     end
     if type(idStr) ~= "string" or idStr == "" then return false end
     if type(uc.IsActive) == "function" then
-        local okA, act = pcall(uc.IsActive, idStr)
+        local okA, act = DK2.CallAsGame1(uc.IsActive, idStr)
         if okA and act == true then return false end
     end
     if type(uc.IsCharged) == "function" then
-        local okC, ch = pcall(uc.IsCharged, idStr)
+        local okC, ch = DK2.CallAsGame1(uc.IsCharged, idStr)
         if not (okC and ch == true) then return false end
     end
-    local okAct, res = pcall(uc.Activate, idStr)
+    local okAct, res, err = DK2.CallAsGame1(uc.Activate, idStr)
     if okAct and res == true then
         CC.UltCooldownUntil = now + 8
         DK2.Log("INFO", "Activated Ultimate [%s].", idStr)
         return true
     end
-    CC.UltCooldownUntil = now + (okAct and res == false and 180 or 30)
+    if not okAct then
+        DK2.LogThrottled("ult_err", 60, "WARN", "Ultimate [%s] Activate error: %s", idStr, tostring(res))
+        CC.UltCooldownUntil = now + 30
+    else
+        DK2.LogThrottled("ult_skip", 180, "INFO", "Ultimate [%s] not ready/allowed: %s", idStr, tostring(err))
+        CC.UltCooldownUntil = now + 180
+    end
     return false
 end
 

@@ -760,6 +760,8 @@ local CPU = {
     Stripping = false,
     StripQueue = {},
     StripQueued = setmetatable({}, { __mode = "k" }),
+    DimQueue = {},
+    DimQueued = setmetatable({}, { __mode = "k" }),
     StripDestroyed = 0,
     ZombieSoundsPurged = false,
     Applied3d = nil,
@@ -1521,15 +1523,121 @@ local function DestroyStripItem(inst)
     end
 end
 
-local LEAF_SCAN_FOLDERS = { "PetsHidden", "Plots", "CustomEggs", "InfinityEggs", "RenderedEggs" }
+local LEAF_SCAN_FOLDERS = { "PetsHidden", "CustomEggs", "InfinityEggs", "RenderedEggs" }
+
+local function HideDimPart(p)
+    p.LocalTransparencyModifier = 1
+    p.CastShadow = false
+end
+
+local function DimVisualItem(inst)
+    if not inst or not inst.Parent then return end
+    if inst:IsA("BasePart") then
+        if inst.LocalTransparencyModifier ~= 1 or inst.CastShadow ~= false then
+            pcall(HideDimPart, inst)
+        end
+    elseif inst:IsA("BillboardGui") or inst:IsA("SurfaceGui") then
+        if inst.Enabled ~= false then
+            pcall(DisableEffect, inst)
+        end
+    end
+end
+
+local function EnqueueDim(dimQueue, inst)
+    if inst and not CPU.DimQueued[inst] then
+        CPU.DimQueued[inst] = true
+        dimQueue[#dimQueue + 1] = inst
+    end
+end
+
+local function QueueDimAndVfx(queue, dimQueue, root, dimVisuals)
+    if not root then return end
+    local okD, desc = pcall(root.GetDescendants, root)
+    if not okD or type(desc) ~= "table" then return end
+    for i = 1, #desc do
+        local d = desc[i]
+        if d then
+            local cn = d.ClassName
+            if cn and LEAF_VFX_CLASSES[cn] then
+                if not (cn == "Highlight" and d.Parent and d.Parent.Name == "RenderedEggs") then
+                    EnqueueStrip(queue, d)
+                end
+            elseif dimVisuals then
+                if d:IsA("BasePart") then
+                    if d.LocalTransparencyModifier ~= 1 or d.CastShadow ~= false then
+                        EnqueueDim(dimQueue, d)
+                    end
+                elseif d:IsA("BillboardGui") or d:IsA("SurfaceGui") then
+                    if d.Enabled ~= false then
+                        EnqueueDim(dimQueue, d)
+                    end
+                end
+            end
+        end
+    end
+end
+
+local function IsOwnPlot(plotModel, myPlot, myPlotId, lpUserId)
+    if not plotModel then return false end
+    if plotModel == myPlot then return true end
+    if myPlot and type(myPlot.IsDescendantOf) == "function" then
+        local okD, isDesc = pcall(myPlot.IsDescendantOf, myPlot, plotModel)
+        if okD and isDesc == true then return true end
+    end
+    if myPlotId and tostring(plotModel.Name) == myPlotId then return true end
+    if lpUserId ~= "" then
+        local okO, own = pcall(plotModel.GetAttribute, plotModel, "Owner")
+        if okO and tostring(own or "") == lpUserId then return true end
+        local okU, ownUid = pcall(plotModel.GetAttribute, plotModel, "OwnerUserId")
+        if okU and tostring(ownUid or "") == lpUserId then return true end
+    end
+    return false
+end
+
+local function ScanPlots(things, queue, dimQueue)
+    local plots = things and things:FindFirstChild("Plots")
+    if not plots then return end
+    local sq = DK2.Squishy
+    local myPlot = sq and sq.PlotModel or nil
+    if Config.HideOtherPlots == false or Config.CPUSaver == false or not myPlot then
+        QueueLeafVfx(queue, plots, false)
+        return
+    end
+    local myPlotId = nil
+    if sq and sq.Plot then
+        local rawId = sq.Plot.Id
+        if rawId == nil and type(sq.Plot.GetId) == "function" then
+            local okId, gid = pcall(sq.Plot.GetId, sq.Plot)
+            if okId then rawId = gid end
+        end
+        if rawId ~= nil then myPlotId = tostring(rawId) end
+    end
+    local lpUserId = DK2.LP and tostring(DK2.LP.UserId or "") or ""
+    local okP, list = pcall(plots.GetChildren, plots)
+    if not okP or type(list) ~= "table" then return end
+    for i = 1, #list do
+        local plotModel = list[i]
+        if plotModel then
+            local own = IsOwnPlot(plotModel, myPlot, myPlotId, lpUserId)
+            QueueDimAndVfx(queue, dimQueue, plotModel, not own)
+        end
+    end
+end
 
 local function RunStripPass()
     local queue = CPU.StripQueue
-    table.clear(queue)
+    local dimQueue = CPU.DimQueue
+    tclear(queue)
+    tclear(dimQueue)
+    tclear(CPU.StripQueued)
+    tclear(CPU.DimQueued)
     local ws = Svc.Workspace
     if not ws then return end
     QueueChildren(queue, ws, IsClutter)
     QueueChildren(queue, ws:FindFirstChild("__DEBRIS"), IsDebrisDisposable)
+    if Config.HideCustomers ~= false and Config.CPUSaver ~= false then
+        QueueDimAndVfx(queue, dimQueue, ws:FindFirstChild("__MysteryStoreCustomers"), true)
+    end
     local things = (DK2.Things and DK2.Things()) or ws:FindFirstChild("__THINGS")
     if things then
         for i = 1, #THINGS_STATIC do
@@ -1538,6 +1646,7 @@ local function RunStripPass()
         for i = 1, #LEAF_SCAN_FOLDERS do
             QueueLeafVfx(queue, things:FindFirstChild(LEAF_SCAN_FOLDERS[i]), false)
         end
+        ScanPlots(things, queue, dimQueue)
         local instCont = things:FindFirstChild("__INSTANCE_CONTAINER")
         local activeInst = instCont and instCont:FindFirstChild("Active")
         local msModel = activeInst and activeInst:FindFirstChild("MysteryStore")
@@ -1587,8 +1696,21 @@ local function RunStripPass()
             sliceStart = clock()
         end
     end
+    for i = 1, #dimQueue do
+        if not DK2.IsAlive() then break end
+        DimVisualItem(dimQueue[i])
+        dimQueue[i] = false
+        ops = ops + 1
+        if ops >= chunk or (clock() - sliceStart) >= budgetSec then
+            ops = 0
+            task.wait()
+            sliceStart = clock()
+        end
+    end
     tclear(queue)
+    tclear(dimQueue)
     tclear(CPU.StripQueued)
+    tclear(CPU.DimQueued)
 end
 CPU.RunStripPass = RunStripPass
 
@@ -1998,7 +2120,10 @@ DK2.OnTeardown(function(reason)
     CPU.LastLoopInStore = nil
     tclear(CPU.StoreDisabledLoops)
     tclear(CPU.CheckedStoreLoopFns)
+    tclear(CPU.StripQueue)
     tclear(CPU.StripQueued)
+    tclear(CPU.DimQueue)
+    tclear(CPU.DimQueued)
     tclear(CPU.MutedRemotes)
     tclear(CPU.ExtraMutes)
     tclear(CPU.UnboundRender)
