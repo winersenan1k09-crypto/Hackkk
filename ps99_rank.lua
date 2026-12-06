@@ -982,6 +982,8 @@ local WORLD_CLUTTER = {
     ["MysteryStorePadBox"] = true,
     ["MysteryStoreBoothBloom"] = true,
     ["MysteryStoreSwap"] = true,
+    ["MysteryStoreSaleGlint"] = true,
+    ["MysteryStoreSaleShine"] = true,
     ["Water"] = true,
 }
 

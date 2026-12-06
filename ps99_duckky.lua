@@ -20,7 +20,7 @@
 local DK2_BUILD = {
     name = "Duckky",
     version = "1.0.21",
-    revision = "w54",
+    revision = "w55",
     modules = 7,
 }
 local DK2_DEFAULTS = {
@@ -68,6 +68,7 @@ local DK2_DEFAULTS = {
     SquishyBxhBox9Cap = 99,
     SquishyBxhOverflowB3Threshold = 5,
     SquishyBxhMaxPetsPerChest = 6,
+    SquishyBxhNormalMaxTargets = 5,
     SquishyUseCocktailInBxh = true,
     SquishyRainbowFarm = true,
     SquishyRainbowStallHop = true,
@@ -80,10 +81,10 @@ local DK2_DEFAULTS = {
     SquishyAutoCombine = true,
     SquishyBox5Target = 99,
     SquishyKeepPerTier = {
+        0,
+        0,
+        30,
         12,
-        0,
-        0,
-        0,
         0,
         0,
         0,
@@ -93,8 +94,8 @@ local DK2_DEFAULTS = {
     SquishyStockTiers = {
         true,
         false,
-        false,
-        false,
+        true,
+        true,
         false,
         false,
         false,
@@ -763,18 +764,73 @@ local function BuildBoostAllow(autoBoosts, squishyAllowed)
     return allowSet, allowTiers
 end
 
+local ELBANS_BOX_TIERS = {
+    [1] = { "MysteryStore Box 1", "BasicBox", "Basic Box" },
+    [2] = { "MysteryStore Box 2", "RareBox", "Rare Box" },
+    [3] = { "MysteryStore Box 3", "EpicBox", "Epic Box" },
+    [4] = { "MysteryStore Box 4", "LegendaryBox", "Legendary Box" },
+    [5] = { "MysteryStore Box 5", "MythicBox", "Mythic Box" },
+    [6] = { "MysteryStore Box 6", "ExoticBox", "Exotic Box" },
+    [7] = { "MysteryStore Box 7", "DivineBox", "Divine Box" },
+    [8] = { "MysteryStore Box 8", "SuperiorBox", "Superior Box" },
+}
+
+local function ResolveElbansBoxRule(boxes, tier)
+    local names = ELBANS_BOX_TIERS[tier]
+    if not names then return nil end
+    for i = 1, #names do
+        local v = boxes[names[i]]
+        if v ~= nil then return v end
+    end
+    return nil
+end
+
+local ELBANS_NAME_TO_TIER = {
+    ["BasicBox"] = 1, ["Basic Box"] = 1, ["MysteryStore Box 1"] = 1,
+    ["RareBox"] = 2, ["Rare Box"] = 2, ["MysteryStore Box 2"] = 2,
+    ["EpicBox"] = 3, ["Epic Box"] = 3, ["MysteryStore Box 3"] = 3,
+    ["LegendaryBox"] = 4, ["Legendary Box"] = 4, ["MysteryStore Box 4"] = 4,
+    ["MythicBox"] = 5, ["Mythic Box"] = 5, ["MysteryStore Box 5"] = 5,
+    ["ExoticBox"] = 6, ["Exotic Box"] = 6, ["MysteryStore Box 6"] = 6,
+    ["DivineBox"] = 7, ["Divine Box"] = 7, ["MysteryStore Box 7"] = 7,
+    ["SuperiorBox"] = 8, ["Superior Box"] = 8, ["MysteryStore Box 8"] = 8,
+    ["CelestialBox"] = 9, ["Celestial Box"] = 9, ["MysteryStore Box 9"] = 9,
+}
+
+local function ParseLockBoxTier(k, v)
+    if type(k) == "number" then
+        if type(v) == "number" then return math.floor(v) end
+        if type(v) == "string" then return ELBANS_NAME_TO_TIER[v] or tonumber(string.match(v, "(%d+)$")) end
+        return nil
+    end
+    if type(k) == "string" and v == true then
+        return ELBANS_NAME_TO_TIER[k] or tonumber(k) or tonumber(string.match(k, "(%d+)$"))
+    end
+    return nil
+end
+
 local function NormalizeSquishyTrading(cfg, userKeys)
     local st = cfg.SquishyTrading
     if type(st) ~= "table" then return end
     if st.AutoClaimPass ~= nil then cfg.SquishyAutoEventPass = st.AutoClaimPass == true end
+    if st.AutoClaimAnniversaryGift ~= nil then cfg.SquishyAnniversaryGift = st.AutoClaimAnniversaryGift == true end
+    if st.AutoBulkBuyer ~= nil then
+        local bbOn = (type(st.AutoBulkBuyer) == "table")
+            and (st.AutoBulkBuyer.Enable == true or st.AutoBulkBuyer.Enabled == true)
+            or (st.AutoBulkBuyer == true)
+        if not bbOn then
+            cfg.SquishyBulkBuyerMaxTier = 0
+        else
+            cfg.SquishyBulkBuyerMaxTier = math.max(1, math.floor(tonumber(cfg.SquishyBulkBuyerMaxTier) or 3))
+        end
+    end
     if st.AutoLevel ~= nil then cfg.SquishyAutoLevelUp = st.AutoLevel == true end
     if st.AutoPlaceDecor ~= nil then cfg.SquishyAutoEquipDecor = st.AutoPlaceDecor == true end
     if st.AutoBuyDecorMerchant ~= nil then cfg.SquishyAutoDecorMerchant = st.AutoBuyDecorMerchant == true end
     if type(st.LockBox) == "table" then
         local tiers = { true, true, true, true, true, true, true, true, true }
         for k, v in pairs(st.LockBox) do
-            local idx = (type(k) == "number") and math.floor(v) or tonumber(k)
-            if type(k) == "string" and v ~= true then idx = nil end
+            local idx = ParseLockBoxTier(k, v)
             if idx and idx >= 2 and idx <= 9 then tiers[idx] = false end
         end
         cfg.SquishyStockTiers = tiers
@@ -784,9 +840,9 @@ local function NormalizeSquishyTrading(cfg, userKeys)
         if st.AutoCombine.Enable ~= nil then cfg.SquishyAutoCombine = st.AutoCombine.Enable == true end
         local boxes = st.AutoCombine.Boxes
         if type(boxes) == "table" then
-            local keep = DeepCopy(type(cfg.SquishyKeepPerTier) == "table" and cfg.SquishyKeepPerTier or { 12, 0, 0, 0, 0, 0, 0, 0 })
+            local keep = DeepCopy(type(cfg.SquishyKeepPerTier) == "table" and cfg.SquishyKeepPerTier or { 0, 0, 30, 12, 0, 0, 0, 0 })
             for tier = 1, 8 do
-                local rule = boxes["MysteryStore Box " .. tier]
+                local rule = ResolveElbansBoxRule(boxes, tier)
                 if rule == true then
                     keep[tier] = 0
                 elseif rule == false then
@@ -875,11 +931,12 @@ local function NormalizeConfig(cfg, userKeys)
     cfg.SquishyBxhBox5Cap = math.max(1, math.floor(tonumber(cfg.SquishyBxhBox5Cap) or 99))
     cfg.SquishyBxhBox9Cap = math.max(1, math.floor(tonumber(cfg.SquishyBxhBox9Cap) or 99))
     cfg.SquishyBxhMaxPetsPerChest = math.clamp(math.floor(tonumber(cfg.SquishyBxhMaxPetsPerChest) or 6), 1, 99)
+    cfg.SquishyBxhNormalMaxTargets = math.clamp(math.floor(tonumber(cfg.SquishyBxhNormalMaxTargets) or 5), 1, 99)
 
     if cfg.SquishyGoal == "bxh" then
         if not userKeys.SquishyBox5Target then cfg.SquishyBox5Target = cfg.SquishyBxhBox5Cap end
-        if not userKeys.SquishyKeepPerTier then cfg.SquishyKeepPerTier = { 12, 0, 0, buf4, 0, 0, 0, 0 } end
-        if not userKeys.SquishyStockTiers then cfg.SquishyStockTiers = { true, false, false, false, false, false, false, false, true } end
+        if not userKeys.SquishyKeepPerTier then cfg.SquishyKeepPerTier = { 0, 0, 30, userKeys.SquishyBxhBox4Buffer and buf4 or 12, 0, 0, 0, 0 } end
+        if not userKeys.SquishyStockTiers then cfg.SquishyStockTiers = { true, false, true, true, false, false, false, false, true } end
         if not userKeys.SquishyProtectRareBoxes then cfg.SquishyProtectRareBoxes = false end
         if cfg.SquishyUseCocktailInBxh == true and not userKeys.Potions and type(cfg.Potions) == "table" then
             EnsureListItem(cfg.Potions, "The Cocktail")
@@ -1247,6 +1304,8 @@ local WORLD_CLUTTER = {
     ["MysteryStorePadBox"] = true,
     ["MysteryStoreBoothBloom"] = true,
     ["MysteryStoreSwap"] = true,
+    ["MysteryStoreSaleGlint"] = true,
+    ["MysteryStoreSaleShine"] = true,
     ["Water"] = true,
 }
 
@@ -4452,9 +4511,11 @@ local function ScoreBreakable(bId, isSpecial, dist)
         return 18000
     end
     local bonus = 1000
-    if isSpecial
-        or string.find(low, "vault", 1, true)
-        or string.find(low, "safe", 1, true)
+    if string.find(low, "vault", 1, true) then
+        bonus = 11200
+    elseif string.find(low, "safe", 1, true) then
+        bonus = 9800
+    elseif isSpecial
         or string.find(low, "chest", 1, true)
         or string.find(low, "comet", 1, true)
         or string.find(low, "pinata", 1, true)
@@ -4792,8 +4853,11 @@ local function DispatchPets()
 
     local first = targets[1]
     local endZoneMode = SQ.RainbowEndOpen == true
-    local effN = endZoneMode and mmin(n, mmax(1, mfloor(tonumber(Config.SquishyEndZoneMaxTargets) or 3))) or n
-    local bxhSplit = (not endZoneMode) and DK2.IsBxhGoal() and effN > 1
+    local bxhGoal = DK2.IsBxhGoal()
+    local effN = endZoneMode
+        and mmin(n, mmax(1, mfloor(tonumber(Config.SquishyEndZoneMaxTargets) or 3)))
+        or (bxhGoal and mmin(n, mmax(1, mfloor(tonumber(Config.SquishyBxhNormalMaxTargets) or 5))) or n)
+    local bxhSplit = (not endZoneMode) and bxhGoal and effN > 1
     local chestCap = bxhSplit and mmax(1, mfloor(tonumber(Config.SquishyBxhMaxPetsPerChest) or 6)) or petCount
     if bxhSplit and effN <= 3 then chestCap = mmax(chestCap, mceil(petCount / mmax(1, effN))) end
     local focusAll = (first ~= nil and aliveMap[1] == true) and (effN == 1 or ((not endZoneMode) and first.isChest and (not bxhSplit or petCount <= chestCap)))
@@ -5026,7 +5090,9 @@ local function TapTarget(hrpPos)
     end
     local n = SQ.TargetCount
     if n == 0 then return CommitTapBatch(ufn, batch, batchN) end
-    local tapN = SQ.RainbowEndOpen and mmin(n, mmax(1, mfloor(tonumber(Config.SquishyEndZoneMaxTargets) or 3))) or n
+    local tapN = SQ.RainbowEndOpen
+        and mmin(n, mmax(1, mfloor(tonumber(Config.SquishyEndZoneMaxTargets) or 3)))
+        or (DK2.IsBxhGoal() and mmin(n, mmax(1, mfloor(tonumber(Config.SquishyBxhNormalMaxTargets) or 5))) or n)
     local tUids, tModels, tPx, tPz = SQ.TargetUids, SQ.TargetModels, SQ.TargetPx, SQ.TargetPz
     local start = (SQ.TapIdx % tapN) + 1
     local maxQuota = burst and mmin(6, tapN) or 1
@@ -5261,6 +5327,14 @@ end
 local function ComputeCombineSets(tier, ratio, keep, demand, isBxh, totals, protectRare)
     local reserve = keep and math.max(0, math.floor(tonumber(keep[tier]) or 0)) or 0
     if isBxh then
+        local t9 = (totals[9] or 0) + ((SQ.Booth.tier and SQ.Booth.tier[9]) or 0)
+        if SQ.Level <= 5 and t9 == 0 and not (DK2.UserKeys and DK2.UserKeys.SquishyKeepPerTier) then
+            if tier == 3 then
+                reserve = math.min(reserve, 8)
+            elseif tier == 4 then
+                reserve = 0
+            end
+        end
         if HasSurplusT9ForTier(tier, totals, SQ.Booth) and (SQ.Booth.tier[tier] or 0) == 0 then
             reserve = math.max(reserve, 1)
         end
@@ -5379,17 +5453,29 @@ local function StepLocks(plot, lockMap)
     local demand = SQ.Demand
     local nextPrice = (SQ.Level < SQ.MAX_LEVEL) and NextLevelPrice(SQ.Level + 1) or nil
     local earlyRamp = isBxh and Config.SquishyAutoLevelUp ~= false and SQ.Level < SQ.MAX_LEVEL and SQ.Level <= 6 and nextPrice ~= nil and SQ.Coins < nextPrice
+    local t9Total = (SQ.BoxTotals[9] or 0) + ((SQ.Booth.tier and SQ.Booth.tier[9]) or 0)
+    local customLocks = DK2.UserKeys and DK2.UserKeys.SquishyStockTiers == true
+    local keepCfg = type(Config.SquishyKeepPerTier) == "table" and Config.SquishyKeepPerTier or nil
+    local keep2 = keepCfg and math.max(0, math.floor(tonumber(keepCfg[2]) or 0)) or 0
     for tier = SQ.BOX_COUNT, 2, -1 do
         local wantLock = stockTiers[tier] == false
-        if isBxh then
+        if isBxh and not customLocks then
             if tier == 9 then
                 wantLock = false
-            elseif tier >= 3 and HasSurplusT9ForTier(tier, SQ.BoxTotals, SQ.Booth) then
+            elseif tier == 2 then
+                wantLock = not (earlyRamp and SQ.Level <= 5) and (keep2 <= 0)
+            elseif tier == 3 or tier == 4 then
+                if SQ.Level >= 6 or t9Total >= 1 then
+                    wantLock = false
+                elseif tier == 4 then
+                    wantLock = true
+                else
+                    wantLock = false
+                end
+            elseif HasSurplusT9ForTier(tier, SQ.BoxTotals, SQ.Booth) then
                 wantLock = (SQ.Booth.tier[tier] or 0) >= math.max(1, demand.orderNeed[tier] or 0)
-            elseif tier >= 4 then
+            else
                 wantLock = true
-            elseif earlyRamp and tier == 2 and SQ.Level <= 5 then
-                wantLock = false
             end
         elseif protectRare and tier >= 3 and not wantLock then
             local needNow = (demand.wanted[tier] or (demand.orderNeed[tier] or 0) > 0)
@@ -5424,20 +5510,34 @@ end
 local function ApplyBxhStockSchedule(totals, booth, lockMap, needsShelf, hasOrderNeed, now)
     local forced = now < SQ.ForceStockUntil
     local keep = type(Config.SquishyKeepPerTier) == "table" and Config.SquishyKeepPerTier or nil
-    local k1 = keep and math.max(0, math.floor(tonumber(keep[1]) or 0)) or 12
+    local k1 = keep and math.max(0, math.floor(tonumber(keep[1]) or 0)) or 0
     local ratios = SyncCombineRatios(now)
     local r1 = ratios[1] or 5
-    -- Only T1->T2 merges consume Box 1; T2..T8 merges never touch Box 1, so never starve booth slots on T2..T8 backlog.
     local t1MergePending = Config.SquishyAutoCombine ~= false and (totals[1] or 0) >= (k1 + r1)
+    local hasRareInBag = false
+    for t = 2, SQ.BOX_COUNT do
+        if (totals[t] or 0) >= 1 and not IsTierLocked(lockMap, t) then
+            hasRareInBag = true
+            break
+        end
+    end
+    local hasUnlockedBox = ((totals[1] or 0) >= 1) or hasRareInBag
     local hasBox9Ready = ((totals[9] or 0) > 0) and (booth.free >= 1) and not IsTierLocked(lockMap, 9)
     local inRainbow = (SQ.RainbowPart or 0) >= 1 and SQ.RainbowPos ~= nil
     if inRainbow then
+        local hasHighShelf = false
+        for t = 5, SQ.BOX_COUNT do
+            if (totals[t] or 0) > 0 and (booth.tier[t] or 0) == 0 and not IsTierLocked(lockMap, t) then
+                hasHighShelf = true
+                break
+            end
+        end
         local priorityRainbow = hasBox9Ready or forced
-        local emptyClimb = (booth.occupied == 0) and ((totals[1] or 0) >= 1)
+        local emptyClimb = (booth.occupied == 0) and hasUnlockedBox
         local crankingNow = SQ.RainbowEndOpen and now < (SQ.GumballMoveUntil or 0)
         local endZoneRestock = SQ.RainbowEndOpen and not crankingNow and (
-            needsShelf or hasOrderNeed
-            or (booth.occupied <= math.max(4, math.floor(booth.maxSlots * 0.65)) and (totals[1] or 0) >= 1)
+            hasHighShelf or hasOrderNeed
+            or (booth.occupied <= math.max(4, math.floor(booth.maxSlots * 0.65)) and hasUnlockedBox)
         )
         if not (priorityRainbow or emptyClimb or endZoneRestock) then return end
         SQ.StockUntil = now + 2.8
@@ -5446,16 +5546,15 @@ local function ApplyBxhStockSchedule(totals, booth, lockMap, needsShelf, hasOrde
     end
     local boothStarvedMin = math.max(4, math.floor(booth.maxSlots * 0.4))
     local boothFloor = math.min(booth.maxSlots - 1, math.max(8, math.floor(booth.maxSlots * 0.8)))
-    local boothEmpty = booth.occupied <= boothStarvedMin and ((totals[1] or 0) >= 1 or hasBox9Ready or (totals[9] or 0) > 0)
-    local hasSurplusFloor = (not t1MergePending) and (booth.free >= 2)
-        and (booth.occupied < boothFloor)
-        and ((totals[1] or 0) >= 1 or ((totals[2] or 0) >= 1 and not IsTierLocked(lockMap, 2)))
+    local boothEmpty = booth.occupied <= boothStarvedMin and (hasUnlockedBox or hasBox9Ready)
+    local hasSurplusFloor = (not t1MergePending or hasRareInBag) and (booth.free >= 2)
+        and (booth.occupied < boothFloor) and hasUnlockedBox
     local boothStarved = boothEmpty or (needsShelf and booth.occupied <= math.max(5, boothStarvedMin))
-    if t1MergePending and not hasOrderNeed and not forced and not (hasBox9Ready or boothStarved) then
+    if t1MergePending and not hasOrderNeed and not forced and not (hasBox9Ready or boothStarved or hasRareInBag) then
         return
     end
     local urgentDemand = needsShelf or hasOrderNeed or hasBox9Ready or hasSurplusFloor or (booth.occupied <= 2) or forced
-    local hasPassiveLow = (not t1MergePending)
+    local hasPassiveLow = (not t1MergePending or hasRareInBag) and hasUnlockedBox
         and booth.occupied <= math.max(5, math.floor(booth.maxSlots * 0.5)) and now >= (SQ.NextPassiveStockAt or 0)
     if not (urgentDemand or hasPassiveLow) then
         return
@@ -5497,7 +5596,17 @@ local function StepStock(plotModel, _bzCf, lockMap)
             break
         end
     end
-    local canPadSwapFull = isBxh and (needsShelf or hasOrderNeed) and pad:GetAttribute("CanStock") ~= false and (booth.tier[1] or 0) >= 1
+    local hasHighShelf = false
+    for t = 5, SQ.BOX_COUNT do
+        if (totals[t] or 0) > 0 and (booth.tier[t] or 0) == 0 and not IsTierLocked(lockMap, t) then
+            hasHighShelf = true
+            break
+        end
+    end
+    local canPadSwapFull = isBxh
+        and (((SQ.RainbowPart or 0) >= 1 and SQ.RainbowPos ~= nil) and (hasHighShelf or hasOrderNeed)
+            or (((SQ.RainbowPart or 0) == 0 or SQ.RainbowPos == nil) and (needsShelf or hasOrderNeed)))
+        and pad:GetAttribute("CanStock") ~= false and (booth.tier[1] or 0) >= 1
     if booth.free <= 0 and not canPadSwapFull then
         ClearStockWindow()
         return
@@ -6439,9 +6548,12 @@ local function ResolveRecallPlan(plot, booth, d, totals, locks, isBxh, now)
     local isBox1Sweep = false
     local ratio1 = SQ.COMBINE_RATIOS[1] or SQ.COMBINE_RATIO
     local keepCfg = type(Config.SquishyKeepPerTier) == "table" and Config.SquishyKeepPerTier or nil
-    local k1 = keepCfg and math.max(0, math.floor(tonumber(keepCfg[1]) or 0)) or 12
-    local keepBoothB1 = math.max(4, math.floor(booth.maxSlots * 0.45))
+    local k1 = keepCfg and math.max(0, math.floor(tonumber(keepCfg[1]) or 0)) or 0
     local b1OnBooth = booth.tier[1] or 0
+    local nonB1 = math.max(0, booth.occupied - b1OnBooth)
+    local keepBoothB1 = (k1 == 0)
+        and ((nonB1 >= 4) and 2 or 4)
+        or math.max(4, math.floor(booth.maxSlots * 0.45))
     if isBxh and recallTier == 0 and b1OnBooth > keepBoothB1 then
         local recallableB1 = CountRecallableBox1(plot, booth, SQ.RecallSkipUntil, now)
         local excessB1 = math.min(recallableB1, b1OnBooth - keepBoothB1)
