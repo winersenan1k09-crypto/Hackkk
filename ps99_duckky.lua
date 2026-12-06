@@ -3333,6 +3333,7 @@ local SQ = {
     LevelPlotId = nil,
     Coins = 0,
     NextEnterAt = 0,
+    NextLeaveAt = 0,
     NextWorldTpAt = 0,
     NextServerCheckAt = 0,
     UniqueHopUntil = 0,
@@ -3411,6 +3412,7 @@ local SQ = {
     BoothMaxAt = -1e9,
     LockMapAt = -1e9,
 
+    StockStartedAt = 0,
     StockUntil = 0,
     StockCooldownUntil = 0,
     StockPadPos = nil,
@@ -4357,7 +4359,10 @@ local function PrepareOutsideWorld(ic, now)
         local okA, inAny = pcall(ic.IsInInstance)
         if okA and inAny == true then
             DK2.Stats.Phase = "Leaving Instance"
-            task.spawn(pcall, ic.Leave, true, true)
+            if now >= (SQ.NextLeaveAt or 0) then
+                SQ.NextLeaveAt = now + 4.0
+                task.spawn(pcall, ic.Leave, true, true)
+            end
             return false
         end
     end
@@ -4464,7 +4469,7 @@ local function StepEnsureStore()
                     local hrp = DK2.HRP()
                     if hrp and DK2.HorizontalDist(hrp.Position, entPos) > 45 then
                         local okMove = pcall(SQ.PivotRootNear, hrp, entPos)
-                        if okMove then task.wait(0.25) end
+                        if okMove then task.wait(0.6) end
                     end
                 end
             end
@@ -5433,9 +5438,9 @@ local function StepCombine(plot)
     local demand = SQ.Demand
     local isBxh = DK2.IsBxhGoal()
     local stockingNow = now < SQ.StockUntil
-    -- Server enforces a ~0.45-0.5s global debounce across BX_Merge calls; merge max 1 batch per 0.55s tick.
-    for tier = 1, 8 do
-        if stockingNow and tier == 1 then continue end
+    -- Server enforces a ~0.45-0.5s global debounce across BX_Merge calls; merge highest ready tier first so B2..B9 never starve behind B1.
+    for tier = 8, 1, -1 do
+        if stockingNow and tier == 1 and (not isBxh or SQ.Level < 5) then continue end
         local ratio = ratios[tier] or 5
         local sets = ComputeCombineSets(tier, ratio, keep, demand, isBxh, totals, protectRare)
         if sets < 1 then continue end
@@ -5598,6 +5603,7 @@ local function ApplyBxhStockSchedule(totals, booth, lockMap, needsShelf, hasOrde
             or (booth.occupied <= math.max(4, math.floor(booth.maxSlots * 0.65)) and hasUnlockedBox)
         )
         if not (priorityRainbow or emptyClimb or endZoneRestock) then return end
+        SQ.StockStartedAt = now
         SQ.StockUntil = now + 2.8
         SQ.StockCooldownUntil = now + (forced and 0.4 or (priorityRainbow and 5.0 or 12.0))
         return
@@ -5626,7 +5632,8 @@ local function ApplyBxhStockSchedule(totals, booth, lockMap, needsShelf, hasOrde
     if hasPassiveLow and not urgentDemand then
         SQ.NextPassiveStockAt = now + 10.0
     end
-    local hold = math.min(4.2, 1.4 + 0.65 * math.max(1, booth.free))
+    local hold = math.min(2.2, 0.8 + 0.35 * math.max(1, booth.free))
+    SQ.StockStartedAt = now
     SQ.StockUntil = now + hold
     local urgentGoal = needsShelf or hasOrderNeed or hasBox9Ready or hasRareToStock or boothStarved or forced
     SQ.StockCooldownUntil = now + (forced and 0.4 or (urgentGoal and 2.5 or 10.0))
@@ -5690,6 +5697,18 @@ local function StepStock(plotModel, _bzCf, lockMap)
     if now < SQ.StockUntil then
         if canStock or now < SQ.ForceStockUntil then
             SQ.PadBlockedSince = 0
+            if isBxh and SQ.Level >= 5 and (now - (SQ.StockStartedAt or now)) >= 0.65
+                and (not IsTierLocked(lockMap, 3) or not IsTierLocked(lockMap, 4))
+                and not needsShelf and not hasOrderNeed
+                and ((totals[9] or 0) == 0 or booth.free <= 0 or IsTierLocked(lockMap, 9))
+            then
+                local keepCfg = type(Config.SquishyKeepPerTier) == "table" and Config.SquishyKeepPerTier or nil
+                local _, rareStillNeed = SQ.HasRareToStock(totals, booth, lockMap, SQ.Demand.orderNeed, keepCfg)
+                if not rareStillNeed then
+                    ClearStockWindow()
+                    SQ.StockCooldownUntil = now + 2.5
+                end
+            end
         elseif SQ.PadBlockedSince == 0 then
             SQ.PadBlockedSince = now
         elseif (now - SQ.PadBlockedSince) >= 2.0 then
@@ -5708,6 +5727,7 @@ local function StepStock(plotModel, _bzCf, lockMap)
     if isBxh then
         ApplyBxhStockSchedule(totals, booth, lockMap, needsShelf, hasOrderNeed, now)
     else
+        SQ.StockStartedAt = now
         SQ.StockUntil = now + math.min(4.5, 1.2 + 0.5 * math.max(1, booth.free))
         local urgent = SQ.Demand.hasNeed or booth.occupied == 0
         SQ.StockCooldownUntil = now + (urgent and 1.0 or 4.0)
