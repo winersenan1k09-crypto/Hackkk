@@ -1000,9 +1000,42 @@ local DEBRIS_KEEP = {
 -- Hoverboards, Breakables, Orbs, Lootbags, Pets, Lootboxes) are never touched.
 local THINGS_STATIC = { "Ornaments", "Ski Chairs", "VictoryScene", "Effects", "LootboxGifts", "VFX", "AnimatedBreakables", "Sounds", "MasteryCapes" }
 
+local STORE_VISUAL_CLUTTER = {
+    RedCarpet = true,
+    Confetti = true,
+    Spotlight = true,
+    RAINBOW_PAD_ART = true,
+    PARTY_BOARDS = true,
+    PARTY_HINTS = true,
+    RushBanner1 = true,
+    RushBanner2 = true,
+    RushBanner3 = true,
+}
+
+local function IsBlockedClutterNode(d)
+    if not d then return false end
+    if d:IsA("BasePart") and d.CanCollide == true then return true end
+    return d:IsA("ClickDetector") or d:IsA("ProximityPrompt") or d:IsA("TouchTransmitter")
+        or d:IsA("RemoteEvent") or d:IsA("RemoteFunction") or d:IsA("LuaSourceContainer")
+        or d:IsA("LocalScript") or d:IsA("Script") or d:IsA("ModuleScript")
+end
+
+local function HasInteractiveDescendant(inst)
+    if IsBlockedClutterNode(inst) then return true end
+    local okD, desc = pcall(inst.GetDescendants, inst)
+    if not okD or type(desc) ~= "table" then return true end
+    for i = 1, #desc do
+        if IsBlockedClutterNode(desc[i]) then
+            return true
+        end
+    end
+    return false
+end
+
 local function IsStoreVisualClutter(ch)
-    local n = ch.Name
-    return n == "RedCarpet" or n == "Confetti" or n == "Spotlight"
+    local n = ch and ch.Name
+    if not n or not STORE_VISUAL_CLUTTER[n] then return false end
+    return not HasInteractiveDescendant(ch)
 end
 
 function CPU.IsWhitelisted(name)
@@ -1560,6 +1593,7 @@ local function QueueDimAndVfx(queue, dimQueue, root, dimVisuals)
         local d = desc[i]
         if d then
             local cn = d.ClassName
+            if cn == "Sound" and not d.Looped then continue end
             if cn and LEAF_VFX_CLASSES[cn] then
                 if not (cn == "Highlight" and d.Parent and d.Parent.Name == "RenderedEggs") then
                     EnqueueStrip(queue, d)
@@ -1654,6 +1688,9 @@ local function RunStripPass()
         local msModel = activeInst and activeInst:FindFirstChild("MysteryStore")
         if msModel then
             QueueChildren(queue, msModel, IsStoreVisualClutter)
+            if Config.Disable3D ~= false and Config.CPUSaver ~= false then
+                QueueDimAndVfx(queue, dimQueue, msModel, true)
+            end
         end
     end
     local okCh, wsKids = pcall(ws.GetChildren, ws)
