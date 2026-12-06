@@ -20,7 +20,7 @@
 local DK2_BUILD = {
     name = "Duckky",
     version = "1.0.21",
-    revision = "w56",
+    revision = "w57",
     modules = 7,
 }
 local DK2_DEFAULTS = {
@@ -68,7 +68,7 @@ local DK2_DEFAULTS = {
     SquishyBxhBox9Cap = 99,
     SquishyBxhOverflowB3Threshold = 5,
     SquishyBxhMaxPetsPerChest = 2,
-    SquishyBxhNormalMaxTargets = 15,
+    SquishyBxhNormalMaxTargets = 7,
     SquishyUseCocktailInBxh = true,
     SquishyRainbowFarm = true,
     SquishyRainbowStallHop = true,
@@ -146,7 +146,7 @@ local DK2_DEFAULTS = {
     CustomEggIncludeUnready = false,
     CustomEggIntervalSec = 0.4,
     AutoFruits = true,
-    FruitTargetStack = 20,
+    FruitTargetStack = 30,
     FruitMinMissing = 4,
     AutoCraft = true,
     AutoMakeGold = true,
@@ -931,7 +931,7 @@ local function NormalizeConfig(cfg, userKeys)
     cfg.SquishyBxhBox5Cap = math.max(1, math.floor(tonumber(cfg.SquishyBxhBox5Cap) or 99))
     cfg.SquishyBxhBox9Cap = math.max(1, math.floor(tonumber(cfg.SquishyBxhBox9Cap) or 99))
     cfg.SquishyBxhMaxPetsPerChest = math.clamp(math.floor(tonumber(cfg.SquishyBxhMaxPetsPerChest) or 2), 1, 99)
-    cfg.SquishyBxhNormalMaxTargets = math.clamp(math.floor(tonumber(cfg.SquishyBxhNormalMaxTargets) or 15), 1, 99)
+    cfg.SquishyBxhNormalMaxTargets = math.clamp(math.floor(tonumber(cfg.SquishyBxhNormalMaxTargets) or 7), 1, 99)
 
     if cfg.SquishyGoal == "bxh" then
         if not userKeys.SquishyBox5Target then cfg.SquishyBox5Target = cfg.SquishyBxhBox5Cap end
@@ -1323,9 +1323,42 @@ local DEBRIS_KEEP = {
 -- Hoverboards, Breakables, Orbs, Lootbags, Pets, Lootboxes) are never touched.
 local THINGS_STATIC = { "Ornaments", "Ski Chairs", "VictoryScene", "Effects", "LootboxGifts", "VFX", "AnimatedBreakables", "Sounds", "MasteryCapes" }
 
+local STORE_VISUAL_CLUTTER = {
+    RedCarpet = true,
+    Confetti = true,
+    Spotlight = true,
+    RAINBOW_PAD_ART = true,
+    PARTY_BOARDS = true,
+    PARTY_HINTS = true,
+    RushBanner1 = true,
+    RushBanner2 = true,
+    RushBanner3 = true,
+}
+
+local function IsBlockedClutterNode(d)
+    if not d then return false end
+    if d:IsA("BasePart") and d.CanCollide == true then return true end
+    return d:IsA("ClickDetector") or d:IsA("ProximityPrompt") or d:IsA("TouchTransmitter")
+        or d:IsA("RemoteEvent") or d:IsA("RemoteFunction") or d:IsA("LuaSourceContainer")
+        or d:IsA("LocalScript") or d:IsA("Script") or d:IsA("ModuleScript")
+end
+
+local function HasInteractiveDescendant(inst)
+    if IsBlockedClutterNode(inst) then return true end
+    local okD, desc = pcall(inst.GetDescendants, inst)
+    if not okD or type(desc) ~= "table" then return true end
+    for i = 1, #desc do
+        if IsBlockedClutterNode(desc[i]) then
+            return true
+        end
+    end
+    return false
+end
+
 local function IsStoreVisualClutter(ch)
-    local n = ch.Name
-    return n == "RedCarpet" or n == "Confetti" or n == "Spotlight"
+    local n = ch and ch.Name
+    if not n or not STORE_VISUAL_CLUTTER[n] then return false end
+    return not HasInteractiveDescendant(ch)
 end
 
 function CPU.IsWhitelisted(name)
@@ -1883,6 +1916,7 @@ local function QueueDimAndVfx(queue, dimQueue, root, dimVisuals)
         local d = desc[i]
         if d then
             local cn = d.ClassName
+            if cn == "Sound" and not d.Looped then continue end
             if cn and LEAF_VFX_CLASSES[cn] then
                 if not (cn == "Highlight" and d.Parent and d.Parent.Name == "RenderedEggs") then
                     EnqueueStrip(queue, d)
@@ -1977,6 +2011,9 @@ local function RunStripPass()
         local msModel = activeInst and activeInst:FindFirstChild("MysteryStore")
         if msModel then
             QueueChildren(queue, msModel, IsStoreVisualClutter)
+            if Config.Disable3D ~= false and Config.CPUSaver ~= false then
+                QueueDimAndVfx(queue, dimQueue, msModel, true)
+            end
         end
     end
     local okCh, wsKids = pcall(ws.GetChildren, ws)
@@ -3382,11 +3419,13 @@ local SQ = {
     LastJoinUid = {},
     LastJoinAt = {},
     Unlatched = {},
+    DeadUids = {},
     SteerCells = {},
     PetBuf = {},
     PetDeadNextAt = 0,
     LastDispatchAt = 0,
     TapIdx = 0,
+    NextTapAt = 0,
 
     OrbBorn = {},
     OrbStage = {},
@@ -4551,12 +4590,51 @@ local function MarkBreakablesDirty()
     SQ.PetDeadNextAt = 0
 end
 
+function SQ.IsDeadUid(uid)
+    local exp = SQ.DeadUids[tostring(uid)]
+    return exp ~= nil and exp > clock()
+end
+
+function SQ.MarkBreakableDead(uid, deadline)
+    if uid == nil then return end
+    local s = tostring(uid)
+    if s == "" then return end
+    SQ.DeadUids[s] = deadline
+    for euid, lockedUid in pairs(SQ.Sticky) do
+        if lockedUid == s then
+            SQ.Sticky[euid] = nil
+            SQ.LastJoinUid[euid] = nil
+            SQ.LastJoinAt[euid] = nil
+        end
+    end
+end
+
+function SQ.OnBreakablesDestroyed(arg)
+    if not DK2.IsAlive() then return end
+    SQ.BreakablesDirty = true
+    SQ.PetDeadNextAt = 0
+    if type(arg) ~= "table" then return end
+    local exp = clock() + 3.0
+    local single = arg.u or arg.uid
+    if single ~= nil then
+        SQ.MarkBreakableDead(single, exp)
+        return
+    end
+    for _, item in pairs(arg) do
+        if type(item) == "table" then
+            SQ.MarkBreakableDead(item.u or item.uid or item[1], exp)
+        elseif item ~= nil then
+            SQ.MarkBreakableDead(item, exp)
+        end
+    end
+end
+
 local function EnsureBreakableHook()
     local boundFolder = SQ.BreakHookFolder
     if SQ.DestroyedBound and boundFolder and boundFolder.Parent then return end
     if not SQ.DestroyedBound then
         local dest = Net.Fired("Breakables_Destroyed")
-        if dest and DK2.Bind(dest, MarkBreakablesDirty) then
+        if dest and DK2.Bind(dest, SQ.OnBreakablesDestroyed) then
             SQ.DestroyedBound = true
         end
     end
@@ -4567,7 +4645,7 @@ local function EnsureBreakableHook()
     DK2.Bind(folder.ChildRemoved, MarkBreakablesDirty)
 end
 
-local function LowerId(id)
+function SQ.LowerId(id)
     local low = SQ.LowerIds[id]
     if low then return low end
     if SQ.LowerIdCount >= 256 then
@@ -4581,7 +4659,7 @@ local function LowerId(id)
 end
 
 local function ScoreBreakable(bId, isSpecial, dist)
-    local low = LowerId(bId)
+    local low = SQ.LowerId(bId)
     if string.find(low, "rainbow chest", 1, true) then
         return 25000 - dist * 0.15
     elseif SQ.RainbowEndOpen and string.find(low, "vault", 1, true) then
@@ -4733,7 +4811,7 @@ end
 
 local function IsHeavyBreakable(cls, bId)
     if cls ~= "Normal" then return true end
-    local low = LowerId(bId)
+    local low = SQ.LowerId(bId)
     return string.find(low, "vault", 1, true) ~= nil or string.find(low, "safe", 1, true) ~= nil
 end
 
@@ -4753,6 +4831,7 @@ local function RefreshTargets(inStore, bzCf, bzSize)
 
     if map then
         for uid, data in pairs(map) do
+            if SQ.IsDeadUid(uid) then continue end
             local m = type(data) == "table" and data.model or nil
             if m and m.Parent and m:IsA("Model") then
                 local keep, pos, d2 = CheckTargetBounds(m, data.clientAttributes, inStore, bzCf, bzSize, myPos, radiusSq)
@@ -4767,7 +4846,7 @@ local function RefreshTargets(inStore, bzCf, bzSize)
         local folder = DK2.Things("Breakables")
         if folder then
             for _, child in ipairs(folder:GetChildren()) do
-                if child:IsA("Model") then
+                if child:IsA("Model") and not SQ.IsDeadUid(child.Name) then
                     local keep, pos, d2 = CheckTargetBounds(child, nil, inStore, bzCf, bzSize, myPos, radiusSq)
                     if keep then
                         local cls = tostring(child:GetAttribute("BreakableClass") or "Normal")
@@ -4818,7 +4897,7 @@ local function ModelInTrash(m)
 end
 
 local function TargetAlive(e)
-    return e ~= nil and not ModelInTrash(e.model)
+    return e ~= nil and (SQ.DeadUids[e.uid] or 0) <= clock() and not ModelInTrash(e.model)
 end
 
 local function ReadPetTarget(pet)
@@ -4856,26 +4935,29 @@ local function PickPetTargetEntry(petCount, petIdx, euid, n, focusAll, chestSpli
     if stickyUid then
         local sj = SQ.TargetIdx[stickyUid]
         if sj and sj <= n and aliveMap[sj] then
-            local capJ = (sj == 1 and chestSplit) and chestCap or maxPer
+            local capJ = (chestSplit and (sj == 1 or targets[sj].isChest)) and chestCap or maxPer
             if (engaged[stickyUid] or 0) < capJ then
                 return targets[sj]
             end
         end
     end
     local bestLoad, entry = math.huge, nil
-    local scanStart = (chestSplit and chestLoad >= chestCap) and 2 or 1
-    for j = scanStart, n do
+    local fbLoad, fbEntry = math.huge, nil
+    for j = 1, n do
         if not aliveMap[j] then continue end
         local e = targets[j]
         local load = engaged[e.uid] or 0
-        local capJ = (j == 1 and chestSplit) and chestCap or maxPer
-        if (not chestSplit or load < capJ or j > 1) and load < bestLoad then
+        local capJ = (chestSplit and (j == 1 or e.isChest)) and chestCap or maxPer
+        if (not chestSplit or load < capJ) and load < bestLoad then
             bestLoad = load
             entry = e
             if load == 0 then break end
+        elseif load < fbLoad then
+            fbLoad = load
+            fbEntry = e
         end
     end
-    return entry
+    return entry or fbEntry
 end
 
 local function SyncPetNetQueues(pet, euid, entryUid, targetTypeId, latch, steer, join, now)
@@ -4886,7 +4968,7 @@ local function SyncPetNetQueues(pet, euid, entryUid, targetTypeId, latch, steer,
         latch[euid] = false
         didLatch = true
     end
-    if SQ.LastJoinUid[euid] ~= entryUid or (now - (SQ.LastJoinAt[euid] or 0)) >= 2.0 then
+    if SQ.LastJoinUid[euid] ~= entryUid or (now - (SQ.LastJoinAt[euid] or 0)) >= 0.45 then
         SQ.LastJoinUid[euid] = entryUid
         SQ.LastJoinAt[euid] = now
         local cell = SQ.SteerCells[euid]
@@ -4942,8 +5024,12 @@ local function DispatchPets()
     local bxhGoal = DK2.IsBxhGoal()
     local effN = endZoneMode
         and mmin(n, mmax(1, mfloor(tonumber(Config.SquishyEndZoneMaxTargets) or 3)))
-        or (bxhGoal and mmin(n, mmax(1, mfloor(tonumber(Config.SquishyBxhNormalMaxTargets) or 15))) or n)
+        or (bxhGoal and mmin(n, mmax(1, mfloor(tonumber(Config.SquishyBxhNormalMaxTargets) or 7))) or n)
     local bxhSplit = (not endZoneMode) and bxhGoal and effN > 1
+    if bxhSplit then
+        effN = mmin(effN, mmax(1, mfloor(petCount * 0.5)))
+        bxhSplit = effN > 1
+    end
     local chestCap = bxhSplit and mmax(1, mfloor(tonumber(Config.SquishyBxhMaxPetsPerChest) or 2)) or petCount
     if bxhSplit and effN <= 3 then chestCap = mmax(chestCap, mceil(petCount / mmax(1, effN))) end
     local focusAll = (first ~= nil and aliveMap[1] == true) and (effN == 1 or ((not endZoneMode) and first.isChest and (not bxhSplit or petCount <= chestCap)))
@@ -5151,7 +5237,16 @@ local function CommitTapBatch(ufn, batch, count)
 end
 
 local function TapTarget(hrpPos)
+    do
+        if not SQ.RainbowEndOpen and DK2.IsBxhGoal() then
+            local tNow = clock()
+            if tNow < (SQ.NextTapAt or 0) then return false end
+            SQ.NextTapAt = tNow + 0.12
+        end
+    end
     local active = SQ.ActiveTarget
+    local endZone = SQ.RainbowEndOpen == true
+    local bxhNormal = (not endZone) and DK2.IsBxhGoal()
     local tappedUid = nil
     local fpsCap = tonumber(Config.FPSCap) or 0
     local burst = (Config.CPUSaver ~= false or fpsCap <= 15)
@@ -5160,9 +5255,9 @@ local function TapTarget(hrpPos)
     local hx, hz = hrpPos.X, hrpPos.Z
     local batch = SQ.TapBatch
     local batchN = 0
-    if active and active.isChest and not SQ.RainbowEndOpen then
+    if active and active.isChest and not endZone and (not bxhNormal or (SQ.RainbowPart or 0) >= 1) then
         local am = active.model
-        if am ~= nil and am.Parent ~= nil then
+        if am ~= nil and am.Parent ~= nil and not SQ.IsDeadUid(active.uid) then
             local dx, dz = hx - active.px, hz - active.pz
             if (dx * dx + dz * dz) <= rangeSq then
                 batchN = 1
@@ -5176,17 +5271,15 @@ local function TapTarget(hrpPos)
     end
     local n = SQ.TargetCount
     if n == 0 then return CommitTapBatch(ufn, batch, batchN) end
-    local endZone = SQ.RainbowEndOpen == true
-    local bxhNormal = (not endZone) and DK2.IsBxhGoal()
     local tapN = endZone
         and mmin(n, mmax(1, mfloor(tonumber(Config.SquishyEndZoneMaxTargets) or 3)))
-        or n
+        or (bxhNormal and mmin(n, mmax(1, mfloor(tonumber(Config.SquishyBxhNormalMaxTargets) or 7))) or n)
     local tUids, tModels, tPx, tPz = SQ.TargetUids, SQ.TargetModels, SQ.TargetPx, SQ.TargetPz
     local start = (SQ.TapIdx % tapN) + 1
     local maxQuota = endZone
         and (burst and mmin(6, tapN) or 1)
-        or (bxhNormal and mmin(6, tapN) or (burst and mmin(6, tapN) or 1))
-    local extraQuota = (tappedUid ~= nil and burst) and mmax(0, maxQuota - 1) or maxQuota
+        or (bxhNormal and mmin(2, tapN) or (burst and mmin(6, tapN) or 1))
+    local extraQuota = (tappedUid ~= nil and (burst or bxhNormal)) and mmax(0, maxQuota - 1) or maxQuota
     if extraQuota > 0 then
         local passes = (start > 1) and 2 or 1
         for pass = 1, passes do
@@ -5195,7 +5288,7 @@ local function TapTarget(hrpPos)
             for idx = lo, hi do
                 local uid = tUids[idx]
                 local em = tModels[idx]
-                if uid ~= tappedUid and em ~= nil and em.Parent ~= nil then
+                if uid ~= tappedUid and em ~= nil and em.Parent ~= nil and not SQ.IsDeadUid(uid) then
                     local dx, dz = hx - tPx[idx], hz - tPz[idx]
                     if (dx * dx + dz * dz) <= rangeSq then
                         SQ.TapIdx = idx
@@ -5594,7 +5687,7 @@ local function StepLocks(plot, lockMap)
     return lockMap
 end
 
-local function ClearStockWindow()
+function SQ.ClearStockWindow()
     SQ.StockUntil = 0
     SQ.PadBlockedSince = 0
 end
@@ -5608,7 +5701,7 @@ function SQ.HasRareToStock(totals, booth, lockMap, orderNeed, keep)
             hasRareInBag = true
             local bCnt = booth.tier[t] or 0
             local keepT = keep and math.max(0, math.floor(tonumber(keep[t]) or 0)) or 0
-            local minBoothT = (t == 4 and 3) or ((t >= 3 and 2) or 1)
+            local minBoothT = (t == 4 and 6) or ((t == 3 and 5) or ((t == 2 and 2) or 1))
             if bCnt == 0 or (orderNeed and (orderNeed[t] or 0) > bCnt) or (cnt > keepT and bCnt < minBoothT) then
                 hasRareToStock = true
             end
@@ -5626,7 +5719,12 @@ local function ApplyBxhStockSchedule(totals, booth, lockMap, needsShelf, hasOrde
     local t1MergePending = Config.SquishyAutoCombine ~= false and (totals[1] or 0) >= (k1 + r1)
     local hasRareInBag, hasRareToStock = SQ.HasRareToStock(totals, booth, lockMap, SQ.Demand.orderNeed, keep)
     local highTiersLocked = IsTierLocked(lockMap, 3) and IsTierLocked(lockMap, 4)
-    local t1StockAllowed = (SQ.Level < 5) or highTiersLocked
+    local b1OnBooth = booth.tier[1] or 0
+    local leftoverB1Slot = (not t1MergePending) and ((totals[1] or 0) >= 1)
+        and (((totals[1] or 0) + b1OnBooth) < (k1 + r1))
+        and (booth.occupied < 10) and (b1OnBooth < 4)
+        and (SQ.LastBox1SweepAt <= 0 or (now - SQ.LastBox1SweepAt) >= 10.0)
+    local t1StockAllowed = (SQ.Level < 5) or highTiersLocked or leftoverB1Slot
     local hasUnlockedBox = (t1StockAllowed and ((totals[1] or 0) >= 1)) or hasRareInBag
     local hasBox9Ready = ((totals[9] or 0) > 0) and (booth.free >= 1) and not IsTierLocked(lockMap, 9)
     local inRainbow = (SQ.RainbowPart or 0) >= 1 and SQ.RainbowPos ~= nil
@@ -5684,14 +5782,14 @@ end
 
 local function StepStock(plotModel, _bzCf, lockMap)
     if Config.SquishyAutoStock == false then
-        ClearStockWindow()
+        SQ.ClearStockWindow()
         return
     end
     local now = clock()
     local booth = SQ.Booth
     local pad = plotModel and plotModel:FindFirstChild("StockPad")
     if not (pad and pad:IsA("BasePart")) then
-        ClearStockWindow()
+        SQ.ClearStockWindow()
         return
     end
     lockMap = lockMap or ReadLockMap()
@@ -5723,7 +5821,7 @@ local function StepStock(plotModel, _bzCf, lockMap)
             or (((SQ.RainbowPart or 0) == 0 or SQ.RainbowPos == nil) and (needsShelf or hasOrderNeed)))
         and pad:GetAttribute("CanStock") ~= false and (booth.tier[1] or 0) >= 1
     if booth.free <= 0 and not canPadSwapFull then
-        ClearStockWindow()
+        SQ.ClearStockWindow()
         return
     end
     local inv = totals[1] or 0
@@ -5733,7 +5831,7 @@ local function StepStock(plotModel, _bzCf, lockMap)
         end
     end
     if inv <= 0 then
-        ClearStockWindow()
+        SQ.ClearStockWindow()
         return
     end
     local canStock = pad:GetAttribute("CanStock") ~= false
@@ -5748,14 +5846,14 @@ local function StepStock(plotModel, _bzCf, lockMap)
                 local keepCfg = type(Config.SquishyKeepPerTier) == "table" and Config.SquishyKeepPerTier or nil
                 local _, rareStillNeed = SQ.HasRareToStock(totals, booth, lockMap, SQ.Demand.orderNeed, keepCfg)
                 if not rareStillNeed then
-                    ClearStockWindow()
+                    SQ.ClearStockWindow()
                     SQ.StockCooldownUntil = now + 2.5
                 end
             end
         elseif SQ.PadBlockedSince == 0 then
             SQ.PadBlockedSince = now
         elseif (now - SQ.PadBlockedSince) >= 2.0 then
-            ClearStockWindow()
+            SQ.ClearStockWindow()
             SQ.StockCooldownUntil = now + 2.5
         end
         return
@@ -5777,7 +5875,7 @@ local function StepStock(plotModel, _bzCf, lockMap)
     end
 end
 
-local function PlaceRoot(hrp, target)
+function SQ.PlaceRoot(hrp, target)
     hrp.AssemblyLinearVelocity = Vector3.zero
     hrp.CFrame = CFrame.new(target)
 end
@@ -5800,7 +5898,7 @@ local function AnchorCharacter(bzCf)
     end
     local pos = hrp.Position
     if DK2.HorizontalDist(pos, target) > 4 or math.abs(pos.Y - target.Y) > 6 then
-        pcall(PlaceRoot, hrp, target)
+        pcall(SQ.PlaceRoot, hrp, target)
     end
 end
 
@@ -6710,8 +6808,9 @@ local function ResolveRecallPlan(plot, booth, d, totals, locks, isBxh, now)
             local mergeDue = (needToMerge >= 1 and excessB1 >= needToMerge)
                 and (bag1 >= 1 or excessB1 >= ratio1)
                 and (now - (SQ.LastBox1SweepAt or 0)) >= 5.0
-            local fullB1Sweep = (booth.free == 0 and b1OnBooth >= math.max(9, booth.maxSlots - 3) and bag1 >= k1)
             local rareReplaceSlots = (rareStockReady >= 2 and booth.free <= 1) and math.max(1, rareStockReady - booth.free) or 0
+            local fullB1Sweep = (booth.free == 0 and b1OnBooth >= math.max(9, booth.maxSlots - 3) and bag1 >= k1)
+                and ((bag1 + excessB1) >= (k1 + ratio1) or rareReplaceSlots >= 1)
             local forceRareReplace = (rareReplaceSlots >= 1 and excessB1 >= 1)
             if excessB1 >= 1 and (forceRareReplace or mergeDue or fullB1Sweep) then
                 isBox1Sweep = true
@@ -7263,9 +7362,12 @@ local function PruneExpiredTracking(now)
     for uid, untilAt in pairs(SQ.UpgradeFailUntil) do
         if now >= untilAt then SQ.UpgradeFailUntil[uid] = nil end
     end
+    for uid, untilAt in pairs(SQ.DeadUids) do
+        if now >= untilAt then SQ.DeadUids[uid] = nil end
+    end
 end
 
-local function FindRainbowFolder(plotModel)
+function SQ.FindRainbowFolder(plotModel)
     local things = DK2.Things()
     local ic = things and things:FindFirstChild("__INSTANCE_CONTAINER")
     local act = ic and ic:FindFirstChild("Active")
@@ -7316,7 +7418,7 @@ function SQ.RefreshRainbowContext(plotModel)
     SQ.RainbowPart = mclamp(mfloor(part), 1, 11)
     SQ.RainbowEndOpen = endOpen
 
-    local rb = FindRainbowFolder(plotModel)
+    local rb = SQ.FindRainbowFolder(plotModel)
     if endOpen then
         local ez = rb and rb:FindFirstChild("EndZone")
         local bounds = ez and ez:FindFirstChild("Bounds")
@@ -7383,7 +7485,7 @@ function SQ.RefreshRainbowContext(plotModel)
     end
 end
 
-local function ReadGumballTokens()
+function SQ.ReadGumballTokens()
     local amt = mfloor(tonumber(DK2.Currency("GumballTokens")) or 0)
     if amt >= 1 then return amt end
     local misc = DK2.Inventory("Misc")
@@ -7403,13 +7505,13 @@ function SQ.StepGumball(plot, plotModel, now)
         return false
     end
     if now < (SQ.NextGumballAt or 0) then return false end
-    local tokens = ReadGumballTokens()
+    local tokens = SQ.ReadGumballTokens()
     if tokens < 1 then
         SQ.GumballMoveUntil = 0
         SQ.NextGumballAt = now + 4
         return false
     end
-    local rb = FindRainbowFolder(plotModel)
+    local rb = SQ.FindRainbowFolder(plotModel)
     local gm = rb and rb:FindFirstChild("GumballMachine")
     local pad = gm and (gm:FindFirstChild("Pad") or gm.PrimaryPart or gm:FindFirstChildWhichIsA("BasePart"))
     if not (pad and pad:IsA("BasePart")) then
@@ -7549,6 +7651,7 @@ function SQ.StepMedium()
             SQ.LevelPlotId = nil
             SQ.BoothSlotsMaxed = false
             table.clear(SQ.RecallSkipUntil)
+            table.clear(SQ.DeadUids)
         end
         SQ.Plot = plot
         SQ.PlotModel = model
@@ -7689,6 +7792,8 @@ DK2.OnTeardown(function()
     SQ.BoothSlotsMaxed = false
     SQ.LastDispatchAt = 0
     SQ.TapBatchN = 0
+    SQ.NextTapAt = 0
+    table.clear(SQ.DeadUids)
     SQ.CustomersBound = false
     SQ.RushAttrBound = false
     SQ.OrderAttrBound = false
@@ -8157,7 +8262,7 @@ function CC.StepFruits()
     CC.FruitNextAt = now + 8
     DK2.Dirty.Fruit = false
 
-    local target = math.clamp(math.floor(tonumber(Config.FruitTargetStack) or 20), 1, 30)
+    local target = math.clamp(math.floor(tonumber(Config.FruitTargetStack) or 30), 1, 50)
     if type(fc.ComputeFruitQueueLimit) == "function" then
         local okL, lim = DK2.CallAsGame0(fc.ComputeFruitQueueLimit)
         if okL and type(lim) == "number" and lim >= 1 then target = math.min(target, math.floor(lim)) end
@@ -8559,6 +8664,7 @@ local ENCHANT_WEIGHTS_BXH = {
     ["Chest Breaker"] = 315,
     ["Super Lightning"] = 310,
     ["Explosive"] = 305,
+    ["Treasure Hunter"] = 295,
     ["Large Taps"] = 285,
     ["Blast"] = 278,
     ["Strong Pets"] = 210,
@@ -8566,7 +8672,6 @@ local ENCHANT_WEIGHTS_BXH = {
     ["Tap Power"] = 120,
     ["Speed"] = 95,
     ["Magnet"] = 70,
-    ["Treasure Hunter"] = 40,
     ["Coins"] = 30,
     ["Diamonds"] = 5,
 }
@@ -8660,6 +8765,12 @@ local function CanUseEnchantTier(mc, tier)
     return true
 end
 
+local function EnchantDupPenalty(id)
+    if id and SINGLE_COPY_ENCHANTS[id] then return 150 end
+    if id == "Treasure Hunter" then return 100 end
+    return 38
+end
+
 local function FindBestEnchant(inv, weights, eqUids, eqCounts, now, ignoreId, mc)
     local bestUid, bestScore, bestId, bestTier = nil, -1, nil, 1
     for uid, data in pairs(inv) do
@@ -8672,8 +8783,7 @@ local function FindBestEnchant(inv, weights, eqUids, eqCounts, now, ignoreId, mc
             if avail >= 1 and baseW and usedSame < maxCopies then
                 local tier = math.max(1, math.floor(tonumber(data.tn or data.tier or 1) or 1))
                 if CanUseEnchantTier(mc, tier) then
-                    local dupPen = SINGLE_COPY_ENCHANTS[data.id] and 150 or 38
-                    local sc = baseW + tier * 10 - usedSame * dupPen
+                    local sc = baseW + tier * 10 - usedSame * EnchantDupPenalty(data.id)
                     if sc > bestScore then
                         bestUid, bestScore, bestId, bestTier = uStr, sc, data.id, tier
                     end
@@ -8722,8 +8832,7 @@ local function ScanEquippedEnchants(inv, weights, eqMap, eqUids, eqCounts)
             local item = inv[uStr] or inv[rawUid]
             local tier = (type(item) == "table") and mmax(1, mfloor(tonumber(item.tn or item.tier or 1) or 1)) or 1
             local id = (type(item) == "table" and type(item.id) == "string") and item.id or nil
-            local dupPen = (id and SINGLE_COPY_ENCHANTS[id]) and 150 or 38
-            local copyPen = id and mmax(0, (eqCounts[id] or 1) - 1) * dupPen or 0
+            local copyPen = id and mmax(0, (eqCounts[id] or 1) - 1) * EnchantDupPenalty(id) or 0
             local sc = ((id and weights[id]) or 0) + tier * 10 - copyPen
             if sc < wScore then
                 wScore, wUid, wId, wSlot = sc, uStr, id, slotKey
