@@ -20,7 +20,7 @@
 local DK2_BUILD = {
     name = "Duckky",
     version = "1.0.21",
-    revision = "w52",
+    revision = "w53",
     modules = 7,
 }
 local DK2_DEFAULTS = {
@@ -5033,6 +5033,11 @@ local function ReadBooth(plot)
         if okS and type(b2) == "table" then raw = b2 end
     end
     local tiers = booth.tier
+    local prevMask, pBit = 0, 1
+    for t = 4, SQ.BOX_COUNT do
+        if (tiers[t] or 0) > 0 then prevMask = prevMask + pBit end
+        pBit = pBit * 2
+    end
     for t = 1, SQ.BOX_COUNT do tiers[t] = 0 end
     local slotTier = booth.slotTier
     for s = 1, 16 do slotTier[s] = 0 end
@@ -5051,6 +5056,14 @@ local function ReadBooth(plot)
                 end
             end
         end
+    end
+    local nextMask, nBit = 0, 1
+    for t = 4, SQ.BOX_COUNT do
+        if (tiers[t] or 0) > 0 then nextMask = nextMask + nBit end
+        nBit = nBit * 2
+    end
+    if nextMask ~= prevMask then
+        SQ.Timers.Locks = 0
     end
     booth.occupied = occupied
     booth.free = mmax(0, booth.maxSlots - occupied)
@@ -5106,16 +5119,21 @@ local function FlushCombineLog(force)
     DK2.Log("INFO", "Combined boxes: %s", table.concat(parts, ", "))
 end
 
-local function HasSurplusT9ForTier(tier, totals, booth)
-    if not booth or (booth.maxSlots or 0) < 12 then return false end
+local function HasSurplusT9ForTier(tier, totals, booth, ramp)
+    if not booth or (booth.maxSlots or 0) < 8 then return false end
     local t9 = (totals[9] or 0) + ((booth.tier and booth.tier[9]) or 0)
-    return (tier == 8 and t9 >= 3) or (tier == 7 and t9 >= 4) or (tier == 6 and t9 >= 5)
+    if ramp and t9 >= 1 and tier >= 6 and tier <= 8 then
+        return true
+    end
+    return ((tier == 8 or tier == 7) and t9 >= 2)
+        or ((tier == 6 or tier == 5) and t9 >= 3)
+        or (tier == 4 and t9 >= 4 and (booth.maxSlots or 0) >= 12)
 end
 
-local function ComputeCombineSets(tier, ratio, keep, demand, isBxh, totals, protectRare)
+local function ComputeCombineSets(tier, ratio, keep, demand, isBxh, totals, protectRare, ramp)
     local reserve = keep and math.max(0, math.floor(tonumber(keep[tier]) or 0)) or 0
     if isBxh then
-        if HasSurplusT9ForTier(tier, totals, SQ.Booth) and (SQ.Booth.tier[tier] or 0) == 0 then
+        if HasSurplusT9ForTier(tier, totals, SQ.Booth, ramp) and (SQ.Booth.tier[tier] or 0) == 0 then
             reserve = math.max(reserve, 1)
         end
     else
@@ -5170,12 +5188,13 @@ local function StepCombine(plot)
     local protectRare = Config.SquishyProtectRareBoxes == true
     local demand = SQ.Demand
     local isBxh = DK2.IsBxhGoal()
+    local ramp = isBxh and Config.SquishyAutoLevelUp ~= false and SQ.Level < SQ.MAX_LEVEL and SQ.Level <= 6 and (NextLevelPrice(SQ.Level + 1) or 0) > SQ.Coins
     local stockingNow = now < SQ.StockUntil
     -- Server enforces a ~0.45-0.5s global debounce across BX_Merge calls; merge max 1 batch per 0.55s tick.
     for tier = 1, 8 do
         if stockingNow and tier == 1 then continue end
         local ratio = ratios[tier] or 5
-        local sets = ComputeCombineSets(tier, ratio, keep, demand, isBxh, totals, protectRare)
+        local sets = ComputeCombineSets(tier, ratio, keep, demand, isBxh, totals, protectRare, ramp)
         if sets < 1 then continue end
         local stacks = SQ.BoxStacks[tier]
         for s = 1, SQ.BoxStackN[tier] do
@@ -5232,17 +5251,17 @@ local function StepLocks(plot, lockMap)
     local protectRare = Config.SquishyProtectRareBoxes == true
     local demand = SQ.Demand
     local nextPrice = (SQ.Level < SQ.MAX_LEVEL) and NextLevelPrice(SQ.Level + 1) or nil
-    local earlyRamp = isBxh and SQ.Level <= 4 and nextPrice ~= nil and SQ.Coins < nextPrice
+    local earlyRamp = isBxh and Config.SquishyAutoLevelUp ~= false and SQ.Level < SQ.MAX_LEVEL and SQ.Level <= 6 and nextPrice ~= nil and SQ.Coins < nextPrice
     for tier = SQ.BOX_COUNT, 2, -1 do
         local wantLock = stockTiers[tier] == false
         if isBxh then
             if tier == 9 then
                 wantLock = false
-            elseif tier >= 6 and HasSurplusT9ForTier(tier, SQ.BoxTotals, SQ.Booth) then
-                wantLock = false
+            elseif tier >= 4 and HasSurplusT9ForTier(tier, SQ.BoxTotals, SQ.Booth, earlyRamp) then
+                wantLock = (SQ.Booth.tier[tier] or 0) >= math.max(1, demand.orderNeed[tier] or 0)
             elseif tier >= 4 then
                 wantLock = true
-            elseif earlyRamp and tier == 2 then
+            elseif earlyRamp and tier == 2 and SQ.Level <= 5 then
                 wantLock = false
             end
         elseif protectRare and tier >= 3 and not wantLock then
@@ -6280,7 +6299,7 @@ local function ResolveRecallPlan(plot, booth, d, totals, locks, isBxh, now)
             end
         end
         if isBxh and recallTier == 0 then
-            for t = SQ.BOX_COUNT, 6, -1 do
+            for t = SQ.BOX_COUNT, 4, -1 do
                 if (totals[t] or 0) > 0 and (booth.tier[t] or 0) == 0 and not IsTierLocked(locks, t) then
                     recallTier = t
                     break
