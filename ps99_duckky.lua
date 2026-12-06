@@ -20,7 +20,7 @@
 local DK2_BUILD = {
     name = "Duckky",
     version = "1.0.21",
-    revision = "w55",
+    revision = "w56",
     modules = 7,
 }
 local DK2_DEFAULTS = {
@@ -68,7 +68,7 @@ local DK2_DEFAULTS = {
     SquishyBxhBox9Cap = 99,
     SquishyBxhOverflowB3Threshold = 5,
     SquishyBxhMaxPetsPerChest = 6,
-    SquishyBxhNormalMaxTargets = 5,
+    SquishyBxhNormalMaxTargets = 1,
     SquishyUseCocktailInBxh = true,
     SquishyRainbowFarm = true,
     SquishyRainbowStallHop = true,
@@ -83,8 +83,8 @@ local DK2_DEFAULTS = {
     SquishyKeepPerTier = {
         0,
         0,
-        30,
-        12,
+        18,
+        6,
         0,
         0,
         0,
@@ -840,7 +840,7 @@ local function NormalizeSquishyTrading(cfg, userKeys)
         if st.AutoCombine.Enable ~= nil then cfg.SquishyAutoCombine = st.AutoCombine.Enable == true end
         local boxes = st.AutoCombine.Boxes
         if type(boxes) == "table" then
-            local keep = DeepCopy(type(cfg.SquishyKeepPerTier) == "table" and cfg.SquishyKeepPerTier or { 0, 0, 30, 12, 0, 0, 0, 0 })
+            local keep = DeepCopy(type(cfg.SquishyKeepPerTier) == "table" and cfg.SquishyKeepPerTier or { 0, 0, 18, 6, 0, 0, 0, 0 })
             for tier = 1, 8 do
                 local rule = ResolveElbansBoxRule(boxes, tier)
                 if rule == true then
@@ -931,11 +931,11 @@ local function NormalizeConfig(cfg, userKeys)
     cfg.SquishyBxhBox5Cap = math.max(1, math.floor(tonumber(cfg.SquishyBxhBox5Cap) or 99))
     cfg.SquishyBxhBox9Cap = math.max(1, math.floor(tonumber(cfg.SquishyBxhBox9Cap) or 99))
     cfg.SquishyBxhMaxPetsPerChest = math.clamp(math.floor(tonumber(cfg.SquishyBxhMaxPetsPerChest) or 6), 1, 99)
-    cfg.SquishyBxhNormalMaxTargets = math.clamp(math.floor(tonumber(cfg.SquishyBxhNormalMaxTargets) or 5), 1, 99)
+    cfg.SquishyBxhNormalMaxTargets = math.clamp(math.floor(tonumber(cfg.SquishyBxhNormalMaxTargets) or 1), 1, 99)
 
     if cfg.SquishyGoal == "bxh" then
         if not userKeys.SquishyBox5Target then cfg.SquishyBox5Target = cfg.SquishyBxhBox5Cap end
-        if not userKeys.SquishyKeepPerTier then cfg.SquishyKeepPerTier = { 0, 0, 30, userKeys.SquishyBxhBox4Buffer and buf4 or 12, 0, 0, 0, 0 } end
+        if not userKeys.SquishyKeepPerTier then cfg.SquishyKeepPerTier = { 0, 0, 18, userKeys.SquishyBxhBox4Buffer and buf4 or 6, 0, 0, 0, 0 } end
         if not userKeys.SquishyStockTiers then cfg.SquishyStockTiers = { true, false, true, true, false, false, false, false, true } end
         if not userKeys.SquishyProtectRareBoxes then cfg.SquishyProtectRareBoxes = false end
         if cfg.SquishyUseCocktailInBxh == true and not userKeys.Potions and type(cfg.Potions) == "table" then
@@ -4864,7 +4864,7 @@ local function DispatchPets()
     local bxhGoal = DK2.IsBxhGoal()
     local effN = endZoneMode
         and mmin(n, mmax(1, mfloor(tonumber(Config.SquishyEndZoneMaxTargets) or 3)))
-        or (bxhGoal and mmin(n, mmax(1, mfloor(tonumber(Config.SquishyBxhNormalMaxTargets) or 5))) or n)
+        or (bxhGoal and mmin(n, mmax(1, mfloor(tonumber(Config.SquishyBxhNormalMaxTargets) or 1))) or n)
     local bxhSplit = (not endZoneMode) and bxhGoal and effN > 1
     local chestCap = bxhSplit and mmax(1, mfloor(tonumber(Config.SquishyBxhMaxPetsPerChest) or 6)) or petCount
     if bxhSplit and effN <= 3 then chestCap = mmax(chestCap, mceil(petCount / mmax(1, effN))) end
@@ -5098,12 +5098,16 @@ local function TapTarget(hrpPos)
     end
     local n = SQ.TargetCount
     if n == 0 then return CommitTapBatch(ufn, batch, batchN) end
-    local tapN = SQ.RainbowEndOpen
+    local endZone = SQ.RainbowEndOpen == true
+    local bxhNormal = (not endZone) and DK2.IsBxhGoal()
+    local tapN = endZone
         and mmin(n, mmax(1, mfloor(tonumber(Config.SquishyEndZoneMaxTargets) or 3)))
-        or (DK2.IsBxhGoal() and mmin(n, mmax(1, mfloor(tonumber(Config.SquishyBxhNormalMaxTargets) or 5))) or n)
+        or n
     local tUids, tModels, tPx, tPz = SQ.TargetUids, SQ.TargetModels, SQ.TargetPx, SQ.TargetPz
     local start = (SQ.TapIdx % tapN) + 1
-    local maxQuota = burst and mmin(6, tapN) or 1
+    local maxQuota = endZone
+        and (burst and mmin(6, tapN) or 1)
+        or (bxhNormal and mmin(2, tapN) or (burst and mmin(6, tapN) or 1))
     local extraQuota = (tappedUid ~= nil and burst) and mmax(0, maxQuota - 1) or maxQuota
     if extraQuota > 0 then
         local passes = (start > 1) and 2 or 1
@@ -5559,6 +5563,11 @@ local function ApplyBxhStockSchedule(totals, booth, lockMap, needsShelf, hasOrde
         and (booth.occupied < boothFloor) and hasUnlockedBox
     local boothStarved = boothEmpty or (needsShelf and booth.occupied <= math.max(5, boothStarvedMin))
     if t1MergePending and not hasOrderNeed and not forced and not (hasBox9Ready or boothStarved or hasRareInBag) then
+        return
+    end
+    if (not forced) and (not hasOrderNeed) and (not hasBox9Ready) and (not needsShelf)
+        and (not hasRareInBag)
+        and (booth.occupied >= 8) and ((booth.tier[1] or 0) >= 4) then
         return
     end
     local urgentDemand = needsShelf or hasOrderNeed or hasBox9Ready or hasSurplusFloor or (booth.occupied <= 2) or forced
@@ -6554,25 +6563,37 @@ local function ResolveRecallPlan(plot, booth, d, totals, locks, isBxh, now)
         end
     end
     local isBox1Sweep = false
+    local sweepCap = 0
     local ratio1 = SQ.COMBINE_RATIOS[1] or SQ.COMBINE_RATIO
     local keepCfg = type(Config.SquishyKeepPerTier) == "table" and Config.SquishyKeepPerTier or nil
     local k1 = keepCfg and math.max(0, math.floor(tonumber(keepCfg[1]) or 0)) or 0
     local b1OnBooth = booth.tier[1] or 0
     local nonB1 = math.max(0, booth.occupied - b1OnBooth)
-    local keepBoothB1 = (k1 == 0)
-        and ((nonB1 >= 4) and 2 or 4)
-        or math.max(4, math.floor(booth.maxSlots * 0.45))
-    if isBxh and recallTier == 0 and b1OnBooth > keepBoothB1 then
-        local recallableB1 = CountRecallableBox1(plot, booth, SQ.RecallSkipUntil, now)
-        local excessB1 = math.min(recallableB1, b1OnBooth - keepBoothB1)
-        local bag1 = totals[1] or 0
-        local needToMerge = (k1 + ratio1) - bag1
-        if excessB1 >= 1 and ((needToMerge >= 1 and excessB1 >= needToMerge)
-            or (booth.free == 0 and b1OnBooth >= math.max(9, booth.maxSlots - 3) and bag1 >= k1)) then
-            isBox1Sweep = true
+    if isBxh and recallTier == 0 then
+        local rareStockReady = (not IsTierLocked(locks, 3) and (totals[3] or 0) or 0)
+            + (not IsTierLocked(locks, 4) and (totals[4] or 0) or 0)
+        local keepBoothB1 = (k1 == 0)
+            and ((rareStockReady >= 6 and nonB1 >= 6) and 0
+                or (nonB1 >= 4 and 1 or 4))
+            or math.max(4, math.floor(booth.maxSlots * 0.45))
+        if b1OnBooth > keepBoothB1 then
+            local recallableB1 = CountRecallableBox1(plot, booth, SQ.RecallSkipUntil, now)
+            local excessB1 = math.min(recallableB1, b1OnBooth - keepBoothB1)
+            local bag1 = totals[1] or 0
+            local needToMerge = (k1 + ratio1) - bag1
+            local mergeSweep = (needToMerge >= 1 and excessB1 >= needToMerge)
+            local fullB1Sweep = (booth.free == 0 and b1OnBooth >= math.max(9, booth.maxSlots - 3) and bag1 >= k1)
+            local rareReplaceSlots = (rareStockReady >= 2 and booth.free <= 1) and math.max(1, rareStockReady - booth.free) or 0
+            local forceRareReplace = (rareReplaceSlots >= 1 and excessB1 >= 1)
+            if excessB1 >= 1 and (forceRareReplace or mergeSweep or fullB1Sweep) then
+                isBox1Sweep = true
+                sweepCap = (mergeSweep or fullB1Sweep)
+                    and math.min(2, excessB1)
+                    or math.min(2, excessB1, rareReplaceSlots)
+            end
         end
     end
-    return recallTier, isOrderRace, isBox1Sweep
+    return recallTier, isOrderRace, isBox1Sweep, sweepCap
 end
 
 local function ClassifyRecallFailure(skipMap, bestSlot, tNow, err)
@@ -6612,7 +6633,7 @@ function ECO.StepRecall(plot, model, lockMap)
     local isBxh = DK2.IsBxhGoal()
     local locks = lockMap or ReadLockMap()
 
-    local recallTier, isOrderRace, isBox1Sweep = ResolveRecallPlan(plot, booth, d, totals, locks, isBxh, now)
+    local recallTier, isOrderRace, isBox1Sweep, sweepCap = ResolveRecallPlan(plot, booth, d, totals, locks, isBxh, now)
     if recallTier <= 1 and not isBox1Sweep then return false end
     if not isBox1Sweep and (booth.free > 0 or pad:GetAttribute("CanStock") ~= false) then return false end
 
@@ -6623,9 +6644,10 @@ function ECO.StepRecall(plot, model, lockMap)
 
     local cap = isBox1Sweep and 2 or (isBxh and recallTier or math.min(3, recallTier))
     local skipMap = SQ.RecallSkipUntil
+    local targetRecalls = isBox1Sweep and math.max(1, math.min(2, sweepCap)) or 1
     local recalled, attempts, maxAttempts = 0, 0, math.min(booth.maxSlots + 1, 5)
     local lastSlot = nil
-    while recalled < 1 and attempts < maxAttempts do
+    while recalled < targetRecalls and attempts < maxAttempts do
         if not DK2.IsRunning() or DK2.IsTradeActive() then break end
         if attempts >= 1 then task.wait(0.32) end
         local tNow = clock()
@@ -6657,7 +6679,12 @@ function ECO.StepRecall(plot, model, lockMap)
             ReadBoxes(true)
             StepCombine(plot)
             SQ.LastBox1SweepAt = endNow
-            if SQ.BoxTotals[1] > 0 and not d.hasNeed then
+            local rareReady = (not IsTierLocked(locks, 3) and (SQ.BoxTotals[3] or 0) or 0)
+                + (not IsTierLocked(locks, 4) and (SQ.BoxTotals[4] or 0) or 0)
+            if rareReady >= math.max(1, booth.free) or (SQ.BoxTotals[1] or 0) == 0 then
+                SQ.StockCooldownUntil = 0
+                SQ.ForceStockUntil = endNow + 3
+            elseif SQ.BoxTotals[1] > 0 and not d.hasNeed then
                 -- Keep unmerged Box 1 in bag briefly instead of bouncing it right back to StockPad.
                 SQ.StockCooldownUntil = math.max(SQ.StockCooldownUntil, endNow + 2.5)
             end
@@ -7626,6 +7653,7 @@ local CC = {
     OpenFailUntil = {},
     UltNextAt = 0,
     UltCooldownUntil = 0,
+    UltEquipNextAt = 0,
     EventUpgNextAt = 0,
     EventUpgFailUntil = {},
     CustomEggNextAt = 0,
@@ -8398,19 +8426,19 @@ local ENCHANT_WEIGHTS_FARM = {
 }
 
 local ENCHANT_WEIGHTS_BXH = {
-    ["Chest Breaker"] = 196,
-    ["Happy Pets"] = 194,
-    ["Super Lightning"] = 190,
-    ["Explosive"] = 188,
-    ["Blast"] = 184,
-    ["Large Taps"] = 180,
-    ["Strong Pets"] = 128,
-    ["Criticals"] = 124,
-    ["Treasure Hunter"] = 120,
-    ["Tap Power"] = 96,
-    ["Speed"] = 88,
+    ["Happy Pets"] = 320,
+    ["Chest Breaker"] = 315,
+    ["Super Lightning"] = 310,
+    ["Explosive"] = 305,
+    ["Large Taps"] = 285,
+    ["Blast"] = 278,
+    ["Strong Pets"] = 210,
+    ["Criticals"] = 175,
+    ["Tap Power"] = 120,
+    ["Speed"] = 95,
     ["Magnet"] = 70,
-    ["Coins"] = 45,
+    ["Treasure Hunter"] = 40,
+    ["Coins"] = 30,
     ["Diamonds"] = 5,
 }
 
@@ -8703,15 +8731,10 @@ function CC.StepEnchants()
     return changed
 end
 
-local function StepUltimate(now)
-    if Config.AutoUltimate == false or now < CC.UltNextAt or now < CC.UltCooldownUntil then return false end
-    CC.UltNextAt = now + 2
-    local sq = DK2.Squishy
-    if sq and (sq.TargetCount or 0) <= 0 then return false end
-    local uc = DK2.Mod("UltimateCmds")
-    if not uc or type(uc.GetEquippedItem) ~= "function" or type(uc.Activate) ~= "function" then return false end
+local function ReadEquippedUltId(uc)
+    if type(uc.GetEquippedItem) ~= "function" then return nil end
     local okEq, eq = DK2.CallAsGame0(uc.GetEquippedItem)
-    if not okEq or eq == nil then return false end
+    if not okEq or eq == nil then return nil end
     local idStr = nil
     if type(eq) == "string" then
         idStr = eq
@@ -8725,15 +8748,89 @@ local function StepUltimate(now)
             if okId and type(gid) == "string" then idStr = gid end
         end
     end
+    return (type(idStr) == "string" and idStr ~= "") and idStr or nil
+end
+
+local function CheckUltCharged(uc, idStr)
+    if type(uc.IsCharged) ~= "function" then return true end
+    local dir = DK2.Mod("Directory")
+    local ultDir = dir and DK2.DirLookup(dir, "Ultimates") or nil
+    local uDir = ultDir and DK2.DirLookup(ultDir, idStr) or nil
+    if uDir ~= nil then
+        local okU, chU = DK2.CallAsGame1(uc.IsCharged, uDir)
+        if okU and type(chU) == "boolean" then return chU end
+    end
+    local okS, chS = DK2.CallAsGame1(uc.IsCharged, idStr)
+    return okS and chS == true
+end
+
+local function FindOwnedUltimate(li, id)
+    local finder = li.Ultimate(id)
+    if type(finder) == "table" and type(finder.FindAny) == "function" then
+        return finder:FindAny()
+    end
+    return nil
+end
+
+local function TryPreferPetSurge(uc, idStr, now)
+    if idStr == "Pet Surge" or not DK2.IsBxhGoal() or now < CC.UltEquipNextAt then
+        return idStr
+    end
+    local save = DK2.SaveGet(false)
+    local ults = save and type(save.Inventory) == "table" and save.Inventory.Ultimate or nil
+    if type(ults) ~= "table" then return idStr end
+    local ownsSurge = false
+    for _, u in pairs(ults) do
+        if type(u) == "table" and u.id == "Pet Surge" then
+            ownsSurge = true
+            break
+        end
+    end
+    if not ownsSurge then return idStr end
+    CC.UltEquipNextAt = now + 30
+    local okN, resN = Net.Invoke("Ultimates: Equip", "Pet Surge")
+    local equipped = (okN and resN == true)
+    if not equipped and type(uc.Equip) == "function" then
+        local li = DK2.Mod("LibItems")
+        if li and type(li.Ultimate) == "function" then
+            local okFind, list = pcall(FindOwnedUltimate, li, "Pet Surge")
+            local owned = (okFind and type(list) == "table") and list[1] or nil
+            if owned ~= nil then
+                local okEq, resEq = DK2.CallAsGame1(uc.Equip, owned)
+                if okEq and resEq == true then equipped = true end
+            end
+        end
+    end
+    if not equipped and okN and resN ~= false and ReadEquippedUltId(uc) == "Pet Surge" then
+        equipped = true
+    end
+    if equipped then
+        DK2.MarkDirty()
+        DK2.Log("INFO", "Switched Ultimate -> [Pet Surge].")
+        return "Pet Surge"
+    end
+    return idStr
+end
+
+local function StepUltimate(now)
+    if Config.AutoUltimate == false or now < CC.UltNextAt or now < CC.UltCooldownUntil then return false end
+    CC.UltNextAt = now + 2
+    local sq = DK2.Squishy
+    if sq and (sq.TargetCount or 0) <= 0 then return false end
+    local uc = DK2.Mod("UltimateCmds")
+    if not uc or type(uc.GetEquippedItem) ~= "function" or type(uc.Activate) ~= "function" then return false end
+    local idStr = ReadEquippedUltId(uc)
+    if idStr and type(uc.IsActive) == "function" then
+        local okA, act = DK2.CallAsGame1(uc.IsActive, idStr)
+        if okA and act == true then return false end
+    end
+    idStr = TryPreferPetSurge(uc, idStr, now)
     if type(idStr) ~= "string" or idStr == "" then return false end
     if type(uc.IsActive) == "function" then
         local okA, act = DK2.CallAsGame1(uc.IsActive, idStr)
         if okA and act == true then return false end
     end
-    if type(uc.IsCharged) == "function" then
-        local okC, ch = DK2.CallAsGame1(uc.IsCharged, idStr)
-        if not (okC and ch == true) then return false end
-    end
+    if not CheckUltCharged(uc, idStr) then return false end
     local okAct, res, err = DK2.CallAsGame1(uc.Activate, idStr)
     if okAct and res == true then
         CC.UltCooldownUntil = now + 8
@@ -8742,10 +8839,10 @@ local function StepUltimate(now)
     end
     if not okAct then
         DK2.LogThrottled("ult_err", 60, "WARN", "Ultimate [%s] Activate error: %s", idStr, tostring(res))
-        CC.UltCooldownUntil = now + 30
+        CC.UltCooldownUntil = now + 15
     else
         DK2.LogThrottled("ult_skip", 180, "INFO", "Ultimate [%s] not ready/allowed: %s", idStr, tostring(err))
-        CC.UltCooldownUntil = now + 180
+        CC.UltCooldownUntil = now + 30
     end
     return false
 end
@@ -9217,6 +9314,9 @@ DK2.OnTeardown(function()
     CC.EnchantMasteryLvl = -1
     CC.LockedMaxSlots = nil
     CC.LockedSlotsUntil = 0
+    CC.UltNextAt = 0
+    CC.UltCooldownUntil = 0
+    CC.UltEquipNextAt = 0
     SyncEggOpeningFrontend(false)
 end)
 end
