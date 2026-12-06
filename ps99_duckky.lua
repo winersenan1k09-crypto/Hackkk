@@ -67,8 +67,8 @@ local DK2_DEFAULTS = {
     SquishyBxhBox5Cap = 99,
     SquishyBxhBox9Cap = 99,
     SquishyBxhOverflowB3Threshold = 5,
-    SquishyBxhMaxPetsPerChest = 6,
-    SquishyBxhNormalMaxTargets = 1,
+    SquishyBxhMaxPetsPerChest = 2,
+    SquishyBxhNormalMaxTargets = 15,
     SquishyUseCocktailInBxh = true,
     SquishyRainbowFarm = true,
     SquishyRainbowStallHop = true,
@@ -83,8 +83,8 @@ local DK2_DEFAULTS = {
     SquishyKeepPerTier = {
         0,
         2,
-        6,
-        3,
+        4,
+        1,
         0,
         0,
         0,
@@ -840,7 +840,7 @@ local function NormalizeSquishyTrading(cfg, userKeys)
         if st.AutoCombine.Enable ~= nil then cfg.SquishyAutoCombine = st.AutoCombine.Enable == true end
         local boxes = st.AutoCombine.Boxes
         if type(boxes) == "table" then
-            local keep = DeepCopy(type(cfg.SquishyKeepPerTier) == "table" and cfg.SquishyKeepPerTier or { 0, 2, 6, 3, 0, 0, 0, 0 })
+            local keep = DeepCopy(type(cfg.SquishyKeepPerTier) == "table" and cfg.SquishyKeepPerTier or { 0, 2, 4, 1, 0, 0, 0, 0 })
             for tier = 1, 8 do
                 local rule = ResolveElbansBoxRule(boxes, tier)
                 if rule == true then
@@ -930,12 +930,12 @@ local function NormalizeConfig(cfg, userKeys)
     cfg.SquishyBxhBox4Buffer = buf4
     cfg.SquishyBxhBox5Cap = math.max(1, math.floor(tonumber(cfg.SquishyBxhBox5Cap) or 99))
     cfg.SquishyBxhBox9Cap = math.max(1, math.floor(tonumber(cfg.SquishyBxhBox9Cap) or 99))
-    cfg.SquishyBxhMaxPetsPerChest = math.clamp(math.floor(tonumber(cfg.SquishyBxhMaxPetsPerChest) or 6), 1, 99)
-    cfg.SquishyBxhNormalMaxTargets = math.clamp(math.floor(tonumber(cfg.SquishyBxhNormalMaxTargets) or 1), 1, 99)
+    cfg.SquishyBxhMaxPetsPerChest = math.clamp(math.floor(tonumber(cfg.SquishyBxhMaxPetsPerChest) or 2), 1, 99)
+    cfg.SquishyBxhNormalMaxTargets = math.clamp(math.floor(tonumber(cfg.SquishyBxhNormalMaxTargets) or 15), 1, 99)
 
     if cfg.SquishyGoal == "bxh" then
         if not userKeys.SquishyBox5Target then cfg.SquishyBox5Target = cfg.SquishyBxhBox5Cap end
-        if not userKeys.SquishyKeepPerTier then cfg.SquishyKeepPerTier = { 0, 2, 6, userKeys.SquishyBxhBox4Buffer and buf4 or 3, 0, 0, 0, 0 } end
+        if not userKeys.SquishyKeepPerTier then cfg.SquishyKeepPerTier = { 0, 2, 4, userKeys.SquishyBxhBox4Buffer and buf4 or 1, 0, 0, 0, 0 } end
         if not userKeys.SquishyStockTiers then cfg.SquishyStockTiers = { true, true, true, true, false, false, false, false, true } end
         if not userKeys.SquishyProtectRareBoxes then cfg.SquishyProtectRareBoxes = false end
         if cfg.SquishyUseCocktailInBxh == true and not userKeys.Potions and type(cfg.Potions) == "table" then
@@ -4864,9 +4864,9 @@ local function DispatchPets()
     local bxhGoal = DK2.IsBxhGoal()
     local effN = endZoneMode
         and mmin(n, mmax(1, mfloor(tonumber(Config.SquishyEndZoneMaxTargets) or 3)))
-        or (bxhGoal and mmin(n, mmax(1, mfloor(tonumber(Config.SquishyBxhNormalMaxTargets) or 1))) or n)
+        or (bxhGoal and mmin(n, mmax(1, mfloor(tonumber(Config.SquishyBxhNormalMaxTargets) or 15))) or n)
     local bxhSplit = (not endZoneMode) and bxhGoal and effN > 1
-    local chestCap = bxhSplit and mmax(1, mfloor(tonumber(Config.SquishyBxhMaxPetsPerChest) or 6)) or petCount
+    local chestCap = bxhSplit and mmax(1, mfloor(tonumber(Config.SquishyBxhMaxPetsPerChest) or 2)) or petCount
     if bxhSplit and effN <= 3 then chestCap = mmax(chestCap, mceil(petCount / mmax(1, effN))) end
     local focusAll = (first ~= nil and aliveMap[1] == true) and (effN == 1 or ((not endZoneMode) and first.isChest and (not bxhSplit or petCount <= chestCap)))
     local chestSplit = (not endZoneMode) and (not focusAll) and bxhSplit and (first ~= nil and aliveMap[1] == true) and first.isChest
@@ -5107,7 +5107,7 @@ local function TapTarget(hrpPos)
     local start = (SQ.TapIdx % tapN) + 1
     local maxQuota = endZone
         and (burst and mmin(6, tapN) or 1)
-        or (bxhNormal and mmin(2, tapN) or (burst and mmin(6, tapN) or 1))
+        or (bxhNormal and mmin(6, tapN) or (burst and mmin(6, tapN) or 1))
     local extraQuota = (tappedUid ~= nil and burst) and mmax(0, maxQuota - 1) or maxQuota
     if extraQuota > 0 then
         local passes = (start > 1) and 2 or 1
@@ -5530,7 +5530,7 @@ function SQ.HasRareToStock(totals, booth, lockMap, orderNeed, keep)
             hasRareInBag = true
             local bCnt = booth.tier[t] or 0
             local keepT = keep and math.max(0, math.floor(tonumber(keep[t]) or 0)) or 0
-            local minBoothT = (t >= 3 and 2) or 1
+            local minBoothT = (t == 4 and 3) or ((t >= 3 and 2) or 1)
             if bCnt == 0 or (orderNeed and (orderNeed[t] or 0) > bCnt) or (cnt > keepT and bCnt < minBoothT) then
                 hasRareToStock = true
             end
@@ -5547,7 +5547,9 @@ local function ApplyBxhStockSchedule(totals, booth, lockMap, needsShelf, hasOrde
     local r1 = ratios[1] or 5
     local t1MergePending = Config.SquishyAutoCombine ~= false and (totals[1] or 0) >= (k1 + r1)
     local hasRareInBag, hasRareToStock = SQ.HasRareToStock(totals, booth, lockMap, SQ.Demand.orderNeed, keep)
-    local hasUnlockedBox = ((totals[1] or 0) >= 1) or hasRareInBag
+    local highTiersLocked = IsTierLocked(lockMap, 3) and IsTierLocked(lockMap, 4)
+    local t1StockAllowed = (SQ.Level < 5) or highTiersLocked
+    local hasUnlockedBox = (t1StockAllowed and ((totals[1] or 0) >= 1)) or hasRareInBag
     local hasBox9Ready = ((totals[9] or 0) > 0) and (booth.free >= 1) and not IsTierLocked(lockMap, 9)
     local inRainbow = (SQ.RainbowPart or 0) >= 1 and SQ.RainbowPos ~= nil
     if inRainbow then
@@ -5572,9 +5574,10 @@ local function ApplyBxhStockSchedule(totals, booth, lockMap, needsShelf, hasOrde
     end
     local boothStarvedMin = math.max(4, math.floor(booth.maxSlots * 0.4))
     local boothFloor = math.min(booth.maxSlots - 1, math.max(6, math.floor(booth.maxSlots * 0.65)))
-    local boothEmpty = booth.occupied <= boothStarvedMin and (hasUnlockedBox or hasBox9Ready)
+    local actionableBox = (t1StockAllowed and ((totals[1] or 0) >= 1)) or hasRareToStock
+    local boothEmpty = booth.occupied <= boothStarvedMin and (actionableBox or hasBox9Ready)
     local hasSurplusFloor = (not t1MergePending or hasRareToStock) and (booth.free >= 2)
-        and (booth.occupied < boothFloor) and hasUnlockedBox
+        and (booth.occupied < boothFloor) and actionableBox
     local boothStarved = boothEmpty or (needsShelf and booth.occupied <= math.max(5, boothStarvedMin))
     if t1MergePending and not hasOrderNeed and not forced and not (hasBox9Ready or boothStarved or hasRareToStock) then
         return
@@ -5584,8 +5587,8 @@ local function ApplyBxhStockSchedule(totals, booth, lockMap, needsShelf, hasOrde
         and (booth.occupied >= boothFloor) and ((booth.tier[1] or 0) >= 3 or booth.occupied >= 10) then
         return
     end
-    local urgentDemand = needsShelf or hasOrderNeed or hasBox9Ready or hasRareToStock or hasSurplusFloor or (booth.occupied <= 2) or forced
-    local hasPassiveLow = (not t1MergePending or hasRareToStock) and hasUnlockedBox
+    local urgentDemand = needsShelf or hasOrderNeed or hasBox9Ready or hasRareToStock or hasSurplusFloor or (booth.occupied <= 2 and actionableBox) or forced
+    local hasPassiveLow = (not t1MergePending or hasRareToStock) and actionableBox
         and booth.occupied <= math.max(5, math.floor(booth.maxSlots * 0.5)) and now >= (SQ.NextPassiveStockAt or 0)
     if not (urgentDemand or hasPassiveLow) then
         return
@@ -6667,7 +6670,7 @@ function ECO.StepRecall(plot, model, lockMap)
 
     local recallTier, isOrderRace, isBox1Sweep, sweepCap = ResolveRecallPlan(plot, booth, d, totals, locks, isBxh, now)
     if recallTier <= 1 and not isBox1Sweep then return false end
-    if not isBox1Sweep and (booth.free > 0 or pad:GetAttribute("CanStock") ~= false) then return false end
+    if not isBox1Sweep and booth.free > 0 then return false end
 
     local cd = isOrderRace and 0.5 or (isBox1Sweep and 0.5 or 1.5)
     if (now - SQ.LastRecallAt) < cd then return false end
