@@ -4410,6 +4410,58 @@ function SQ.PivotRootNear(hrp, targetPos)
     hrp.CFrame = CFrame.new(targetPos + Vector3.new(0, 3, 0))
 end
 
+function SQ.GetInstPos(inst)
+    if not inst then return nil end
+    if inst:IsA("BasePart") then return inst.Position end
+    if inst:IsA("PVInstance") then
+        local okG, piv = pcall(inst.GetPivot, inst)
+        if okG and piv then return piv.Position end
+    end
+    return nil
+end
+
+function SQ.FindWorldEnterPos(tpFolder, hrp)
+    if not tpFolder then return nil end
+    local curWorld = SQ.WORLD_BY_PLACE[game.PlaceId]
+    local anchorPos = nil
+    local children = tpFolder:GetChildren()
+    if curWorld then
+        for i = 1, #children do
+            local c = children[i]
+            if c.Name == "LeaveTeleport" then
+                local w = tonumber(c:GetAttribute("WorldNumber"))
+                if w == curWorld then
+                    anchorPos = SQ.GetInstPos(c)
+                    if anchorPos then break end
+                end
+            end
+        end
+    end
+    local refPos = anchorPos or (hrp and hrp.Position) or nil
+    local bestPos, bestDist = nil, math.huge
+    for pass = 1, 2 do
+        for i = 1, #children do
+            local c = children[i]
+            local match = (pass == 1 and c.Name == "Enter") or (pass == 2 and c.Name == "EnterTeleport")
+            if match then
+                local pos = SQ.GetInstPos(c)
+                if pos then
+                    local d = refPos and DK2.HorizontalDist(refPos, pos) or 0
+                    if d < bestDist then
+                        bestDist, bestPos = d, pos
+                    end
+                end
+            end
+        end
+        if bestPos then break end
+    end
+    if anchorPos and bestDist > 250 then
+        -- Stay on current world's LeaveTeleport rather than pivoting to another world's unloaded Enter pad over void.
+        return anchorPos
+    end
+    return bestPos
+end
+
 local function StepEnsureStore()
     local nowCheck = clock()
     if TryTargetWorldTeleport(nowCheck) or nowCheck < SQ.UniqueHopUntil then
@@ -4453,24 +4505,15 @@ local function StepEnsureStore()
             local instFolder = things and things:FindFirstChild("Instances")
             local msFolder = instFolder and instFolder:FindFirstChild(SQ.INSTANCE_ID)
             local tpFolder = msFolder and msFolder:FindFirstChild("Teleports")
-            local ent = tpFolder and (tpFolder:FindFirstChild("Enter") or tpFolder:FindFirstChild("EnterTeleport") or tpFolder:FindFirstChildWhichIsA("BasePart"))
-            if ent then
-                local okP, entPos = false, nil
-                if ent:IsA("BasePart") then
-                    okP, entPos = true, ent.Position
-                elseif ent:IsA("PVInstance") then
-                    local okG, piv = pcall(ent.GetPivot, ent)
-                    if okG and piv then okP, entPos = true, piv.Position end
+            local hrp = DK2.HRP()
+            local entPos = SQ.FindWorldEnterPos(tpFolder, hrp)
+            if entPos then
+                if DK2.LP and type(DK2.LP.RequestStreamAroundAsync) == "function" then
+                    pcall(DK2.LP.RequestStreamAroundAsync, DK2.LP, entPos, 4)
                 end
-                if okP and entPos then
-                    if DK2.LP and type(DK2.LP.RequestStreamAroundAsync) == "function" then
-                        pcall(DK2.LP.RequestStreamAroundAsync, DK2.LP, entPos, 4)
-                    end
-                    local hrp = DK2.HRP()
-                    if hrp and DK2.HorizontalDist(hrp.Position, entPos) > 45 then
-                        local okMove = pcall(SQ.PivotRootNear, hrp, entPos)
-                        if okMove then task.wait(0.6) end
-                    end
+                if hrp and (DK2.HorizontalDist(hrp.Position, entPos) > 45 or hrp.Position.Y < -50) then
+                    local okMove = pcall(SQ.PivotRootNear, hrp, entPos)
+                    if okMove then task.wait(0.6) end
                 end
             end
             Net.Fire1("Instancing_PrepareEnter", SQ.INSTANCE_ID)
