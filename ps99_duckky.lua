@@ -72,7 +72,7 @@ local DK2_DEFAULTS = {
     SquishyUseCocktailInBxh = true,
     SquishyRainbowFarm = true,
     SquishyRainbowStallHop = true,
-    SquishyEndZoneFarm = true,
+    SquishyEndZoneFarm = false,
     SquishyGumballAutoCrank = true,
     SquishyBulkBuyerMaxTier = 3,
     SquishyBulkBuyerMaxLevel = 4,
@@ -938,6 +938,7 @@ local function NormalizeConfig(cfg, userKeys)
         if not userKeys.SquishyKeepPerTier then cfg.SquishyKeepPerTier = { 0, 2, 4, userKeys.SquishyBxhBox4Buffer and buf4 or 1, 0, 0, 0, 0 } end
         if not userKeys.SquishyStockTiers then cfg.SquishyStockTiers = { true, true, true, true, false, false, false, false, true } end
         if not userKeys.SquishyProtectRareBoxes then cfg.SquishyProtectRareBoxes = false end
+        if not userKeys.SquishyEndZoneFarm then cfg.SquishyEndZoneFarm = false end
         if cfg.SquishyUseCocktailInBxh == true and not userKeys.Potions and type(cfg.Potions) == "table" then
             EnsureListItem(cfg.Potions, "The Cocktail")
         end
@@ -4399,6 +4400,11 @@ local function PrepareOutsideWorld(ic, now)
     return true
 end
 
+function SQ.PivotRootNear(hrp, targetPos)
+    hrp.AssemblyLinearVelocity = Vector3.zero
+    hrp.CFrame = CFrame.new(targetPos + Vector3.new(0, 3, 0))
+end
+
 local function StepEnsureStore()
     local nowCheck = clock()
     if TryTargetWorldTeleport(nowCheck) or nowCheck < SQ.UniqueHopUntil then
@@ -4438,6 +4444,30 @@ local function StepEnsureStore()
     if type(ic.HeldModel) == "function" then
         local okH, held = pcall(ic.HeldModel, SQ.INSTANCE_ID)
         if not (okH and held ~= nil) then
+            local things = DK2.Things()
+            local instFolder = things and things:FindFirstChild("Instances")
+            local msFolder = instFolder and instFolder:FindFirstChild(SQ.INSTANCE_ID)
+            local tpFolder = msFolder and msFolder:FindFirstChild("Teleports")
+            local ent = tpFolder and (tpFolder:FindFirstChild("Enter") or tpFolder:FindFirstChild("EnterTeleport") or tpFolder:FindFirstChildWhichIsA("BasePart"))
+            if ent then
+                local okP, entPos = false, nil
+                if ent:IsA("BasePart") then
+                    okP, entPos = true, ent.Position
+                elseif ent:IsA("PVInstance") then
+                    local okG, piv = pcall(ent.GetPivot, ent)
+                    if okG and piv then okP, entPos = true, piv.Position end
+                end
+                if okP and entPos then
+                    if DK2.LP and type(DK2.LP.RequestStreamAroundAsync) == "function" then
+                        pcall(DK2.LP.RequestStreamAroundAsync, DK2.LP, entPos, 4)
+                    end
+                    local hrp = DK2.HRP()
+                    if hrp and DK2.HorizontalDist(hrp.Position, entPos) > 45 then
+                        local okMove = pcall(SQ.PivotRootNear, hrp, entPos)
+                        if okMove then task.wait(0.25) end
+                    end
+                end
+            end
             Net.Fire1("Instancing_PrepareEnter", SQ.INSTANCE_ID)
         end
     end
@@ -7305,7 +7335,7 @@ local function ReadGumballTokens()
 end
 
 function SQ.StepGumball(plot, plotModel, now)
-    if Config.SquishyGumballAutoCrank == false or not SQ.RainbowEndOpen or now < SQ.StockUntil then
+    if Config.SquishyGumballAutoCrank == false or (SQ.RainbowPart or 0) < 11 or now < SQ.StockUntil then
         SQ.GumballMoveUntil = 0
         return false
     end
@@ -7411,7 +7441,7 @@ local function StepMediumPlotOps(plot, model, bzCf, farm)
     StepStock(model, bzCf, lockMap)
     AnchorCharacter(bzCf)
     worked = StepUpgrades() or worked
-    if farm and Config.AutoEvent ~= false and (SQ.RainbowPart or 0) == 0 and SQ.TargetCount <= 1 and (clock() - SQ.EnteredAt) >= 12 then
+    if farm and Config.AutoEvent ~= false and SQ.RainbowPos == nil and SQ.TargetCount <= 1 and (clock() - SQ.EnteredAt) >= 12 then
         local nowEmpty = clock()
         if SQ.ZeroTargetsSince == 0 then
             SQ.ZeroTargetsSince = nowEmpty
@@ -7429,7 +7459,7 @@ local function StepMediumPlotOps(plot, model, bzCf, farm)
     end
     DK2.Stats.Phase = (clock() < SQ.StockUntil) and "Stocking"
         or (SQ.RainbowEndOpen and "EndZone"
-        or ((SQ.RainbowPart or 0) >= 1 and "Rainbow" or "Farming"))
+        or (SQ.RainbowPos ~= nil and "Rainbow" or "Farming"))
     return worked
 end
 
