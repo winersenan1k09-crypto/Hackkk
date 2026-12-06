@@ -5521,13 +5521,7 @@ local function ClearStockWindow()
     SQ.PadBlockedSince = 0
 end
 
-local function ApplyBxhStockSchedule(totals, booth, lockMap, needsShelf, hasOrderNeed, now)
-    local forced = now < SQ.ForceStockUntil
-    local keep = type(Config.SquishyKeepPerTier) == "table" and Config.SquishyKeepPerTier or nil
-    local k1 = keep and math.max(0, math.floor(tonumber(keep[1]) or 0)) or 0
-    local ratios = SyncCombineRatios(now)
-    local r1 = ratios[1] or 5
-    local t1MergePending = Config.SquishyAutoCombine ~= false and (totals[1] or 0) >= (k1 + r1)
+function SQ.HasRareToStock(totals, booth, lockMap, orderNeed, keep)
     local hasRareInBag = false
     local hasRareToStock = false
     for t = 2, SQ.BOX_COUNT do
@@ -5537,11 +5531,22 @@ local function ApplyBxhStockSchedule(totals, booth, lockMap, needsShelf, hasOrde
             local bCnt = booth.tier[t] or 0
             local keepT = keep and math.max(0, math.floor(tonumber(keep[t]) or 0)) or 0
             local minBoothT = (t >= 3 and 2) or 1
-            if bCnt == 0 or (SQ.Demand.orderNeed[t] or 0) > bCnt or (cnt > keepT and bCnt < minBoothT) then
+            if bCnt == 0 or (orderNeed and (orderNeed[t] or 0) > bCnt) or (cnt > keepT and bCnt < minBoothT) then
                 hasRareToStock = true
             end
         end
     end
+    return hasRareInBag, hasRareToStock
+end
+
+local function ApplyBxhStockSchedule(totals, booth, lockMap, needsShelf, hasOrderNeed, now)
+    local forced = now < SQ.ForceStockUntil
+    local keep = type(Config.SquishyKeepPerTier) == "table" and Config.SquishyKeepPerTier or nil
+    local k1 = keep and math.max(0, math.floor(tonumber(keep[1]) or 0)) or 0
+    local ratios = SyncCombineRatios(now)
+    local r1 = ratios[1] or 5
+    local t1MergePending = Config.SquishyAutoCombine ~= false and (totals[1] or 0) >= (k1 + r1)
+    local hasRareInBag, hasRareToStock = SQ.HasRareToStock(totals, booth, lockMap, SQ.Demand.orderNeed, keep)
     local hasUnlockedBox = ((totals[1] or 0) >= 1) or hasRareInBag
     local hasBox9Ready = ((totals[9] or 0) > 0) and (booth.free >= 1) and not IsTierLocked(lockMap, 9)
     local inRainbow = (SQ.RainbowPart or 0) >= 1 and SQ.RainbowPos ~= nil
@@ -6707,7 +6712,9 @@ function ECO.StepRecall(plot, model, lockMap)
             SQ.LastBox1SweepAt = endNow
             local rareReady = (not IsTierLocked(locks, 3) and (SQ.BoxTotals[3] or 0) or 0)
                 + (not IsTierLocked(locks, 4) and (SQ.BoxTotals[4] or 0) or 0)
-            if rareReady >= math.max(1, booth.free) or (SQ.BoxTotals[1] or 0) == 0 then
+            local keepCfg = type(Config.SquishyKeepPerTier) == "table" and Config.SquishyKeepPerTier or nil
+            local _, rareToStock = SQ.HasRareToStock(SQ.BoxTotals, booth, locks, d.orderNeed, keepCfg)
+            if rareToStock and rareReady >= math.max(1, booth.free) then
                 SQ.StockCooldownUntil = 0
                 SQ.ForceStockUntil = endNow + 3
             elseif SQ.BoxTotals[1] > 0 and not d.hasNeed then
