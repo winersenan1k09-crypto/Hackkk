@@ -20,7 +20,7 @@
 local DK2_BUILD = {
     name = "Duckky",
     version = "1.0.21",
-    revision = "w50",
+    revision = "w51",
     modules = 7,
 }
 local DK2_DEFAULTS = {
@@ -4019,6 +4019,8 @@ local function StepUniqueServer(now)
     EnsureTeleportFailHook()
     if (now - DK2.StartClock) < 10 or now < SQ.UniqueHopUntil or now < SQ.NextServerCheckAt then return false end
     SQ.NextServerCheckAt = now + 12
+    -- Never hop out of MysteryStore during an active Giant Rainbow window (resets obby chest progress & booths).
+    if SQ.InStore and (SQ.RainbowPart or 0) >= 1 then return false end
 
     local myUid = tostring(DK2.LP and DK2.LP.UserId or "")
     local myJob = tostring(game.JobId or "")
@@ -5091,9 +5093,19 @@ local function FlushCombineLog(force)
     DK2.Log("INFO", "Combined boxes: %s", table.concat(parts, ", "))
 end
 
+local function HasSurplusT9ForTier(tier, totals, booth)
+    if not booth or (booth.maxSlots or 0) < 12 then return false end
+    local t9 = (totals[9] or 0) + ((booth.tier and booth.tier[9]) or 0)
+    return (tier == 8 and t9 >= 3) or (tier == 7 and t9 >= 4) or (tier == 6 and t9 >= 5)
+end
+
 local function ComputeCombineSets(tier, ratio, keep, demand, isBxh, totals, protectRare)
     local reserve = keep and math.max(0, math.floor(tonumber(keep[tier]) or 0)) or 0
-    if not isBxh then
+    if isBxh then
+        if HasSurplusT9ForTier(tier, totals, SQ.Booth) and (SQ.Booth.tier[tier] or 0) == 0 then
+            reserve = math.max(reserve, 1)
+        end
+    else
         reserve = math.max(reserve, demand.orderNeed[tier] or 0)
         if protectRare and tier >= 3 and demand.wanted[tier] and SQ.Booth.tier[tier] == 0 then
             reserve = reserve + 1
@@ -5213,6 +5225,8 @@ local function StepLocks(plot, lockMap)
         if isBxh then
             if tier == 9 then
                 wantLock = false
+            elseif tier >= 6 and HasSurplusT9ForTier(tier, SQ.BoxTotals, SQ.Booth) then
+                wantLock = false
             elseif tier >= 4 then
                 wantLock = true
             elseif earlyRamp and tier == 2 then
@@ -5259,11 +5273,16 @@ local function ApplyBxhStockSchedule(totals, booth, lockMap, needsShelf, hasOrde
     local hasBox9Ready = ((totals[9] or 0) > 0) and (booth.free >= 1) and not IsTierLocked(lockMap, 9)
     local inRainbow = (SQ.RainbowPart or 0) >= 1 and SQ.RainbowPos ~= nil
     if inRainbow then
-        -- During Giant Rainbow / EndZone, only hop back to StockPad for T9 (390,625 pts) or forced order recall.
-        local urgentRainbow = hasBox9Ready or forced
-        if not urgentRainbow then return end
+        local priorityRainbow = hasBox9Ready or forced
+        local emptyClimb = (booth.occupied == 0) and ((totals[1] or 0) >= 1)
+        local crankingNow = SQ.RainbowEndOpen and now < (SQ.GumballMoveUntil or 0)
+        local endZoneRestock = SQ.RainbowEndOpen and not crankingNow and (
+            needsShelf or hasOrderNeed
+            or (booth.occupied <= math.max(3, math.floor(booth.maxSlots * 0.5)) and (totals[1] or 0) >= 1)
+        )
+        if not (priorityRainbow or emptyClimb or endZoneRestock) then return end
         SQ.StockUntil = now + 2.8
-        SQ.StockCooldownUntil = now + 5.0
+        SQ.StockCooldownUntil = now + (forced and 0.4 or (priorityRainbow and 5.0 or 12.0))
         return
     end
     local boothEmpty = booth.occupied <= 3 and ((totals[1] or 0) >= 1 or hasBox9Ready or (totals[9] or 0) > 0)
@@ -6248,8 +6267,11 @@ local function ResolveRecallPlan(plot, booth, d, totals, locks, isBxh, now)
             end
         end
         if isBxh and recallTier == 0 then
-            if (totals[9] or 0) > 0 and (booth.tier[9] or 0) == 0 and not IsTierLocked(locks, 9) then
-                recallTier = 9
+            for t = SQ.BOX_COUNT, 6, -1 do
+                if (totals[t] or 0) > 0 and (booth.tier[t] or 0) == 0 and not IsTierLocked(locks, t) then
+                    recallTier = t
+                    break
+                end
             end
         end
     end
@@ -6951,7 +6973,7 @@ function SQ.StepGumball(plot, plotModel, now)
     local targetPos = pad.Position + UP_OFFSET
     SQ.GumballPos = targetPos
     local hrp = DK2.HRP()
-    if hrp and (hrp.Position - targetPos).Magnitude > 7 then
+    if hrp and (hrp.Position - targetPos).Magnitude > 4.5 then
         SQ.GumballMoveUntil = now + 4.5
         return true
     end
@@ -6964,6 +6986,13 @@ function SQ.StepGumball(plot, plotModel, now)
         DK2.MarkDirty()
         DK2.Log("INFO", "Cranked Gumball Machine x%d (%d tokens left).", cnt, rem)
         return true
+    end
+    local es = string.lower(tostring(err or ""))
+    if string.find(es, "closer", 1, true) or string.find(es, "end of the rainbow", 1, true) then
+        SQ.GumballMoveUntil = now + 2.5
+        SQ.NextGumballAt = now + 1.0
+        DK2.LogThrottled("sq_gm", 30, "INFO", "Waiting to approach Gumball Machine (%s).", tostring(err))
+        return false
     end
     SQ.GumballMoveUntil = 0
     SQ.NextGumballAt = now + 3
