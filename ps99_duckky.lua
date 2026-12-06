@@ -7879,6 +7879,7 @@ local CC = {
     EnchantsRev = -1,
     EnchantFailUntil = {},
     EnchantMasteryLvl = -1,
+    KnownUnlockedSlots = 0,
     LockedMaxSlots = nil,
     LockedSlotsUntil = 0,
     CustomWeights = nil,
@@ -8726,6 +8727,21 @@ local function EquipEnchantUid(encCmds, uid)
     return Net.Fire1("Enchants_Equip", uid)
 end
 
+local function CountEquippedEnchants(eqMap)
+    local cnt = 0
+    for _, rawUid in pairs(eqMap) do
+        if tostring(rawUid) ~= "" then cnt = cnt + 1 end
+    end
+    return cnt
+end
+
+local function HasEquippedUid(eqMap, uidStr)
+    for _, rawUid in pairs(eqMap) do
+        if tostring(rawUid) == uidStr then return true end
+    end
+    return false
+end
+
 local function UnequipEnchantSlot(encCmds, slotKey, uid)
     local slotNum = tonumber(slotKey)
     local cleared = false
@@ -8736,16 +8752,18 @@ local function UnequipEnchantSlot(encCmds, slotKey, uid)
         cleared = okU and resU ~= false
     end
     if not cleared then return false end
-    task.wait(0.35)
-    local fresh = DK2.SaveGet(true)
-    local eq = fresh and type(fresh.EquippedEnchants) == "table" and fresh.EquippedEnchants or nil
-    if eq then
-        local cur = eq[tostring(slotKey)]
-        if cur ~= nil and tostring(cur) == tostring(uid) then
-            return false
+    local slotStr, uidStr = tostring(slotKey), tostring(uid)
+    for _ = 1, 6 do
+        task.wait(0.14)
+        local fresh = DK2.SaveGet(true)
+        local eq = fresh and type(fresh.EquippedEnchants) == "table" and fresh.EquippedEnchants or nil
+        if not eq then return true end
+        local cur = eq[slotStr]
+        if cur == nil or tostring(cur) ~= uidStr then
+            return true
         end
     end
-    return true
+    return false
 end
 
 local function CurrentEnchantMastery()
@@ -8811,11 +8829,18 @@ local function ResolveMaxEnchantSlots(encCmds, now)
     return maxSlots
 end
 
-local function ScanEquippedEnchants(inv, weights, eqMap, eqUids, eqCounts)
+local function ReadEquippedSlotScore(inv, weights, rawUid, uStr, eqCounts)
+    local item = inv[uStr] or inv[rawUid]
+    local tier = (type(item) == "table") and mmax(1, mfloor(tonumber(item.tn or item.tier or 1) or 1)) or 1
+    local id = (type(item) == "table" and type(item.id) == "string") and item.id or nil
+    local copyPen = id and mmax(0, (eqCounts[id] or 1) - 1) * EnchantDupPenalty(id) or 0
+    return id, ((id and weights[id]) or 0) + tier * 10 - copyPen
+end
+
+local function ScanEquippedEnchants(inv, eqMap, eqUids, eqCounts)
     table.clear(eqUids)
     table.clear(eqCounts)
     local cnt = 0
-    local wUid, wId, wSlot, wScore = nil, nil, nil, math.huge
     for _, rawUid in pairs(eqMap) do
         local uStr = tostring(rawUid)
         if uStr ~= "" then
@@ -8826,42 +8851,57 @@ local function ScanEquippedEnchants(inv, weights, eqMap, eqUids, eqCounts)
             if id then eqCounts[id] = (eqCounts[id] or 0) + 1 end
         end
     end
+    return cnt
+end
+
+local function FindBestSlotUpgrade(inv, weights, eqMap, eqUids, eqCounts, now, mc)
+    local upSlot, upUid, bestGain = nil, nil, 0
+    local outUid, outId, outTier = nil, nil, 1
     for slotKey, rawUid in pairs(eqMap) do
         local uStr = tostring(rawUid)
         if uStr ~= "" then
-            local item = inv[uStr] or inv[rawUid]
-            local tier = (type(item) == "table") and mmax(1, mfloor(tonumber(item.tn or item.tier or 1) or 1)) or 1
-            local id = (type(item) == "table" and type(item.id) == "string") and item.id or nil
-            local copyPen = id and mmax(0, (eqCounts[id] or 1) - 1) * EnchantDupPenalty(id) or 0
-            local sc = ((id and weights[id]) or 0) + tier * 10 - copyPen
-            if sc < wScore then
-                wScore, wUid, wId, wSlot = sc, uStr, id, slotKey
+            local slotId, slotScore = ReadEquippedSlotScore(inv, weights, rawUid, uStr, eqCounts)
+            local candUid, candScore, candId, candTier = FindBestEnchant(inv, weights, eqUids, eqCounts, now, slotId, mc)
+            if candUid and candUid ~= uStr then
+                local gain = candScore - slotScore
+                if gain >= 8 and gain > bestGain then
+                    upSlot, upUid, bestGain = slotKey, uStr, gain
+                    outUid, outId, outTier = candUid, candId, candTier
+                end
             end
         end
     end
-    return cnt, wUid, wId, wSlot, wScore
+    return upSlot, upUid, outUid, outId, outTier
 end
 
-local function TryUpgradeWeakestEnchant(encCmds, inv, weights, eqUids, eqCounts, weakUid, weakId, weakSlot, weakScore, now, mc)
-    local bestUid, bestScore, bestId, bestTier = FindBestEnchant(inv, weights, eqUids, eqCounts, now, weakId, mc)
-    if not bestUid or bestUid == weakUid or bestScore < (weakScore + 8) then
-        return false
-    end
-    local swapped = false
-    if UnequipEnchantSlot(encCmds, weakSlot, weakUid) and EquipEnchantUid(encCmds, bestUid) then
-        task.wait(0.35)
-        local swappedSave = DK2.SaveGet(true)
-        local eqAfter = swappedSave and type(swappedSave.EquippedEnchants) == "table" and swappedSave.EquippedEnchants or nil
-        local newVal = eqAfter and eqAfter[tostring(weakSlot)] or nil
-        if eqAfter == nil or (newVal ~= nil and tostring(newVal) ~= weakUid) then
-            swapped = true
-            DK2.Log("INFO", "Upgraded Enchant -> [%s Tier %d].", tostring(bestId), bestTier)
+local function WaitEquipSettled(bestUid, minCnt)
+    local bestStr = tostring(bestUid)
+    for _ = 1, 7 do
+        task.wait(0.16)
+        local fresh = DK2.SaveGet(true)
+        local eq = fresh and type(fresh.EquippedEnchants) == "table" and fresh.EquippedEnchants or nil
+        if not eq then return true end
+        if HasEquippedUid(eq, bestStr) and CountEquippedEnchants(eq) >= minCnt then
+            return true
         end
     end
-    if not swapped then
-        local tNow = clock()
-        CC.EnchantFailUntil[bestUid] = tNow + 180
-        CC.EnchantFailUntil[weakUid] = tNow + 180
+    return false
+end
+
+local function TryUpgradeBestEnchantSlot(encCmds, inv, weights, eqMap, eqUids, eqCounts, prevCnt, now, mc)
+    local upSlot, upUid, bestUid, bestId, bestTier = FindBestSlotUpgrade(inv, weights, eqMap, eqUids, eqCounts, now, mc)
+    if not bestUid then return false end
+    local swapped = false
+    if UnequipEnchantSlot(encCmds, upSlot, upUid) then
+        if EquipEnchantUid(encCmds, bestUid) and WaitEquipSettled(bestUid, prevCnt) then
+            swapped = true
+            DK2.Log("INFO", "Upgraded Enchant -> [%s Tier %d].", tostring(bestId), bestTier)
+        else
+            EquipEnchantUid(encCmds, upUid)
+            CC.EnchantFailUntil[bestUid] = clock() + 60
+        end
+    else
+        CC.EnchantFailUntil[bestUid] = clock() + 60
     end
     return swapped
 end
@@ -8888,24 +8928,29 @@ local function FillEmptyEnchantSlots(encCmds, inv, weights, eqUids, eqCounts, oc
     return occupied, triedEquip
 end
 
-local function VerifyEnchantSlotsPostEquip(inv, weights, eqUids, eqCounts, occupied, maxSlots, prevOccupied)
-    task.wait(0.45)
-    local tNow = clock()
-    local fresh = DK2.SaveGet(true)
-    local eqNow = fresh and type(fresh.EquippedEnchants) == "table" and fresh.EquippedEnchants or nil
-    if not eqNow then
-        return false, nil, nil, nil, 0, occupied, maxSlots, (occupied > prevOccupied), tNow
+local function VerifyEnchantSlotsPostEquip(inv, eqUids, eqCounts, occupied, maxSlots, prevOccupied)
+    local eqNow, actualCnt = nil, prevOccupied
+    for _ = 1, 4 do
+        task.wait(0.16)
+        local fresh = DK2.SaveGet(true)
+        eqNow = fresh and type(fresh.EquippedEnchants) == "table" and fresh.EquippedEnchants or nil
+        if not eqNow then
+            return false, occupied, maxSlots, (occupied > prevOccupied), EMPTY_RO_ENCHANTS, clock()
+        end
+        actualCnt = ScanEquippedEnchants(inv, eqNow, eqUids, eqCounts)
+        if actualCnt >= occupied then break end
     end
-    local actualCnt, weakUid, weakId, weakSlot, weakScore = ScanEquippedEnchants(inv, weights, eqNow, eqUids, eqCounts)
-    if actualCnt < occupied then
-        -- Extra enchant slots reported by GetMaxEquipped are rank-locked; cap and fall through to swap.
+    local tNow = clock()
+    CC.KnownUnlockedSlots = mmax(CC.KnownUnlockedSlots or 0, prevOccupied, actualCnt)
+    if actualCnt < occupied and actualCnt >= CC.KnownUnlockedSlots then
+        -- Extra enchant slots reported by GetMaxEquipped are genuinely rank-locked; cap safely.
         CC.LockedMaxSlots = math.max(1, actualCnt)
         CC.LockedSlotsUntil = tNow + 180
         DK2.LogThrottled("ench_slotcap", 120, "INFO", "Enchant slots capped at %d/%d (remaining locked); upgrading active slots.",
             actualCnt, maxSlots)
     end
     maxSlots = math.min(maxSlots, (tNow < CC.LockedSlotsUntil and CC.LockedMaxSlots) or maxSlots)
-    return true, weakUid, weakId, weakSlot, weakScore, actualCnt, maxSlots, (actualCnt > prevOccupied), tNow
+    return true, actualCnt, maxSlots, (actualCnt > prevOccupied), eqNow, tNow
 end
 
 function CC.StepEnchants()
@@ -8942,29 +8987,29 @@ function CC.StepEnchants()
     local eqCounts = DK2.Buf("dk2_eqcnts")
 
     local equippedMap = type(save.EquippedEnchants) == "table" and save.EquippedEnchants or EMPTY_RO_ENCHANTS
-    local occupied, weakUid, weakId, weakSlot, weakScore = ScanEquippedEnchants(inv, weights, equippedMap, eqUids, eqCounts)
+    local occupied = ScanEquippedEnchants(inv, equippedMap, eqUids, eqCounts)
     local prevOccupied = occupied
+    CC.KnownUnlockedSlots = mmax(CC.KnownUnlockedSlots or 0, prevOccupied)
 
     local triedEquip
     occupied, triedEquip = FillEmptyEnchantSlots(encCmds, inv, weights, eqUids, eqCounts, occupied, maxSlots, now, mc)
     local changed = triedEquip
 
     if triedEquip then
-        local hasFresh, fWeakUid, fWeakId, fWeakSlot, fWeakScore, actualCnt, effMax, didGain, tNow =
-            VerifyEnchantSlotsPostEquip(inv, weights, eqUids, eqCounts, occupied, maxSlots, prevOccupied)
+        local hasFresh, actualCnt, effMax, didGain, eqFresh, tNow =
+            VerifyEnchantSlotsPostEquip(inv, eqUids, eqCounts, occupied, maxSlots, prevOccupied)
         now = tNow
         if hasFresh then
-            weakUid, weakId, weakSlot, weakScore = fWeakUid, fWeakId, fWeakSlot, fWeakScore
-            occupied, maxSlots, changed = actualCnt, effMax, didGain
+            occupied, maxSlots, changed, equippedMap = actualCnt, effMax, didGain, eqFresh
         end
     end
 
-    if not changed and allowSwap and occupied >= maxSlots and weakUid and weakSlot ~= nil then
-        changed = TryUpgradeWeakestEnchant(encCmds, inv, weights, eqUids, eqCounts, weakUid, weakId, weakSlot, weakScore, now, mc)
+    if not changed and allowSwap and occupied >= maxSlots and occupied >= 1 then
+        changed = TryUpgradeBestEnchantSlot(encCmds, inv, weights, equippedMap, eqUids, eqCounts, occupied, now, mc)
         now = clock()
     end
 
-    CC.EnchantsNextAt = now + (changed and 15 or 90)
+    CC.EnchantsNextAt = now + (changed and 15 or ((occupied < maxSlots) and 30 or 90))
     if changed then DK2.MarkDirty() end
     return changed
 end
@@ -9550,6 +9595,7 @@ DK2.OnTeardown(function()
     CC.RankDoneSig = ""
     table.clear(CC.EnchantFailUntil)
     CC.EnchantMasteryLvl = -1
+    CC.KnownUnlockedSlots = 0
     CC.LockedMaxSlots = nil
     CC.LockedSlotsUntil = 0
     CC.UltNextAt = 0
