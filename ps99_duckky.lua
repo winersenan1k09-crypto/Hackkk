@@ -6500,43 +6500,58 @@ function ECO.ReadDemand(plot, lockMap)
     end
 end
 
-local function IsSlotRecallable(feat, plot, booth, slot, cap, skipMap, now)
-    local t = booth.slotTier[slot] or 0
-    if t <= 0 or t >= cap or (skipMap[slot] or 0) > now then
-        return nil
-    end
+local Recall = {}
+
+function Recall.IsUnheld(feat, plot, slot)
     if feat and type(feat.BrowsingTier) == "function" then
         local ok, bt = pcall(feat.BrowsingTier, plot, slot)
-        if ok and bt ~= nil then return nil end
+        if ok and bt ~= nil then return false end
     end
-    return t
+    return true
 end
 
-local function CountRecallableBox1(plot, booth, skipMap, now)
-    local feat = MSFeature("Booth")
+function Recall.CountTier(feat, plot, booth, tier)
     local count = 0
+    local slotTier = booth.slotTier
     for slot = 1, booth.maxSlots do
-        if IsSlotRecallable(feat, plot, booth, slot, 2, skipMap, now) == 1 then
+        if slotTier[slot] == tier and Recall.IsUnheld(feat, plot, slot) then
             count = count + 1
         end
     end
     return count
 end
 
-local function PickRecallSlot(plot, booth, cap, skipMap, now)
+function Recall.ClearSlot(plot, booth, tier)
     local feat = MSFeature("Booth")
-    local bestSlot, bestScore = nil, math.huge
+    local slotTier = booth.slotTier
+    local fallback = nil
     for slot = 1, booth.maxSlots do
-        local t = IsSlotRecallable(feat, plot, booth, slot, cap, skipMap, now)
-        if t then
-            local tie = (slot == 1) and 50 or 0
-            local score = t * 10 + tie
-            if score < bestScore then
-                bestScore, bestSlot = score, slot
+        if slotTier[slot] == tier then
+            if Recall.IsUnheld(feat, plot, slot) then
+                slotTier[slot] = 0
+                return
+            elseif not fallback then
+                fallback = slot
             end
         end
     end
-    return bestSlot
+    if fallback then slotTier[fallback] = 0 end
+end
+
+local function CountRecallableBox1(plot, booth, skipMap, now)
+    if (skipMap[1] or 0) > now then return 0 end
+    return Recall.CountTier(MSFeature("Booth"), plot, booth, 1)
+end
+
+local function PickRecallTier(plot, booth, cap, skipMap, now)
+    local feat = MSFeature("Booth")
+    local top = math.min(SQ.BOX_COUNT, math.floor(cap or 1) - 1)
+    for t = 1, top do
+        if (booth.tier[t] or 0) > 0 and (skipMap[t] or 0) <= now and Recall.CountTier(feat, plot, booth, t) > 0 then
+            return t
+        end
+    end
+    return nil
 end
 
 local function ResolveRecallPlan(plot, booth, d, totals, locks, isBxh, now)
@@ -6596,28 +6611,28 @@ local function ResolveRecallPlan(plot, booth, d, totals, locks, isBxh, now)
     return recallTier, isOrderRace, isBox1Sweep, sweepCap
 end
 
-local function ClassifyRecallFailure(skipMap, bestSlot, tNow, err)
+local function ClassifyRecallFailure(skipMap, targetTier, tNow, err)
     local es = string.lower(tostring(err or ""))
     if string.find(es, "buying", 1, true) or string.find(es, "brows", 1, true) or string.find(es, "customer", 1, true) then
-        skipMap[bestSlot] = tNow + 8
-        DK2.LogThrottled("sq_recall_busy", 30, "INFO", "Skipped busy booth slot %d (%s).", bestSlot, tostring(err))
+        skipMap[targetTier] = tNow + 8
+        DK2.LogThrottled("sq_recall_busy", 30, "INFO", "Skipped busy booth box tier %d (%s).", targetTier, tostring(err))
         return false
     elseif string.find(es, "unknown", 1, true) or string.find(es, "empty", 1, true) then
-        skipMap[bestSlot] = tNow + 60
+        skipMap[targetTier] = tNow + 60
         DK2.Dirty.Boxes = true
-        DK2.LogThrottled("sq_recall_unknown", 30, "INFO", "Skipped unrecallable booth slot %d (%s).", bestSlot, tostring(err))
+        DK2.LogThrottled("sq_recall_unknown", 30, "INFO", "Skipped unrecallable box tier %d (%s).", targetTier, tostring(err))
         return false
     elseif string.find(es, "fast", 1, true) or string.find(es, "cooldown", 1, true) or string.find(es, "backoff", 1, true) then
         DK2.LogThrottled("sq_recall_fast", 30, "INFO", "Paced booth recall after server cooldown (%s).", tostring(err))
         return true
     elseif err == nil then
-        skipMap[bestSlot] = tNow + 15
+        skipMap[targetTier] = tNow + 8
         DK2.Dirty.Boxes = true
-        DK2.LogThrottled("sq_recall_nil", 60, "INFO", "Skipped transient recall slot %d.", bestSlot)
+        DK2.LogThrottled("sq_recall_nil", 60, "INFO", "Skipped transient recall box tier %d.", targetTier)
         return false
     end
-    skipMap[bestSlot] = tNow + 10
-    DK2.LogThrottled("sq_recall", 30, "WARN", "Booth recall slot %d failed: %s", bestSlot, tostring(err))
+    skipMap[targetTier] = tNow + 10
+    DK2.LogThrottled("sq_recall", 30, "WARN", "Booth recall tier %d failed: %s", targetTier, tostring(err))
     return false
 end
 
@@ -6646,28 +6661,27 @@ function ECO.StepRecall(plot, model, lockMap)
     local skipMap = SQ.RecallSkipUntil
     local targetRecalls = isBox1Sweep and math.max(1, math.min(2, sweepCap)) or 1
     local recalled, attempts, maxAttempts = 0, 0, math.min(booth.maxSlots + 1, 5)
-    local lastSlot = nil
+    local lastTier = nil
     while recalled < targetRecalls and attempts < maxAttempts do
         if not DK2.IsRunning() or DK2.IsTradeActive() then break end
         if attempts >= 1 then task.wait(0.32) end
         local tNow = clock()
         attempts = attempts + 1
-        local bestSlot = PickRecallSlot(plot, booth, cap, skipMap, tNow)
-        if not bestSlot then break end
-        local ok, err = PlotInvoke1(plot, "BX_Recall", bestSlot)
+        local targetTier = PickRecallTier(plot, booth, cap, skipMap, tNow)
+        if not targetTier then break end
+        -- Server BX_Recall (MysteryStoreCmds.Booth.Unstock) takes integer box tier (1..9), NOT booth slot index.
+        local ok, err = PlotInvoke1(plot, "BX_Recall", targetTier)
         if not ok then
-            if ClassifyRecallFailure(skipMap, bestSlot, tNow, err) then break end
+            if ClassifyRecallFailure(skipMap, targetTier, tNow, err) then break end
             continue
         end
-        local prevT = booth.slotTier[bestSlot] or 0
+        Recall.ClearSlot(plot, booth, targetTier)
+        booth.occupied = math.max(0, (booth.occupied or 0) - 1)
         booth.free = booth.free + 1
-        booth.slotTier[bestSlot] = 0
-        if prevT >= 1 and prevT <= SQ.BOX_COUNT then
-            booth.tier[prevT] = math.max(0, (booth.tier[prevT] or 0) - 1)
-        end
-        if isBox1Sweep then totals[1] = totals[1] + 1 end
+        booth.tier[targetTier] = math.max(0, (booth.tier[targetTier] or 0) - 1)
+        totals[targetTier] = (totals[targetTier] or 0) + 1
         recalled = recalled + 1
-        lastSlot = bestSlot
+        lastTier = targetTier
     end
 
     local endNow = clock()
@@ -6692,7 +6706,7 @@ function ECO.StepRecall(plot, model, lockMap)
         else
             SQ.StockCooldownUntil = 0
             SQ.ForceStockUntil = endNow + 3
-            DK2.Log("INFO", "Recalled booth slot %d for tier %d demand.", lastSlot or 0, recallTier)
+            DK2.Log("INFO", "Recalled box tier %d for tier %d demand.", lastTier or 0, recallTier)
         end
         return true
     end
