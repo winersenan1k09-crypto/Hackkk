@@ -2202,6 +2202,7 @@ local MODULE_PATHS = {
     ClientPlot = { "Client", "PlotCmds", "ClientPlot" },
     BreakableFrontend = { "Client", "BreakableFrontend" },
     PlayerPet = { "Client", "PlayerPet" },
+    AutoFarmCmds = { "Client", "AutoFarmCmds" },
     PetCmds = { "Client", "PetCmds" },
     FruitCmds = { "Client", "FruitCmds" },
     PotionCmds = { "Client", "PotionCmds" },

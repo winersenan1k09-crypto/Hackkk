@@ -20,7 +20,7 @@
 local DK2_BUILD = {
     name = "Duckky",
     version = "1.0.21",
-    revision = "w64",
+    revision = "w65",
     modules = 7,
 }
 local DK2_DEFAULTS = {
@@ -76,7 +76,8 @@ local DK2_DEFAULTS = {
     SquishyRainbowFarm = true,
     SquishyRainbowStallHop = true,
     SquishyEndZoneFarm = true,
-    SquishyAnchorOnStockPad = false,
+    SquishyAutoFarm = true,
+    SquishyAnchorOnStockPad = true,
     SquishyPetNoAIHold = true,
     SquishyPetSpeedMult = 200,
     SquishyPetSteer = false,
@@ -954,7 +955,8 @@ local function NormalizeConfig(cfg, userKeys)
         if not userKeys.SquishyStockTiers then cfg.SquishyStockTiers = { true, true, true, true, false, false, false, false, true } end
         if not userKeys.SquishyProtectRareBoxes then cfg.SquishyProtectRareBoxes = false end
         if not userKeys.SquishyEndZoneFarm then cfg.SquishyEndZoneFarm = true end
-        if cfg.SquishyAnchorOnStockPad == nil then cfg.SquishyAnchorOnStockPad = false end
+        if cfg.SquishyAnchorOnStockPad == nil then cfg.SquishyAnchorOnStockPad = true end
+        if cfg.SquishyAutoFarm == nil then cfg.SquishyAutoFarm = true end
         if cfg.SquishySellMidOnT9 == nil then cfg.SquishySellMidOnT9 = false end
         if cfg.SquishyMultiPlotFarm == nil then cfg.SquishyMultiPlotFarm = false end
         if cfg.SquishyPetNoAIHold == nil then cfg.SquishyPetNoAIHold = true end
@@ -2546,6 +2548,7 @@ local MODULE_PATHS = {
     ClientPlot = { "Client", "PlotCmds", "ClientPlot" },
     BreakableFrontend = { "Client", "BreakableFrontend" },
     PlayerPet = { "Client", "PlayerPet" },
+    AutoFarmCmds = { "Client", "AutoFarmCmds" },
     PetCmds = { "Client", "PetCmds" },
     FruitCmds = { "Client", "FruitCmds" },
     PotionCmds = { "Client", "PotionCmds" },
@@ -3447,6 +3450,15 @@ local SQ = {
     LastJoinAt = {},
     Unlatched = {},
     OrigPetSpeed = (setmetatable({}, { __mode = "k" }) :: any) :: { [any]: number },
+    OrigCalcSpeedMod = nil,
+    OrigCalcSpeedFn = nil,
+    OrigCalcSpeedWrap = nil,
+    PetAIScript = nil,
+    PetAIOrig = nil,
+    AutoFarmEnabled = false,
+    AutoFarmAvailable = false,
+    AutoFarmFails = 0,
+    NextAutoFarmAt = 0,
     DeadUids = {},
     SteerCells = {},
     PetBuf = {},
@@ -5136,6 +5148,168 @@ local function CollectControllablePets(pets)
     return #pets
 end
 
+function SQ.ComputeStorePetSpeed(self)
+    local origFn = SQ.OrigCalcSpeedFn
+    local spd = 1
+    if type(origFn) == "function" then
+        local okO, base = pcall(origFn, self)
+        if okO and type(base) == "number" then spd = base end
+    end
+    if SQ.InStore and DK2.IsRunning() and Config.AutoFarm ~= false then
+        local want = tonumber(Config.SquishyPetSpeedMult) or 200
+        if want > spd then return want end
+    end
+    return spd
+end
+
+function SQ.SetScriptEnabled(inst, val)
+    inst.Enabled = val
+end
+
+function SQ.RunEnableStoreAutoFarm(af)
+    DK2.CallAsGame0(af.Enable)
+    if not DK2.IsRunning() or not SQ.InStore or Config.AutoFarm == false
+        or Config.SquishyAutoFarm == false or DK2.IsTradeActive()
+        or (SQ.RainbowPos ~= nil and Config.SquishyRainbowFarm ~= false)
+    then
+        if type(af.Disable) == "function" then
+            DK2.CallAsGame0(af.Disable)
+        end
+        SQ.AutoFarmEnabled = false
+        return
+    end
+    local ok2, en2 = false, false
+    if type(af.IsEnabled) == "function" then
+        ok2, en2 = DK2.CallAsGame0(af.IsEnabled)
+    end
+    if ok2 and en2 == true then
+        SQ.AutoFarmEnabled = true
+        SQ.AutoFarmFails = 0
+    else
+        SQ.AutoFarmFails = (SQ.AutoFarmFails or 0) + 1
+        if SQ.AutoFarmFails >= 2 then
+            SQ.NextAutoFarmAt = clock() + 30
+        end
+    end
+end
+
+function SQ.EnsureSpeedHook(enable)
+    if enable then
+        if SQ.OrigCalcSpeedFn == nil then
+            local pp = DK2.Mod("PlayerPet")
+            if pp and type(pp.CalculateSpeedMultiplier) == "function"
+                and (type(table.isfrozen) ~= "function" or not table.isfrozen(pp))
+            then
+                SQ.OrigCalcSpeedMod = pp
+                SQ.OrigCalcSpeedFn = pp.CalculateSpeedMultiplier
+                SQ.OrigCalcSpeedWrap = SQ.ComputeStorePetSpeed
+                pp.CalculateSpeedMultiplier = SQ.ComputeStorePetSpeed
+            end
+        end
+    else
+        if SQ.OrigCalcSpeedMod ~= nil and SQ.OrigCalcSpeedFn ~= nil
+            and SQ.OrigCalcSpeedMod.CalculateSpeedMultiplier == SQ.OrigCalcSpeedWrap
+            and (type(table.isfrozen) ~= "function" or not table.isfrozen(SQ.OrigCalcSpeedMod))
+        then
+            SQ.OrigCalcSpeedMod.CalculateSpeedMultiplier = SQ.OrigCalcSpeedFn
+        end
+        SQ.OrigCalcSpeedMod = nil
+        SQ.OrigCalcSpeedFn = nil
+        SQ.OrigCalcSpeedWrap = nil
+    end
+end
+
+function SQ.SetPetAISuppressed(suppress)
+    if suppress then
+        if SQ.PetAIOrig ~= nil then return end
+        local lp = DK2.LP
+        local ps = lp and lp:FindFirstChild("PlayerScripts")
+        local sc = ps and ps:FindFirstChild("Scripts")
+        local gm = sc and sc:FindFirstChild("Game")
+        local pts = gm and gm:FindFirstChild("Pets")
+        local pai = pts and pts:FindFirstChild("PetAI")
+        if pai and pai:IsA("LocalScript") and pai.Enabled == true then
+            if pcall(SQ.SetScriptEnabled, pai, false) then
+                SQ.PetAIScript = pai
+                SQ.PetAIOrig = true
+            end
+        end
+    else
+        if SQ.PetAIScript ~= nil and SQ.PetAIOrig ~= nil then
+            pcall(SQ.SetScriptEnabled, SQ.PetAIScript, SQ.PetAIOrig)
+        end
+        SQ.PetAIScript = nil
+        SQ.PetAIOrig = nil
+    end
+end
+
+function SQ.SyncStoreAutoFarm(bzCf, now, isTeardown)
+    local af = DK2.Mod("AutoFarmCmds")
+    if not (af and type(af.IsEnabled) == "function") then
+        SQ.AutoFarmAvailable = false
+        SQ.AutoFarmEnabled = false
+        return false
+    end
+    SQ.AutoFarmAvailable = true
+    local okE, en = DK2.CallAsGame0(af.IsEnabled)
+    local isOn = okE and en == true
+    local pidOk = true
+    if isOn and type(af.GetTargetParentId) == "function" then
+        local okP, pid = DK2.CallAsGame0(af.GetTargetParentId)
+        pidOk = okP and (pid == SQ.INSTANCE_ID)
+    end
+    local want = (not isTeardown) and SQ.InStore and DK2.IsRunning()
+        and Config.AutoFarm ~= false and Config.SquishyAutoFarm ~= false
+        and not DK2.IsTradeActive()
+        and (SQ.RainbowPos == nil or Config.SquishyRainbowFarm == false)
+    if not want then
+        SQ.AutoFarmEnabled = false
+        if isOn and type(af.Disable) == "function" and (isTeardown or now >= (SQ.NextAutoFarmAt or 0)) then
+            SQ.NextAutoFarmAt = now + 2.0
+            task.spawn(DK2.CallAsGame0, af.Disable)
+        end
+        return false
+    end
+    if isOn and pidOk then
+        SQ.AutoFarmEnabled = true
+        SQ.AutoFarmFails = 0
+        return true
+    end
+    if isOn and not pidOk and type(af.Disable) == "function" then
+        SQ.AutoFarmEnabled = false
+        if now >= (SQ.NextAutoFarmAt or 0) then
+            SQ.NextAutoFarmAt = now + 2.0
+            task.spawn(DK2.CallAsGame0, af.Disable)
+        end
+        return false
+    end
+    SQ.AutoFarmEnabled = false
+    if now < (SQ.StockUntil or 0) or now < (SQ.GumballMoveUntil or 0) then
+        return false
+    end
+    if type(af.Enable) ~= "function" or not bzCf then return false end
+    local hrp = DK2.HRP()
+    if not hrp then return false end
+    local mc = DK2.Mod("MapCmds")
+    local okBox, inBoxAttr = false, false
+    if mc and type(mc.IsInDottedBox) == "function" then
+        okBox, inBoxAttr = DK2.CallAsGame0(mc.IsInDottedBox)
+    end
+    local inBox = (okBox and inBoxAttr == true) or DK2.HorizontalDist(hrp.Position, bzCf.Position) <= 14
+    if not inBox then
+        if now >= (DK2.TeleportHoldUntil or 0) then
+            pcall(SQ.PlaceRoot, hrp, bzCf.Position + UP_OFFSET)
+            SQ.NextAutoFarmAt = mmax(SQ.NextAutoFarmAt or 0, now + 0.35)
+        end
+        return false
+    end
+    if now >= (SQ.NextAutoFarmAt or 0) then
+        SQ.NextAutoFarmAt = now + 2.5
+        task.spawn(SQ.RunEnableStoreAutoFarm, af)
+    end
+    return SQ.AutoFarmEnabled == true
+end
+
 local function ApplyPetMode(pet)
     if SQ.InStore and Config.SquishyPetNoAIHold ~= false then
         if pet.AIHold == "DK2" then pet.AIHold = nil end
@@ -5149,9 +5323,15 @@ local function ApplyPetMode(pet)
         end
         if (tonumber(pet.speedMult) or 1) < wantSpd then
             pet.speedMult = wantSpd
+            if pet.cpet and type(pet.cpet.Broadcast) == "function" then
+                pcall(pet.cpet.Broadcast, pet.cpet, "petSpeedMult", wantSpd)
+            end
         end
     elseif SQ.OrigPetSpeed[pet] ~= nil then
         pet.speedMult = SQ.OrigPetSpeed[pet]
+        if pet.cpet and type(pet.cpet.Broadcast) == "function" then
+            pcall(pet.cpet.Broadcast, pet.cpet, "petSpeedMult", pet.speedMult)
+        end
         SQ.OrigPetSpeed[pet] = nil
     end
 end
@@ -6065,8 +6245,15 @@ function SQ.AnchorCharacter(bzCf)
         target = SQ.RainbowPos
     elseif not ultBurst and not holdingB1Sweep and DK2.IsBxhGoal() and SQ.Level >= 5
         and Config.SquishyAnchorOnStockPad == true and SQ.StockPadPos ~= nil
+        and (SQ.AutoFarmEnabled == true or Config.SquishyAutoFarm == false or not SQ.AutoFarmAvailable or (SQ.AutoFarmFails or 0) >= 2)
     then
         target = SQ.StockPadPos
+    elseif not ultBurst and not holdingB1Sweep and DK2.IsBxhGoal() and SQ.Level >= 5
+        and Config.SquishyAnchorOnStockPad == true and SQ.StockPadPos ~= nil
+        and Config.SquishyAutoFarm ~= false and SQ.AutoFarmAvailable and not SQ.AutoFarmEnabled and (SQ.AutoFarmFails or 0) < 2
+        and bzCf
+    then
+        target = bzCf.Position + UP_OFFSET
     elseif bzCf then
         target = bzCf.Position + UP_OFFSET
         local padPos = SQ.StockPadPos
@@ -7810,6 +7997,7 @@ local function StepMediumPlotOps(plot, model, bzCf, farm)
     lockMap = StepLocks(plot, lockMap) or lockMap
     worked = ECO.StepRecall(plot, model, lockMap) or worked
     SQ.StepStock(model, bzCf, lockMap)
+    SQ.SyncStoreAutoFarm(bzCf, clock(), false)
     SQ.AnchorCharacter(bzCf)
     worked = StepUpgrades() or worked
     if farm and Config.AutoEvent ~= false and SQ.RainbowPos == nil and SQ.TargetCount <= 1 and (clock() - SQ.EnteredAt) >= 12 then
@@ -7837,6 +8025,9 @@ end
 function SQ.StepMedium()
     if not DK2.IsRunning() or DK2.IsTradeActive() then
         SQ.StockUntil = 0
+        SQ.SetPetAISuppressed(false)
+        SQ.EnsureSpeedHook(false)
+        SQ.SyncStoreAutoFarm(nil, clock(), false)
         return false
     end
     local plot, model = nil, nil
@@ -7867,6 +8058,9 @@ function SQ.StepMedium()
         SQ.Level = ReadStoreLevel(plot)
         SQ.Coins = DK2.Currency(SQ.COIN_ID)
         SQ.RefreshRainbowContext(model)
+        local farmOn = Config.AutoFarm ~= false
+        SQ.SetPetAISuppressed(farmOn and Config.SquishyPetNoAIHold ~= false)
+        SQ.EnsureSpeedHook(farmOn)
     else
         SQ.Plot = nil
         SQ.PlotModel = nil
@@ -7876,6 +8070,9 @@ function SQ.StepMedium()
         SQ.RainbowPart = 0
         SQ.RainbowEndOpen = false
         SQ.RainbowPos = nil
+        SQ.SetPetAISuppressed(false)
+        SQ.EnsureSpeedHook(false)
+        SQ.SyncStoreAutoFarm(nil, clock(), false)
     end
 
     local farm = Config.AutoFarm ~= false
@@ -8022,6 +8219,13 @@ DK2.OnTeardown(function()
     table.clear(SQ.TapBatch)
     table.clear(SQ.MixFast)
     table.clear(SQ.MixOut)
+    SQ.SyncStoreAutoFarm(nil, clock(), true)
+    SQ.SetPetAISuppressed(false)
+    SQ.EnsureSpeedHook(false)
+    SQ.NextAutoFarmAt = 0
+    SQ.AutoFarmEnabled = false
+    SQ.AutoFarmAvailable = false
+    SQ.AutoFarmFails = 0
     local pp = DK2.Mod("PlayerPet")
     if pp and type(pp.GetByPlayer) == "function" then
         local ok, pets = pcall(pp.GetByPlayer, DK2.LP)
@@ -8034,6 +8238,9 @@ DK2.OnTeardown(function()
                     local origSpd = SQ.OrigPetSpeed[pet]
                     if origSpd ~= nil then
                         pet.speedMult = origSpd
+                        if pet.cpet and type(pet.cpet.Broadcast) == "function" then
+                            pcall(pet.cpet.Broadcast, pet.cpet, "petSpeedMult", origSpd)
+                        end
                     end
                 end
             end
@@ -8882,14 +9089,14 @@ local ENCHANT_WEIGHTS_FARM = {
 }
 
 local ENCHANT_WEIGHTS_BXH = {
-    ["Happy Pets"] = 390,
-    ["Chest Breaker"] = 380,
+    ["Happy Pets"] = 440,
+    ["Chest Breaker"] = 425,
+    ["Explosive"] = 395,
     ["Treasure Hunter"] = 355,
-    ["Super Lightning"] = 355,
-    ["Strong Pets"] = 340,
-    ["Criticals"] = 330,
-    ["Tap Power"] = 315,
-    ["Explosive"] = 240,
+    ["Strong Pets"] = 350,
+    ["Criticals"] = 340,
+    ["Tap Power"] = 285,
+    ["Super Lightning"] = 240,
     ["Large Taps"] = 165,
     ["Blast"] = 160,
     ["Speed"] = 95,
