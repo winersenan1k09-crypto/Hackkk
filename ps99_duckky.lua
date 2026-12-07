@@ -20,7 +20,7 @@
 local DK2_BUILD = {
     name = "Duckky",
     version = "1.0.21",
-    revision = "w60",
+    revision = "w61",
     modules = 7,
 }
 local DK2_DEFAULTS = {
@@ -75,6 +75,7 @@ local DK2_DEFAULTS = {
     SquishyRainbowFarm = true,
     SquishyRainbowStallHop = true,
     SquishyEndZoneFarm = true,
+    SquishyAnchorOnStockPad = true,
     SquishyGumballAutoCrank = true,
     SquishyBulkBuyerMaxTier = 3,
     SquishyBulkBuyerMaxLevel = 4,
@@ -106,6 +107,7 @@ local DK2_DEFAULTS = {
     },
     SquishyAutoRecall = true,
     SquishyProtectRareBoxes = false,
+    SquishySellMidOnT9 = false,
     SquishyAutoDecorMerchant = true,
     SquishyAutoEquipDecor = true,
     SquishyAutoUpgrades = true,
@@ -165,6 +167,9 @@ local DK2_DEFAULTS = {
     AutoEnchants = true,
     Enchants = {},
     EnchantRole = "auto",
+    AutoCraftEnchants = true,
+    EnchantCraftTargetMastery = 70,
+    EnchantCraftDiamondReserve = 2000000,
     AutoPotions = true,
     Potions = {
         "Diamonds",
@@ -911,6 +916,8 @@ local function NormalizeConfig(cfg, userKeys)
     NormalizeSquishyTrading(cfg, userKeys)
     cfg.BoostAllowSet, cfg.BoostAllowTiers = BuildBoostAllow(cfg.AutoBoosts, cfg.SquishyAllowedBoosts)
     cfg.CustomEnchantSet = BuildSet(cfg.Enchants)
+    cfg.EnchantCraftTargetMastery = math.clamp(math.floor(tonumber(cfg.EnchantCraftTargetMastery) or 70), 1, 99)
+    cfg.EnchantCraftDiamondReserve = math.max(0, math.floor(tonumber(cfg.EnchantCraftDiamondReserve) or 2000000))
     cfg.OpenLootboxSet = BuildSet(cfg.Lootbox)
     cfg.OpenMiscSet = BuildSet(cfg.AutoOpen)
     if type(cfg.Upgrades) == "table" then
@@ -943,6 +950,8 @@ local function NormalizeConfig(cfg, userKeys)
         if not userKeys.SquishyStockTiers then cfg.SquishyStockTiers = { true, true, true, true, false, false, false, false, true } end
         if not userKeys.SquishyProtectRareBoxes then cfg.SquishyProtectRareBoxes = false end
         if not userKeys.SquishyEndZoneFarm then cfg.SquishyEndZoneFarm = true end
+        if cfg.SquishyAnchorOnStockPad == nil then cfg.SquishyAnchorOnStockPad = true end
+        if cfg.SquishySellMidOnT9 == nil then cfg.SquishySellMidOnT9 = false end
         if cfg.SquishyUseCocktailInBxh == true and not userKeys.Potions and type(cfg.Potions) == "table" then
             EnsureListItem(cfg.Potions, "The Cocktail")
         end
@@ -5565,13 +5574,19 @@ end
 local function HasSurplusT9ForTier(tier, totals, booth)
     if not booth or (booth.maxSlots or 0) < 8 then return false end
     local t9 = (totals[9] or 0) + ((booth.tier and booth.tier[9]) or 0)
-    if t9 >= 1 and tier >= 6 and tier <= 8 then
+    if Config.SquishySellMidOnT9 == true then
+        if t9 >= 1 and tier >= 6 and tier <= 8 then
+            return true
+        end
+        if t9 >= 2 and tier >= 4 and tier <= 5 then
+            return true
+        end
+        return tier == 3 and t9 >= 3 and (booth.maxSlots or 0) >= 12
+    end
+    if t9 >= 3 and tier >= 6 and tier <= 8 then
         return true
     end
-    if t9 >= 2 and tier >= 4 and tier <= 5 then
-        return true
-    end
-    return tier == 3 and t9 >= 3 and (booth.maxSlots or 0) >= 12
+    return t9 >= 5 and tier >= 4 and tier <= 5
 end
 
 local function ComputeCombineSets(tier, ratio, keep, demand, isBxh, totals, protectRare)
@@ -5952,16 +5967,24 @@ local function AnchorCharacter(bzCf)
     if not hrp or clock() < (DK2.TeleportHoldUntil or 0) then return end
     local target
     local now = clock()
+    local cons = DK2.Consumables
+    local ultBurst = cons and now < (cons.UltBurstUntil or 0)
+    local holdingB1Sweep = ((SQ.BoxTotals[1] or 0) > 0)
+        and (SQ.LastBox1SweepAt > 0 and (now - SQ.LastBox1SweepAt) < 6.5)
     if now < SQ.StockUntil and SQ.StockPadPos then
         target = SQ.StockPadPos
     elseif now < (SQ.GumballMoveUntil or 0) and SQ.GumballPos then
         target = SQ.GumballPos
     elseif Config.SquishyRainbowFarm ~= false and SQ.RainbowPos then
         target = SQ.RainbowPos
+    elseif not ultBurst and not holdingB1Sweep and DK2.IsBxhGoal() and SQ.Level >= 5
+        and Config.SquishyAnchorOnStockPad ~= false and SQ.StockPadPos ~= nil
+    then
+        target = SQ.StockPadPos
     elseif bzCf then
         target = bzCf.Position + UP_OFFSET
         local padPos = SQ.StockPadPos
-        if padPos ~= nil then
+        if padPos ~= nil and not ultBurst and not holdingB1Sweep then
             local dx, dz = padPos.X - target.X, padPos.Z - target.Z
             local dist = math.sqrt(dx * dx + dz * dz)
             if dist > 30 then
@@ -6955,6 +6978,12 @@ function ECO.StepRecall(plot, model, lockMap)
     local targetRecalls = isBox1Sweep and math.max(1, math.min(2, sweepCap)) or 1
     local recalled, attempts, maxAttempts = 0, 0, math.min(booth.maxSlots + 1, 5)
     local lastTier = nil
+    if isBox1Sweep and Config.SquishyAnchorOnStockPad ~= false and SQ.StockPadPos ~= nil and SQ.LastBzCf ~= nil then
+        local hrp = DK2.HRP()
+        if hrp and DK2.HorizontalDist(hrp.Position, SQ.StockPadPos) < 25 and now >= (DK2.TeleportHoldUntil or 0) then
+            pcall(SQ.PlaceRoot, hrp, SQ.LastBzCf.Position + UP_OFFSET)
+        end
+    end
     while recalled < targetRecalls and attempts < maxAttempts do
         if not DK2.IsRunning() or DK2.IsTradeActive() then break end
         if attempts >= 1 then task.wait(0.32) end
@@ -7973,6 +8002,8 @@ local CC = {
     EnchantsRev = -1,
     EnchantFailUntil = {},
     EnchantMasteryLvl = -1,
+    EnchantCraftNextAt = 0,
+    EnchantCraftBlockedUntil = 0,
     KnownUnlockedSlots = 0,
     LockedMaxSlots = nil,
     LockedSlotsUntil = 0,
@@ -7983,6 +8014,7 @@ local CC = {
     UltNextAt = 0,
     UltCooldownUntil = 0,
     UltEquipNextAt = 0,
+    UltBurstUntil = 0,
     EventUpgNextAt = 0,
     EventUpgFailUntil = {},
     CustomEggNextAt = 0,
@@ -8755,14 +8787,14 @@ local ENCHANT_WEIGHTS_FARM = {
 }
 
 local ENCHANT_WEIGHTS_BXH = {
-    ["Happy Pets"] = 360,
-    ["Chest Breaker"] = 355,
-    ["Super Lightning"] = 350,
-    ["Explosive"] = 345,
-    ["Treasure Hunter"] = 295,
-    ["Strong Pets"] = 240,
-    ["Criticals"] = 225,
-    ["Tap Power"] = 210,
+    ["Happy Pets"] = 390,
+    ["Chest Breaker"] = 380,
+    ["Treasure Hunter"] = 355,
+    ["Super Lightning"] = 355,
+    ["Strong Pets"] = 340,
+    ["Criticals"] = 330,
+    ["Tap Power"] = 315,
+    ["Explosive"] = 240,
     ["Large Taps"] = 165,
     ["Blast"] = 160,
     ["Speed"] = 95,
@@ -8879,8 +8911,8 @@ end
 
 local function EnchantDupPenalty(id)
     if id and SINGLE_COPY_ENCHANTS[id] then return 150 end
-    if id == "Treasure Hunter" then return 100 end
-    return 65
+    if id == "Treasure Hunter" then return 120 end
+    return DK2.IsBxhGoal() and 115 or 65
 end
 
 local function FindBestEnchant(inv, weights, eqUids, eqCounts, now, ignoreId, mc)
@@ -9108,6 +9140,217 @@ function CC.StepEnchants()
     return changed
 end
 
+local FALLBACK_ENC_REQ = { 5, 5, 5, 7, 7, 7, 7, 7, 10, 10 }
+local FALLBACK_ENC_COST = { 0, 50, 200, 1000, 4500, 20000, 40000, 80000, 400000, 1200000 }
+local EncCraftModCache = {}
+
+local function ResolveLibFn(key, folder, name)
+    if EncCraftModCache[key] ~= nil then
+        return EncCraftModCache[key] or nil
+    end
+    local rs = Svc.ReplicatedStorage
+    local lib = rs and rs:FindFirstChild("Library")
+    local f = lib and lib:FindFirstChild(folder)
+    local m = f and f:FindFirstChild(name)
+    if m then
+        local ok, mod = DK2.CallAsGame1(require, m)
+        if ok and mod ~= nil then
+            EncCraftModCache[key] = mod
+            return mod
+        end
+    end
+    EncCraftModCache[key] = false
+    return nil
+end
+
+local function ReadDiamondBalance(save)
+    local dia = DK2.Currency("Diamonds")
+    if dia > 0 then return dia end
+    local cur = type(save) == "table" and type(save.Inventory) == "table" and save.Inventory.Currency or nil
+    if type(cur) == "table" then
+        for _, entry in pairs(cur) do
+            if type(entry) == "table" and entry.id == "Diamonds" then
+                return math.max(0, tonumber(entry._am) or 0)
+            end
+        end
+    end
+    return math.max(0, tonumber(type(save) == "table" and type(save.Currency) == "table" and save.Currency.Diamonds) or 0)
+end
+
+local function ReadEnchantRarityNum(li, encId, nextTier)
+    local item = li.Enchant(encId)
+    if item and type(item.SetTier) == "function" then item = item:SetTier(nextTier) end
+    local rar = item and type(item.GetRarity) == "function" and item:GetRarity() or nil
+    return rar and tonumber(rar.RarityNumber) or nil
+end
+
+local function EnchantUpgradeCostPerCraft(encId, nextTier)
+    local rn = nextTier
+    local li = DK2.Mod("LibItems")
+    if li and type(li.Enchant) == "function" then
+        local okR, gotRn = pcall(ReadEnchantRarityNum, li, encId, nextTier)
+        if okR and type(gotRn) == "number" and gotRn >= 1 then rn = gotRn end
+    end
+    local costFn = ResolveLibFn("calcCost", "Balancing", "CalcEnchantUpgradeCost")
+    if type(costFn) == "function" then
+        local okC, c = DK2.CallAsGame1(costFn, rn)
+        if okC and type(c) == "number" and c >= 0 then return math.floor(c) end
+    end
+    return FALLBACK_ENC_COST[rn] or FALLBACK_ENC_COST[nextTier] or 40000
+end
+
+local function EnchantsPerCraft(curTier)
+    local reqFn = ResolveLibFn("calcReq", "Balancing", "CalcEnchantsPerTierRequired")
+    if type(reqFn) == "function" then
+        local okQ, q = DK2.CallAsGame1(reqFn, curTier)
+        if okQ and type(q) == "number" and q >= 1 then return math.floor(q) end
+    end
+    return FALLBACK_ENC_REQ[curTier] or 7
+end
+
+local function ByEncTierCostAsc(a, b)
+    if a.tier ~= b.tier then return a.tier < b.tier end
+    if a.avail ~= b.avail then return a.avail > b.avail end
+    return a.uid < b.uid
+end
+
+function CC.StepEnchantCraft()
+    if Config.AutoCraftEnchants == false or Config.AutoEnchants == false or not DK2.IsBxhGoal() then return false end
+    if not DK2.IsRunning() or DK2.IsTradeActive() then return false end
+    local now = clock()
+    if now < CC.EnchantCraftNextAt or now < CC.EnchantCraftBlockedUntil then return false end
+    local mstLvl = CurrentEnchantMastery()
+    local targetMst = math.clamp(math.floor(tonumber(Config.EnchantCraftTargetMastery) or 70), 1, 99)
+    if mstLvl >= targetMst then
+        CC.EnchantCraftNextAt = now + 120
+        return false
+    end
+    local machCmds = ResolveLibFn("machineCmds", "Client", "MachineCmds")
+    if not machCmds or type(machCmds.CanUse) ~= "function" then
+        CC.EnchantCraftNextAt = now + 60
+        return false
+    end
+    local okUse, canUse = DK2.CallAsGame1(machCmds.CanUse, "UpgradeEnchantsMachineBulk")
+    if not okUse or canUse ~= true then
+        CC.EnchantCraftNextAt = now + 60
+        return false
+    end
+    local save = DK2.SaveGet(false)
+    local inv = save and type(save.Inventory) == "table" and save.Inventory.Enchant or nil
+    if type(inv) ~= "table" or next(inv) == nil then
+        CC.EnchantCraftNextAt = now + 60
+        return false
+    end
+    local dia = ReadDiamondBalance(save)
+    local reserve = math.max(0, tonumber(Config.EnchantCraftDiamondReserve) or 2000000)
+    local budget = math.floor(dia - reserve)
+    if budget < 35 then
+        CC.EnchantCraftNextAt = now + 60
+        return false
+    end
+
+    local eqUids = DK2.Buf("dk2_craft_equids")
+    for _, rawUid in pairs(type(save.EquippedEnchants) == "table" and save.EquippedEnchants or EMPTY_RO_ENCHANTS) do
+        local uStr = tostring(rawUid)
+        if uStr ~= "" then eqUids[uStr] = true end
+    end
+
+    local dir = DK2.Mod("Directory")
+    local encDir = dir and DK2.DirLookup(dir, "Enchants") or nil
+    local mc = DK2.Mod("MasteryCmds")
+    local canCraftFn = (mc and type(mc.CanCraftEnchant) == "function") and mc.CanCraftEnchant or nil
+
+    local cands = {}
+    local maxTier = (budget >= 500000) and 5 or 4
+    for uid, data in pairs(inv) do
+        local uStr = tostring(uid)
+        if type(data) == "table" and type(data.id) == "string" and data._lk ~= true and not eqUids[uStr]
+            and not SINGLE_COPY_ENCHANTS[data.id]
+        then
+            local def = encDir and DK2.DirLookup(encDir, data.id) or nil
+            if type(def) == "table" and def.PreventUpgrade == true then
+                continue
+            end
+            local tier = math.floor(tonumber(data.tn or data.tier or 1) or 1)
+            local defMaxT = type(def) == "table" and (tonumber(def.MaxTier) or (type(def.Tiers) == "table" and #def.Tiers)) or nil
+            if defMaxT ~= nil and tier >= defMaxT then
+                continue
+            end
+            if tier >= 1 and tier <= maxTier then
+                if canCraftFn ~= nil then
+                    local okCan, canCraft = DK2.CallAsGame1(canCraftFn, tier + 1)
+                    if okCan and canCraft == false then
+                        continue
+                    end
+                end
+                local keep = (tier >= 5) and 3 or 0
+                local avail = math.max(1, math.floor(tonumber(data._am) or 1)) - keep
+                local req = EnchantsPerCraft(tier)
+                if avail >= req then
+                    local unitCost = EnchantUpgradeCostPerCraft(data.id, tier + 1)
+                    if unitCost <= budget then
+                        cands[#cands + 1] = {
+                            uid = uStr,
+                            id = data.id,
+                            tier = tier,
+                            avail = avail,
+                            req = req,
+                            unitCost = unitCost,
+                        }
+                    end
+                end
+            end
+        end
+    end
+    if #cands == 0 then
+        CC.EnchantCraftNextAt = now + 45
+        return false
+    end
+    table.sort(cands, ByEncTierCostAsc)
+
+    local batchMap, batches, spent = {}, 0, 0
+    local spendCap = math.min(budget, 200000)
+    local passLimit = cands[1].tier <= 4 and 4 or 5
+    for i = 1, #cands do
+        local c = cands[i]
+        if c.tier > passLimit then break end
+        local byAmt = math.floor(c.avail / c.req)
+        local byCost = (c.unitCost > 0) and math.floor((spendCap - spent) / c.unitCost) or byAmt
+        local n = math.min(byAmt, byCost, 60 - batches)
+        if n >= 1 then
+            batchMap[c.uid] = n
+            batches = batches + n
+            spent = spent + n * c.unitCost
+            if batches >= 60 or spent >= spendCap then break end
+        end
+    end
+    if batches <= 0 then
+        CC.EnchantCraftNextAt = now + 30
+        return false
+    end
+
+    CC.EnchantCraftNextAt = now + 6.0
+    local ok, res, err = Net.Invoke("UpgradeEnchantsMachine_ActivateBulk", batchMap)
+    if ok and res ~= false then
+        DK2.SaveGet(true)
+        local newMst = CurrentEnchantMastery()
+        DK2.MarkDirty()
+        if newMst > mstLvl then
+            CC.EnchantsNextAt = 0
+            DK2.Log("INFO", "Enchants Mastery leveled: Lv%d -> Lv%d (+%d crafts, ~%d Diamonds).",
+                mstLvl, newMst, batches, spent)
+        else
+            DK2.LogThrottled("enc_craft", 20, "INFO", "Crafted +%d Enchant tier-up batch(es) (~%d Diamonds, Mastery Lv%d/%d).",
+                batches, spent, newMst, targetMst)
+        end
+        return true
+    end
+    local msg = string.lower(tostring(err or res or ""))
+    CC.EnchantCraftBlockedUntil = now + ((string.find(msg, "diamond", 1, true) or string.find(msg, "far", 1, true) or string.find(msg, "mastery", 1, true)) and 120 or 25)
+    DK2.LogThrottled("enc_craft_fail", 45, "WARN", "Enchant bulk craft paused: %s", tostring(err or res))
+    return false
+end
+
 local function ReadEquippedUltId(uc)
     if type(uc.GetEquippedItem) ~= "function" then return nil end
     local okEq, eq = DK2.CallAsGame0(uc.GetEquippedItem)
@@ -9149,28 +9392,42 @@ local function FindOwnedUltimate(li, id)
     return nil
 end
 
-local function TryPreferPetSurge(uc, idStr, now)
-    if idStr == "Pet Surge" or not DK2.IsBxhGoal() or now < CC.UltEquipNextAt then
+local ULT_PRIORITY_BXH = {
+    "Ground Pound",
+    "Tornado",
+    "Black Hole",
+    "Chest Spell",
+    "UFO",
+    "Tsunami",
+    "Pet Surge",
+}
+
+local function TryPreferBestUltimate(uc, idStr, now)
+    if not DK2.IsBxhGoal() or now < CC.UltEquipNextAt then
         return idStr
     end
     local save = DK2.SaveGet(false)
     local ults = save and type(save.Inventory) == "table" and save.Inventory.Ultimate or nil
     if type(ults) ~= "table" then return idStr end
-    local ownsSurge = false
+    local bestId, bestRank = nil, 999
     for _, u in pairs(ults) do
-        if type(u) == "table" and u.id == "Pet Surge" then
-            ownsSurge = true
-            break
+        if type(u) == "table" and type(u.id) == "string" then
+            for r = 1, #ULT_PRIORITY_BXH do
+                if u.id == ULT_PRIORITY_BXH[r] and r < bestRank then
+                    bestId, bestRank = u.id, r
+                    break
+                end
+            end
         end
     end
-    if not ownsSurge then return idStr end
+    if not bestId or idStr == bestId then return idStr end
     CC.UltEquipNextAt = now + 30
-    local okN, resN = Net.Invoke("Ultimates: Equip", "Pet Surge")
+    local okN, resN = Net.Invoke("Ultimates: Equip", bestId)
     local equipped = (okN and resN == true)
     if not equipped and type(uc.Equip) == "function" then
         local li = DK2.Mod("LibItems")
         if li and type(li.Ultimate) == "function" then
-            local okFind, list = pcall(FindOwnedUltimate, li, "Pet Surge")
+            local okFind, list = pcall(FindOwnedUltimate, li, bestId)
             local owned = (okFind and type(list) == "table") and list[1] or nil
             if owned ~= nil then
                 local okEq, resEq = DK2.CallAsGame1(uc.Equip, owned)
@@ -9178,13 +9435,14 @@ local function TryPreferPetSurge(uc, idStr, now)
             end
         end
     end
-    if not equipped and okN and resN ~= false and ReadEquippedUltId(uc) == "Pet Surge" then
+    if not equipped and okN and resN ~= false and ReadEquippedUltId(uc) == bestId then
         equipped = true
     end
     if equipped then
+        CC.UltCooldownUntil = 0
         DK2.MarkDirty()
-        DK2.Log("INFO", "Switched Ultimate -> [Pet Surge].")
-        return "Pet Surge"
+        DK2.Log("INFO", "Switched Ultimate -> [%s].", bestId)
+        return bestId
     end
     return idStr
 end
@@ -9201,19 +9459,32 @@ local function StepUltimate(now)
         local okA, act = DK2.CallAsGame1(uc.IsActive, idStr)
         if okA and act == true then return false end
     end
-    idStr = TryPreferPetSurge(uc, idStr, now)
+    idStr = TryPreferBestUltimate(uc, idStr, now)
     if type(idStr) ~= "string" or idStr == "" then return false end
     if type(uc.IsActive) == "function" then
         local okA, act = DK2.CallAsGame1(uc.IsActive, idStr)
         if okA and act == true then return false end
     end
     if not CheckUltCharged(uc, idStr) then return false end
+    if idStr ~= "Pet Surge" and sq and sq.InStore and sq.RainbowPos == nil
+        and sq.LastBzCf and type(sq.PlaceRoot) == "function" and now >= (DK2.TeleportHoldUntil or 0)
+        and (idStr == "Ground Pound" or Config.SquishyAnchorOnStockPad ~= false)
+    then
+        local hrp = DK2.HRP()
+        if hrp then
+            CC.UltBurstUntil = now + 0.85
+            if DK2.HorizontalDist(hrp.Position, sq.LastBzCf.Position) > 25 then
+                pcall(sq.PlaceRoot, hrp, sq.LastBzCf.Position + Vector3.new(0, 3, 0))
+            end
+        end
+    end
     local okAct, res, err = DK2.CallAsGame1(uc.Activate, idStr)
     if okAct and res == true then
         CC.UltCooldownUntil = now + 8
         DK2.Log("INFO", "Activated Ultimate [%s].", idStr)
         return true
     end
+    CC.UltBurstUntil = 0
     if not okAct then
         DK2.LogThrottled("ult_err", 60, "WARN", "Ultimate [%s] Activate error: %s", idStr, tostring(res))
         CC.UltCooldownUntil = now + 15
@@ -9674,6 +9945,12 @@ local function CanStepEnchants(now)
         and (now >= CC.EnchantsNextAt or (DK2.ConfigRev or 0) ~= CC.EnchantsRev)
 end
 
+local function CanStepEnchantCraft(now)
+    return Config.AutoCraftEnchants ~= false and Config.AutoEnchants ~= false and DK2.IsBxhGoal()
+        and DK2.IsRunning() and not DK2.IsTradeActive()
+        and now >= CC.EnchantCraftNextAt and now >= CC.EnchantCraftBlockedUntil
+end
+
 local function CanStepMisc(_now)
     return DK2.IsRunning() and not DK2.IsTradeActive()
 end
@@ -9682,19 +9959,24 @@ DK2.RegisterStep("Slow", "craft", CC.StepCraft, nil, CanStepCraft)
 DK2.RegisterStep("Slow", "fruits", CC.StepFruits, nil, CanStepFruits)
 DK2.RegisterStep("Slow", "potions", CC.StepPotions, nil, CanStepPotions)
 DK2.RegisterStep("Slow", "enchants", CC.StepEnchants, nil, CanStepEnchants)
+DK2.RegisterStep("Slow", "enchant_craft", CC.StepEnchantCraft, nil, CanStepEnchantCraft)
 DK2.RegisterStep("Slow", "misc_consumables", CC.StepMisc, nil, CanStepMisc)
 DK2.OnTeardown(function()
     CC.GiftsDone = false
     CC.GiftsLastPlaytime = -1
     CC.RankDoneSig = ""
     table.clear(CC.EnchantFailUntil)
+    table.clear(EncCraftModCache)
     CC.EnchantMasteryLvl = -1
+    CC.EnchantCraftNextAt = 0
+    CC.EnchantCraftBlockedUntil = 0
     CC.KnownUnlockedSlots = 0
     CC.LockedMaxSlots = nil
     CC.LockedSlotsUntil = 0
     CC.UltNextAt = 0
     CC.UltCooldownUntil = 0
     CC.UltEquipNextAt = 0
+    CC.UltBurstUntil = 0
     SyncEggOpeningFrontend(false)
 end)
 end
