@@ -20,7 +20,7 @@
 local DK2_BUILD = {
     name = "Duckky",
     version = "1.0.21",
-    revision = "w63",
+    revision = "w64",
     modules = 7,
 }
 local DK2_DEFAULTS = {
@@ -5894,7 +5894,7 @@ local function ApplyBxhStockSchedule(totals, booth, lockMap, needsShelf, hasOrde
         and (SQ.LastBox1SweepAt <= 0 or (now - SQ.LastBox1SweepAt) >= 10.0)
     local t1StockAllowed = (SQ.Level < 5) or highTiersLocked or leftoverB1Slot
     local hasUnlockedBox = (t1StockAllowed and ((totals[1] or 0) >= 1)) or hasRareInBag
-    local hasBox9Ready = ((totals[9] or 0) > 0) and (booth.free >= 1) and not IsTierLocked(lockMap, 9)
+    local hasBox9Ready = ((totals[9] or 0) > 0) and (booth.free >= 1) and ((booth.tier[9] or 0) == 0) and not IsTierLocked(lockMap, 9)
     local inRainbow = (SQ.RainbowPart or 0) >= 1 and SQ.RainbowPos ~= nil
     if inRainbow then
         local hasHighShelf = false
@@ -6010,7 +6010,7 @@ function SQ.StepStock(plotModel, _bzCf, lockMap)
             if isBxh and SQ.Level >= 5 and (now - (SQ.StockStartedAt or now)) >= 0.35
                 and (not IsTierLocked(lockMap, 3) or not IsTierLocked(lockMap, 4))
                 and not needsShelf and not hasOrderNeed
-                and ((totals[9] or 0) == 0 or booth.free <= 0 or IsTierLocked(lockMap, 9))
+                and ((totals[9] or 0) == 0 or (booth.tier[9] or 0) >= 1 or booth.free <= 0 or IsTierLocked(lockMap, 9))
             then
                 local keepCfg = type(Config.SquishyKeepPerTier) == "table" and Config.SquishyKeepPerTier or nil
                 local _, rareStillNeed = SQ.HasRareToStock(totals, booth, lockMap, SQ.Demand.orderNeed, keepCfg)
