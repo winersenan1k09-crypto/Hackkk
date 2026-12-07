@@ -994,6 +994,10 @@ local DEBRIS_KEEP = {
     GREYBOX_WIP = true,
     Ragdolls = true,
     ASSETS = true,
+    -- Pooled WorldFX.ArrowPointer3D template names; destroying locks .Parent on spawn.
+    Small = true,
+    Medium = true,
+    Large = true,
 }
 
 -- Only static decoration/VFX folders; live game-managed folders (BalloonGifts,

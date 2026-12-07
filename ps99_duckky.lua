@@ -20,7 +20,7 @@
 local DK2_BUILD = {
     name = "Duckky",
     version = "1.0.21",
-    revision = "w57",
+    revision = "w58",
     modules = 7,
 }
 local DK2_DEFAULTS = {
@@ -72,7 +72,7 @@ local DK2_DEFAULTS = {
     SquishyUseCocktailInBxh = true,
     SquishyRainbowFarm = true,
     SquishyRainbowStallHop = true,
-    SquishyEndZoneFarm = false,
+    SquishyEndZoneFarm = true,
     SquishyGumballAutoCrank = true,
     SquishyBulkBuyerMaxTier = 3,
     SquishyBulkBuyerMaxLevel = 4,
@@ -146,7 +146,7 @@ local DK2_DEFAULTS = {
     CustomEggIncludeUnready = false,
     CustomEggIntervalSec = 0.4,
     AutoFruits = true,
-    FruitTargetStack = 30,
+    FruitTargetStack = 50,
     FruitMinMissing = 4,
     AutoCraft = true,
     AutoMakeGold = true,
@@ -938,7 +938,7 @@ local function NormalizeConfig(cfg, userKeys)
         if not userKeys.SquishyKeepPerTier then cfg.SquishyKeepPerTier = { 0, 2, 4, userKeys.SquishyBxhBox4Buffer and buf4 or 1, 0, 0, 0, 0 } end
         if not userKeys.SquishyStockTiers then cfg.SquishyStockTiers = { true, true, true, true, false, false, false, false, true } end
         if not userKeys.SquishyProtectRareBoxes then cfg.SquishyProtectRareBoxes = false end
-        if not userKeys.SquishyEndZoneFarm then cfg.SquishyEndZoneFarm = false end
+        if not userKeys.SquishyEndZoneFarm then cfg.SquishyEndZoneFarm = true end
         if cfg.SquishyUseCocktailInBxh == true and not userKeys.Potions and type(cfg.Potions) == "table" then
             EnsureListItem(cfg.Potions, "The Cocktail")
         end
@@ -1317,6 +1317,10 @@ local DEBRIS_KEEP = {
     GREYBOX_WIP = true,
     Ragdolls = true,
     ASSETS = true,
+    -- Pooled WorldFX.ArrowPointer3D template names; destroying locks .Parent on spawn.
+    Small = true,
+    Medium = true,
+    Large = true,
 }
 
 -- Only static decoration/VFX folders; live game-managed folders (BalloonGifts,
@@ -5739,10 +5743,8 @@ local function ApplyBxhStockSchedule(totals, booth, lockMap, needsShelf, hasOrde
         local priorityRainbow = hasBox9Ready or forced
         local emptyClimb = (booth.occupied == 0) and hasUnlockedBox
         local crankingNow = SQ.RainbowEndOpen and now < (SQ.GumballMoveUntil or 0)
-        local endZoneRestock = SQ.RainbowEndOpen and not crankingNow and (
-            hasHighShelf or hasOrderNeed
-            or (booth.occupied <= math.max(4, math.floor(booth.maxSlots * 0.65)) and hasUnlockedBox)
-        )
+        -- Stay glued inside EndZone; only interrupt for empty booth, B9, or B5..B8 high-shelf.
+        local endZoneRestock = SQ.RainbowEndOpen and not crankingNow and hasHighShelf
         if not (priorityRainbow or emptyClimb or endZoneRestock) then return end
         SQ.StockStartedAt = now
         SQ.StockUntil = now + 2.8
@@ -6909,12 +6911,21 @@ function ECO.StepRecall(plot, model, lockMap)
                 + (not IsTierLocked(locks, 4) and (SQ.BoxTotals[4] or 0) or 0)
             local keepCfg = type(Config.SquishyKeepPerTier) == "table" and Config.SquishyKeepPerTier or nil
             local _, rareToStock = SQ.HasRareToStock(SQ.BoxTotals, booth, locks, d.orderNeed, keepCfg)
-            if rareToStock and rareReady >= math.max(1, booth.free) then
+            if rareToStock and (SQ.BoxTotals[1] or 0) == 0 and rareReady >= math.max(1, booth.free) then
                 SQ.StockCooldownUntil = 0
                 SQ.ForceStockUntil = endNow + 3
-            elseif SQ.BoxTotals[1] > 0 and not d.hasNeed then
-                -- Hold unmerged B1 >5s mergeDue interval so StockPad cannot steal mid-sweep B1s.
-                SQ.StockCooldownUntil = math.max(SQ.StockCooldownUntil, endNow + 6.0)
+            elseif (SQ.BoxTotals[1] or 0) > 0 then
+                local hasOrderGap = false
+                for t = 2, SQ.BOX_COUNT do
+                    if (d.orderNeed[t] or 0) > (booth.tier[t] or 0) and (SQ.BoxTotals[t] or 0) > 0 and not IsTierLocked(locks, t) then
+                        hasOrderGap = true
+                        break
+                    end
+                end
+                if not hasOrderGap then
+                    -- Hold unmerged B1 >5s mergeDue interval so StockPad cannot steal mid-sweep B1s.
+                    SQ.StockCooldownUntil = math.max(SQ.StockCooldownUntil, endNow + 6.0)
+                end
             end
             DK2.Log("INFO", "Swept %d Box 1 slot(s) -> merge (bag B1=%d).", recalled, SQ.BoxTotals[1])
         else
@@ -8263,7 +8274,7 @@ function CC.StepFruits()
     CC.FruitNextAt = now + 8
     DK2.Dirty.Fruit = false
 
-    local target = math.clamp(math.floor(tonumber(Config.FruitTargetStack) or 30), 1, 50)
+    local target = math.clamp(math.floor(tonumber(Config.FruitTargetStack) or 50), 1, 50)
     if type(fc.ComputeFruitQueueLimit) == "function" then
         local okL, lim = DK2.CallAsGame0(fc.ComputeFruitQueueLimit)
         if okL and type(lim) == "number" and lim >= 1 then target = math.min(target, math.floor(lim)) end
