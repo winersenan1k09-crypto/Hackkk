@@ -20,7 +20,7 @@
 local DK2_BUILD = {
     name = "Duckky",
     version = "1.0.21",
-    revision = "w65",
+    revision = "w66",
     modules = 7,
 }
 local DK2_DEFAULTS = {
@@ -99,6 +99,7 @@ local DK2_DEFAULTS = {
         0,
     },
     SquishyAutoStock = true,
+    SquishyAutoBox1Sweep = false,
     SquishyStockTiers = {
         true,
         true,
@@ -957,6 +958,7 @@ local function NormalizeConfig(cfg, userKeys)
         if not userKeys.SquishyEndZoneFarm then cfg.SquishyEndZoneFarm = true end
         if cfg.SquishyAnchorOnStockPad == nil then cfg.SquishyAnchorOnStockPad = true end
         if cfg.SquishyAutoFarm == nil then cfg.SquishyAutoFarm = true end
+        if cfg.SquishyAutoBox1Sweep == nil then cfg.SquishyAutoBox1Sweep = false end
         if cfg.SquishySellMidOnT9 == nil then cfg.SquishySellMidOnT9 = false end
         if cfg.SquishyMultiPlotFarm == nil then cfg.SquishyMultiPlotFarm = false end
         if cfg.SquishyPetNoAIHold == nil then cfg.SquishyPetNoAIHold = true end
@@ -3565,6 +3567,9 @@ local SQ = {
     LastBox1FailAt = -1e9,
     RecallSkipUntil = {},
     ForceStockUntil = 0,
+    NextEndZoneStockAt = 0,
+    OrigOrbPickup = nil,
+    OrigOrbCollect = nil,
     BasketAttrLast = false,
     OrderActive = false,
     OrderDirty = true,
@@ -5456,9 +5461,13 @@ local function OnOrbsClear()
     SQ.OrbQueueN = 0
 end
 
-local function SetOrbDistances(orbMod, dist)
-    orbMod.DefaultPickupDistance = dist
-    orbMod.CollectDistance = dist
+local function SetOrbDistances(orbMod, pickupDist, collectDist)
+    if pickupDist ~= nil then orbMod.DefaultPickupDistance = pickupDist end
+    if collectDist ~= nil then
+        orbMod.CollectDistance = collectDist
+    elseif pickupDist ~= nil then
+        orbMod.CollectDistance = pickupDist
+    end
 end
 
 local function EnsureOrbHook()
@@ -5475,7 +5484,9 @@ local function EnsureOrbHook()
     SQ.OrbHooked = true
     local orbMod = DK2.Mod("OrbModule")
     if type(orbMod) == "table" then
-        pcall(SetOrbDistances, orbMod, 75)
+        if SQ.OrigOrbPickup == nil then SQ.OrigOrbPickup = orbMod.DefaultPickupDistance end
+        if SQ.OrigOrbCollect == nil then SQ.OrigOrbCollect = orbMod.CollectDistance end
+        pcall(SetOrbDistances, orbMod, 150)
     end
     DK2.CPU.RegisterExtraMute("Orbs: Create")
 end
@@ -6072,7 +6083,8 @@ local function ApplyBxhStockSchedule(totals, booth, lockMap, needsShelf, hasOrde
         and (((totals[1] or 0) + b1OnBooth) < (k1 + r1))
         and (booth.occupied <= 5) and (b1OnBooth < 2)
         and (SQ.LastBox1SweepAt <= 0 or (now - SQ.LastBox1SweepAt) >= 10.0)
-    local t1StockAllowed = (SQ.Level < 5) or highTiersLocked or leftoverB1Slot
+    local stayOnPad = Config.SquishyAnchorOnStockPad == true and SQ.AutoFarmEnabled == true and SQ.Level >= 5
+    local t1StockAllowed = (SQ.Level < 5) or highTiersLocked or leftoverB1Slot or (stayOnPad and booth.occupied < booth.maxSlots)
     local hasUnlockedBox = (t1StockAllowed and ((totals[1] or 0) >= 1)) or hasRareInBag
     local hasBox9Ready = ((totals[9] or 0) > 0) and (booth.free >= 1) and ((booth.tier[9] or 0) == 0) and not IsTierLocked(lockMap, 9)
     local inRainbow = (SQ.RainbowPart or 0) >= 1 and SQ.RainbowPos ~= nil
@@ -6087,22 +6099,39 @@ local function ApplyBxhStockSchedule(totals, booth, lockMap, needsShelf, hasOrde
         local priorityRainbow = hasBox9Ready or forced
         local emptyClimb = (booth.occupied == 0) and hasUnlockedBox
         local crankingNow = SQ.RainbowEndOpen and now < (SQ.GumballMoveUntil or 0)
-        -- Stay glued inside EndZone; only interrupt for empty booth, B9, or B5..B8 high-shelf.
+        -- Stay glued inside EndZone; only interrupt for empty booth, B9, B5..B8 high-shelf, or periodic occ<=2 mid-box drain relief.
         local endZoneRestock = SQ.RainbowEndOpen and not crankingNow and hasHighShelf
-        if not (priorityRainbow or emptyClimb or endZoneRestock) then return end
+        local ezLowBooth = false
+        if SQ.RainbowEndOpen and not crankingNow and booth.occupied <= 2 and booth.free >= 8
+            and now >= (SQ.NextEndZoneStockAt or 0)
+        then
+            local availMid = 0
+            for t = 2, 4 do
+                if not IsTierLocked(lockMap, t) then
+                    local keepT = keep and math.max(0, math.floor(tonumber(keep[t]) or 0)) or 0
+                    availMid = availMid + math.max(0, (totals[t] or 0) - keepT)
+                end
+            end
+            if availMid >= 6 then
+                ezLowBooth = true
+                SQ.NextEndZoneStockAt = now + 75
+            end
+        end
+        if not (priorityRainbow or emptyClimb or endZoneRestock or ezLowBooth) then return end
+        local hold = (ezLowBooth and not priorityRainbow and not endZoneRestock) and 2.2 or 2.8
         SQ.StockStartedAt = now
-        SQ.StockUntil = now + 2.8
+        SQ.StockUntil = now + hold
         SQ.StockCooldownUntil = now + (forced and 0.4 or (priorityRainbow and 5.0 or 12.0))
         return
     end
     local boothStarvedMin = math.max(4, math.floor(booth.maxSlots * 0.45))
-    local boothFloor = math.min(booth.maxSlots, math.max(12, booth.maxSlots - 1))
+    local boothFloor = stayOnPad and booth.maxSlots or math.min(booth.maxSlots, math.max(12, booth.maxSlots - 1))
     local actionableBox = (t1StockAllowed and ((totals[1] or 0) >= 1)) or hasRareToStock
     local boothEmpty = booth.occupied <= boothStarvedMin and (actionableBox or hasBox9Ready)
-    local hasSurplusFloor = (not t1MergePending or hasRareToStock) and (booth.free >= 1)
+    local hasSurplusFloor = (not t1MergePending or hasRareToStock or (stayOnPad and actionableBox)) and (booth.free >= 1)
         and (booth.occupied < boothFloor) and actionableBox
     local boothStarved = boothEmpty or (needsShelf and booth.occupied <= math.max(5, boothStarvedMin))
-    if t1MergePending and not hasOrderNeed and not forced and not (hasBox9Ready or boothStarved or hasRareToStock) then
+    if t1MergePending and not hasOrderNeed and not forced and not (hasBox9Ready or boothStarved or hasRareToStock or (stayOnPad and booth.occupied < booth.maxSlots and actionableBox)) then
         return
     end
     if (not forced) and (not hasOrderNeed) and (not hasBox9Ready) and (not needsShelf)
@@ -6187,7 +6216,9 @@ function SQ.StepStock(plotModel, _bzCf, lockMap)
     if now < SQ.StockUntil then
         if canStock or now < SQ.ForceStockUntil then
             SQ.PadBlockedSince = 0
+            local stayOnPad = Config.SquishyAnchorOnStockPad == true and SQ.AutoFarmEnabled == true and SQ.RainbowPos == nil
             if isBxh and SQ.Level >= 5 and (now - (SQ.StockStartedAt or now)) >= 0.35
+                and not (stayOnPad and booth.occupied < booth.maxSlots)
                 and (not IsTierLocked(lockMap, 3) or not IsTierLocked(lockMap, 4))
                 and not needsShelf and not hasOrderNeed
                 and ((totals[9] or 0) == 0 or (booth.tier[9] or 0) >= 1 or booth.free <= 0 or IsTierLocked(lockMap, 9))
@@ -6237,15 +6268,20 @@ function SQ.AnchorCharacter(bzCf)
     local ultBurst = cons and now < (cons.UltBurstUntil or 0)
     local holdingB1Sweep = ((SQ.BoxTotals[1] or 0) > 0)
         and (SQ.LastBox1SweepAt > 0 and (now - SQ.LastBox1SweepAt) < 6.5)
+    local stayOnPad = DK2.IsBxhGoal() and SQ.Level >= 5
+        and Config.SquishyAnchorOnStockPad == true and SQ.StockPadPos ~= nil
+        and SQ.AutoFarmEnabled == true
     if now < SQ.StockUntil and SQ.StockPadPos then
         target = SQ.StockPadPos
     elseif now < (SQ.GumballMoveUntil or 0) and SQ.GumballPos then
         target = SQ.GumballPos
     elseif Config.SquishyRainbowFarm ~= false and SQ.RainbowPos then
         target = SQ.RainbowPos
+    elseif stayOnPad and not (Config.SquishyAutoBox1Sweep == true and holdingB1Sweep) then
+        target = SQ.StockPadPos
     elseif not ultBurst and not holdingB1Sweep and DK2.IsBxhGoal() and SQ.Level >= 5
         and Config.SquishyAnchorOnStockPad == true and SQ.StockPadPos ~= nil
-        and (SQ.AutoFarmEnabled == true or Config.SquishyAutoFarm == false or not SQ.AutoFarmAvailable or (SQ.AutoFarmFails or 0) >= 2)
+        and (Config.SquishyAutoFarm == false or not SQ.AutoFarmAvailable or (SQ.AutoFarmFails or 0) >= 2)
     then
         target = SQ.StockPadPos
     elseif not ultBurst and not holdingB1Sweep and DK2.IsBxhGoal() and SQ.Level >= 5
@@ -7170,7 +7206,7 @@ local function ResolveRecallPlan(plot, booth, d, totals, locks, isBxh, now)
     local k1 = keepCfg and math.max(0, math.floor(tonumber(keepCfg[1]) or 0)) or 0
     local b1OnBooth = booth.tier[1] or 0
     local nonB1 = math.max(0, booth.occupied - b1OnBooth)
-    if isBxh and recallTier == 0 then
+    if isBxh and recallTier == 0 and (Config.SquishyAutoBox1Sweep == true or Config.SquishyAnchorOnStockPad == false) then
         local rareStockReady = (not IsTierLocked(locks, 3) and (totals[3] or 0) or 0)
             + (not IsTierLocked(locks, 4) and (totals[4] or 0) or 0)
         local keepBoothB1 = (k1 == 0)
@@ -8223,6 +8259,15 @@ DK2.OnTeardown(function()
     SQ.SetPetAISuppressed(false)
     SQ.EnsureSpeedHook(false)
     SQ.NextAutoFarmAt = 0
+    SQ.NextEndZoneStockAt = 0
+    if SQ.OrigOrbPickup ~= nil or SQ.OrigOrbCollect ~= nil then
+        local orbMod = DK2.Mod("OrbModule")
+        if type(orbMod) == "table" then
+            pcall(SetOrbDistances, orbMod, SQ.OrigOrbPickup, SQ.OrigOrbCollect)
+        end
+        SQ.OrigOrbPickup = nil
+        SQ.OrigOrbCollect = nil
+    end
     SQ.AutoFarmEnabled = false
     SQ.AutoFarmAvailable = false
     SQ.AutoFarmFails = 0
@@ -9812,6 +9857,7 @@ local function StepUltimate(now)
     end
     if not CheckUltCharged(uc, idStr) then return false end
     if idStr ~= "Pet Surge" and sq and sq.InStore and sq.RainbowPos == nil
+        and not (sq.AutoFarmEnabled == true and Config.SquishyAnchorOnStockPad == true)
         and sq.LastBzCf and type(sq.PlaceRoot) == "function" and now >= (DK2.TeleportHoldUntil or 0)
         and (idStr == "Ground Pound" or Config.SquishyAnchorOnStockPad ~= false)
     then
