@@ -20,7 +20,7 @@
 local DK2_BUILD = {
     name = "Duckky",
     version = "1.0.21",
-    revision = "w62",
+    revision = "w63",
     modules = 7,
 }
 local DK2_DEFAULTS = {
@@ -70,13 +70,16 @@ local DK2_DEFAULTS = {
     SquishyBxhMaxPetsPerChest = 2,
     SquishyBxhNormalMaxTargets = 15,
     SquishyEndZoneMaxTargets = 7,
-    SquishyBxhMaxHeavyTargets = 2,
-    SquishyMultiPlotFarm = true,
+    SquishyBxhMaxHeavyTargets = 1,
+    SquishyMultiPlotFarm = false,
     SquishyUseCocktailInBxh = true,
     SquishyRainbowFarm = true,
     SquishyRainbowStallHop = true,
     SquishyEndZoneFarm = true,
-    SquishyAnchorOnStockPad = true,
+    SquishyAnchorOnStockPad = false,
+    SquishyPetNoAIHold = true,
+    SquishyPetSpeedMult = 200,
+    SquishyPetSteer = false,
     SquishyGumballAutoCrank = true,
     SquishyBulkBuyerMaxTier = 3,
     SquishyBulkBuyerMaxLevel = 4,
@@ -943,7 +946,7 @@ local function NormalizeConfig(cfg, userKeys)
     cfg.SquishyBxhMaxPetsPerChest = math.clamp(math.floor(tonumber(cfg.SquishyBxhMaxPetsPerChest) or 2), 1, 99)
     cfg.SquishyBxhNormalMaxTargets = math.clamp(math.floor(tonumber(cfg.SquishyBxhNormalMaxTargets) or 15), 1, 99)
     cfg.SquishyEndZoneMaxTargets = math.clamp(math.floor(tonumber(cfg.SquishyEndZoneMaxTargets) or 7), 1, 99)
-    cfg.SquishyBxhMaxHeavyTargets = math.clamp(math.floor(tonumber(cfg.SquishyBxhMaxHeavyTargets) or 2), 1, 99)
+    cfg.SquishyBxhMaxHeavyTargets = math.clamp(math.floor(tonumber(cfg.SquishyBxhMaxHeavyTargets) or 1), 1, 99)
 
     if cfg.SquishyGoal == "bxh" then
         if not userKeys.SquishyBox5Target then cfg.SquishyBox5Target = cfg.SquishyBxhBox5Cap end
@@ -951,13 +954,16 @@ local function NormalizeConfig(cfg, userKeys)
         if not userKeys.SquishyStockTiers then cfg.SquishyStockTiers = { true, true, true, true, false, false, false, false, true } end
         if not userKeys.SquishyProtectRareBoxes then cfg.SquishyProtectRareBoxes = false end
         if not userKeys.SquishyEndZoneFarm then cfg.SquishyEndZoneFarm = true end
-        if cfg.SquishyAnchorOnStockPad == nil then cfg.SquishyAnchorOnStockPad = true end
+        if cfg.SquishyAnchorOnStockPad == nil then cfg.SquishyAnchorOnStockPad = false end
         if cfg.SquishySellMidOnT9 == nil then cfg.SquishySellMidOnT9 = false end
-        if cfg.SquishyMultiPlotFarm == nil then cfg.SquishyMultiPlotFarm = true end
+        if cfg.SquishyMultiPlotFarm == nil then cfg.SquishyMultiPlotFarm = false end
+        if cfg.SquishyPetNoAIHold == nil then cfg.SquishyPetNoAIHold = true end
+        if cfg.SquishyPetSteer == nil then cfg.SquishyPetSteer = false end
         if cfg.SquishyUseCocktailInBxh == true and not userKeys.Potions and type(cfg.Potions) == "table" then
             EnsureListItem(cfg.Potions, "The Cocktail")
         end
     end
+    cfg.SquishyPetSpeedMult = math.clamp(tonumber(cfg.SquishyPetSpeedMult) or 200, 1, 500)
     if cfg.SquishyAnniversaryGift ~= false and type(cfg.OpenLootboxSet) == "table" then
         cfg.OpenLootboxSet["2026 Anniversary Gift"] = true
     end
@@ -3440,6 +3446,7 @@ local SQ = {
     LastJoinUid = {},
     LastJoinAt = {},
     Unlatched = {},
+    OrigPetSpeed = (setmetatable({}, { __mode = "k" }) :: any) :: { [any]: number },
     DeadUids = {},
     SteerCells = {},
     PetBuf = {},
@@ -4687,22 +4694,23 @@ local function ScoreBreakable(bId, isSpecial, dist)
         -- Equal deterministic score lets ByScoreDesc pick shared Vault UIDs across siblings for >=2% MinShare co-op.
         return 18000
     end
-    local bonus = 1000
+    local bxhFastPop = DK2.IsBxhGoal() and not SQ.RainbowEndOpen
+    local bonus = bxhFastPop and 10000 or 1000
     if string.find(low, "vault", 1, true) then
-        bonus = 11200
+        bonus = bxhFastPop and 1500 or 11200
     elseif string.find(low, "safe", 1, true) then
-        bonus = 9800
+        bonus = bxhFastPop and 3500 or 9800
     elseif isSpecial
         or string.find(low, "chest", 1, true)
         or string.find(low, "comet", 1, true)
         or string.find(low, "pinata", 1, true)
         or string.find(low, "jar", 1, true)
     then
-        bonus = 9500
+        bonus = bxhFastPop and 3000 or 9500
     elseif string.find(low, "large", 1, true) or string.find(low, "crate", 1, true) then
-        bonus = 4000
+        bonus = bxhFastPop and 7000 or 4000
     elseif string.find(low, "medium", 1, true) then
-        bonus = 2500
+        bonus = bxhFastPop and 8000 or 2500
     end
     return bonus - dist * 0.15
 end
@@ -4720,6 +4728,46 @@ local function BalanceBxhTargetMix(targets, n, maxEff, maxHeavy)
     local fastBuf, outBuf = SQ.MixFast, SQ.MixOut
     tclear(fastBuf)
     tclear(outBuf)
+    if not SQ.RainbowEndOpen then
+        local totalFast, totalHeavy = 0, 0
+        for i = 1, n do
+            local e = targets[i]
+            if not e.isChest then
+                totalFast = totalFast + 1
+                fastBuf[totalFast] = e
+            else
+                totalHeavy = totalHeavy + 1
+                outBuf[totalHeavy] = e
+            end
+        end
+        if totalFast == 0 then
+            tclear(fastBuf)
+            tclear(outBuf)
+            return
+        end
+        local fastKeep = mmin(totalFast, maxEff)
+        local heavyKeep = mmin(totalHeavy, maxHeavy, mmax(0, maxEff - fastKeep))
+        local w = 0
+        for i = 1, fastKeep do
+            w = w + 1
+            targets[w] = fastBuf[i]
+        end
+        for i = 1, heavyKeep do
+            w = w + 1
+            targets[w] = outBuf[i]
+        end
+        for i = fastKeep + 1, totalFast do
+            w = w + 1
+            targets[w] = fastBuf[i]
+        end
+        for i = heavyKeep + 1, totalHeavy do
+            w = w + 1
+            targets[w] = outBuf[i]
+        end
+        tclear(fastBuf)
+        tclear(outBuf)
+        return
+    end
     local fastCap = maxEff - maxHeavy
     local heavyKept, fastTaken = 0, 0
     for i = 1, n do
@@ -4793,16 +4841,12 @@ local function BelongsToStore(model, attrs, bzCf, bzSize)
         -- While character is anchored at Rainbow/EndZone, keep pet focus away from far plot breakables.
         if SQ.RainbowPos ~= nil then
             local hrp = DK2.HRP()
-            if hrp and DK2.HorizontalDist(hrp.Position, SQ.RainbowPos) <= 95 then
+            if (hrp and DK2.HorizontalDist(hrp.Position, SQ.RainbowPos) <= 95)
+                or (SQ.RainbowEndOpen and Config.SquishyEndZoneFarm ~= false)
+            then
                 return false, nil
             end
         end
-    end
-    local isMultiPlot = (rbPart == 0 or SQ.RainbowPos == nil)
-        and DK2.IsBxhGoal()
-        and Config.SquishyMultiPlotFarm ~= false
-    if isMultiPlot and string.find(areaId, "MysteryStoreZone_", 1, true) then
-        return true, nil
     end
     local plotId = SQ.PlotId
     if type(attrs) == "table" and attrs.Plot ~= nil then
@@ -4890,11 +4934,8 @@ end
 local function IsHeavyBreakable(cls, bId)
     if cls ~= "Normal" then return true end
     local low = SQ.LowerId(bId)
-    if string.find(low, "vault", 1, true) ~= nil then return true end
-    if SQ.RainbowEndOpen or not (DK2.IsBxhGoal() and Config.SquishyMultiPlotFarm ~= false) then
-        return string.find(low, "safe", 1, true) ~= nil
-    end
-    return false
+    return string.find(low, "vault", 1, true) ~= nil
+        or string.find(low, "safe", 1, true) ~= nil
 end
 
 local function RefreshTargets(inStore, bzCf, bzSize)
@@ -4950,7 +4991,7 @@ local function RefreshTargets(inStore, bzCf, bzSize)
         if DK2.IsBxhGoal() and ((SQ.RainbowPart or 0) == 0 or SQ.RainbowEndOpen == true) then
             local capEff = SQ.RainbowEndOpen and mfloor(tonumber(Config.SquishyEndZoneMaxTargets) or 7)
                 or mfloor(tonumber(Config.SquishyBxhNormalMaxTargets) or 15)
-            local capHeavy = mfloor(tonumber(Config.SquishyBxhMaxHeavyTargets) or 2)
+            local capHeavy = SQ.RainbowEndOpen and 3 or mfloor(tonumber(Config.SquishyBxhMaxHeavyTargets) or 1)
             BalanceBxhTargetMix(targets, n, mmax(1, capEff), mmax(1, capHeavy))
         end
     end
@@ -5060,18 +5101,21 @@ local function SyncPetNetQueues(pet, euid, entryUid, targetTypeId, latch, steer,
         latch[euid] = false
         didLatch = true
     end
-    if SQ.LastJoinUid[euid] ~= entryUid or (now - (SQ.LastJoinAt[euid] or 0)) >= 0.45 then
+    local refreshSec = (SQ.InStore and DK2.IsBxhGoal() and not SQ.RainbowEndOpen) and 0.15 or 0.45
+    if SQ.LastJoinUid[euid] ~= entryUid or (now - (SQ.LastJoinAt[euid] or 0)) >= refreshSec then
         SQ.LastJoinUid[euid] = entryUid
         SQ.LastJoinAt[euid] = now
-        local cell = SQ.SteerCells[euid]
-        if cell then
-            cell.t = targetTypeId
-            cell.v = entryUid
-        else
-            cell = { t = targetTypeId, v = entryUid }
-            SQ.SteerCells[euid] = cell
+        if (not SQ.InStore) or (Config.SquishyPetSteer == true) then
+            local cell = SQ.SteerCells[euid]
+            if cell then
+                cell.t = targetTypeId
+                cell.v = entryUid
+            else
+                cell = { t = targetTypeId, v = entryUid }
+                SQ.SteerCells[euid] = cell
+            end
+            steer[euid] = cell
         end
-        steer[euid] = cell
         join[euid] = entryUid
         didJoin = true
     end
@@ -5090,6 +5134,48 @@ local function CollectControllablePets(pets)
         end
     end
     return #pets
+end
+
+local function ApplyPetMode(pet)
+    if SQ.InStore and Config.SquishyPetNoAIHold ~= false then
+        if pet.AIHold == "DK2" then pet.AIHold = nil end
+    else
+        pet.AIHold = "DK2"
+    end
+    local wantSpd = SQ.InStore and (tonumber(Config.SquishyPetSpeedMult) or 200) or 0
+    if wantSpd > 0 then
+        if SQ.OrigPetSpeed[pet] == nil then
+            SQ.OrigPetSpeed[pet] = tonumber(pet.speedMult) or 1
+        end
+        if (tonumber(pet.speedMult) or 1) < wantSpd then
+            pet.speedMult = wantSpd
+        end
+    elseif SQ.OrigPetSpeed[pet] ~= nil then
+        pet.speedMult = SQ.OrigPetSpeed[pet]
+        SQ.OrigPetSpeed[pet] = nil
+    end
+end
+
+local function ResolveSpreadPlan(petCount, n, first, aliveMap)
+    local endZoneMode = SQ.RainbowEndOpen == true
+    local bxhGoal = DK2.IsBxhGoal()
+    local fastSpread = bxhGoal and not endZoneMode
+    local effN = endZoneMode
+        and mmin(n, mmax(1, mfloor(tonumber(Config.SquishyEndZoneMaxTargets) or 7)))
+        or (bxhGoal and mmin(n, mmax(1, mfloor(tonumber(Config.SquishyBxhNormalMaxTargets) or 15)), petCount) or n)
+    local bxhSplit = bxhGoal and effN > 1
+    if bxhSplit and not fastSpread then
+        effN = mmin(effN, mmax(1, mfloor(petCount * 0.5)))
+        bxhSplit = effN > 1
+    end
+    local chestCap = (fastSpread and effN >= petCount) and 1
+        or (bxhSplit and mmax(1, mfloor(tonumber(Config.SquishyBxhMaxPetsPerChest) or 2)) or petCount)
+    if bxhSplit and not fastSpread and effN <= 3 then chestCap = mmax(chestCap, mceil(petCount / mmax(1, effN))) end
+    local focusAll = (first ~= nil and aliveMap[1] == true) and (effN == 1 or (first.isChest and (not bxhSplit or petCount <= chestCap)))
+    local chestSplit = (not focusAll) and bxhSplit and (first ~= nil and aliveMap[1] == true) and first.isChest
+    local maxPer = (fastSpread and effN >= petCount) and 1
+        or (chestSplit and mmax(1, mceil((petCount - chestCap) / mmax(1, effN - 1))) or mmax(1, mceil(petCount / effN)))
+    return effN, focusAll, chestSplit, chestCap, maxPer
 end
 
 local function DispatchPets()
@@ -5111,28 +5197,7 @@ local function DispatchPets()
         aliveMap[j] = TargetAlive(e)
     end
 
-    local first = targets[1]
-    local endZoneMode = SQ.RainbowEndOpen == true
-    local bxhGoal = DK2.IsBxhGoal()
-    local multiPlotBxh = bxhGoal and not endZoneMode and ((SQ.RainbowPart or 0) == 0 or SQ.RainbowPos == nil) and Config.SquishyMultiPlotFarm ~= false
-    local effN = endZoneMode
-        and mmin(n, mmax(1, mfloor(tonumber(Config.SquishyEndZoneMaxTargets) or 7)))
-        or (bxhGoal and mmin(n, mmax(1, mfloor(tonumber(Config.SquishyBxhNormalMaxTargets) or 15))) or n)
-    local bxhSplit = bxhGoal and effN > 1
-    if bxhSplit and not multiPlotBxh then
-        effN = mmin(effN, mmax(1, mfloor(petCount * 0.5)))
-        bxhSplit = effN > 1
-    elseif multiPlotBxh then
-        effN = mmin(effN, petCount)
-    end
-    local chestCap = (multiPlotBxh and effN >= petCount) and 1
-        or (bxhSplit and mmax(1, mfloor(tonumber(Config.SquishyBxhMaxPetsPerChest) or 2)) or petCount)
-    if bxhSplit and not multiPlotBxh and effN <= 3 then chestCap = mmax(chestCap, mceil(petCount / mmax(1, effN))) end
-    local focusAll = (first ~= nil and aliveMap[1] == true) and (effN == 1 or (first.isChest and (not bxhSplit or petCount <= chestCap)))
-    local chestSplit = (not focusAll) and bxhSplit and (first ~= nil and aliveMap[1] == true) and first.isChest
-    local maxPer = (multiPlotBxh and effN >= petCount) and 1
-        or (chestSplit and mmax(1, mceil((petCount - chestCap) / mmax(1, effN - 1))) or mmax(1, mceil(petCount / effN)))
-
+    local effN, focusAll, chestSplit, chestCap, maxPer = ResolveSpreadPlan(petCount, n, targets[1], aliveMap)
     local latch, steer, join = DK2.Buf("dk2_latch"), DK2.Buf("dk2_steer"), DK2.Buf("dk2_join")
     local anyLatch, anyJoin, now = false, false, clock()
 
@@ -5144,7 +5209,7 @@ local function DispatchPets()
         local entryUid = entry.uid
         SQ.Engaged[entryUid] = (SQ.Engaged[entryUid] or 0) + 1
         SetPetTarget(pet, entry.model)
-        pet.AIHold = "DK2"
+        ApplyPetMode(pet)
         if euid ~= "" then
             local dl, dj = SyncPetNetQueues(pet, euid, entryUid, targetTypeId, latch, steer, join, now)
             if dl then anyLatch = true end
@@ -5154,7 +5219,7 @@ local function DispatchPets()
 
     if anyLatch then Net.Fire1("SW_Latch", latch) end
     if anyJoin then
-        Net.Fire1("SW_Steer", steer)
+        if next(steer) ~= nil then Net.Fire1("SW_Steer", steer) end
         Net.Fire1("Breakables_JoinPetBulk", join)
     end
     return anyJoin
@@ -5338,17 +5403,16 @@ local function TapTarget(hrpPos)
         if not SQ.RainbowEndOpen and DK2.IsBxhGoal() then
             local tNow = clock()
             if tNow < (SQ.NextTapAt or 0) then return false end
-            SQ.NextTapAt = tNow + 0.12
+            SQ.NextTapAt = tNow + 0.09
         end
     end
     local active = SQ.ActiveTarget
     local endZone = SQ.RainbowEndOpen == true
     local bxhNormal = (not endZone) and DK2.IsBxhGoal()
-    local multiPlotBxh = bxhNormal and ((SQ.RainbowPart or 0) == 0 or SQ.RainbowPos == nil) and Config.SquishyMultiPlotFarm ~= false
     local tappedUid = nil
     local fpsCap = tonumber(Config.FPSCap) or 0
     local burst = (Config.CPUSaver ~= false or fpsCap <= 15)
-    local rangeSq = (SQ.InStore and multiPlotBxh) and (700 * 700) or SQ.TAP_RANGE_SQ
+    local rangeSq = SQ.TAP_RANGE_SQ
     local ufn = Net.ResolveUnreliable()
     local hx, hz = hrpPos.X, hrpPos.Z
     local batch = SQ.TapBatch
@@ -5376,7 +5440,7 @@ local function TapTarget(hrpPos)
     local start = (SQ.TapIdx % tapN) + 1
     local maxQuota = endZone
         and (burst and mmin(6, tapN) or 1)
-        or (multiPlotBxh and mmin(6, tapN) or (bxhNormal and mmin(2, tapN) or (burst and mmin(6, tapN) or 1)))
+        or (bxhNormal and mmin(6, tapN) or (burst and mmin(6, tapN) or 1))
     local extraQuota = (tappedUid ~= nil and (burst or bxhNormal)) and mmax(0, maxQuota - 1) or maxQuota
     if extraQuota > 0 then
         local passes = (start > 1) and 2 or 1
@@ -5852,10 +5916,10 @@ local function ApplyBxhStockSchedule(totals, booth, lockMap, needsShelf, hasOrde
         return
     end
     local boothStarvedMin = math.max(4, math.floor(booth.maxSlots * 0.45))
-    local boothFloor = math.min(booth.maxSlots - 1, math.max(6, math.floor(booth.maxSlots * 0.65)))
+    local boothFloor = math.min(booth.maxSlots, math.max(12, booth.maxSlots - 1))
     local actionableBox = (t1StockAllowed and ((totals[1] or 0) >= 1)) or hasRareToStock
     local boothEmpty = booth.occupied <= boothStarvedMin and (actionableBox or hasBox9Ready)
-    local hasSurplusFloor = (not t1MergePending or hasRareToStock) and (booth.free >= 2)
+    local hasSurplusFloor = (not t1MergePending or hasRareToStock) and (booth.free >= 1)
         and (booth.occupied < boothFloor) and actionableBox
     local boothStarved = boothEmpty or (needsShelf and booth.occupied <= math.max(5, boothStarvedMin))
     if t1MergePending and not hasOrderNeed and not forced and not (hasBox9Ready or boothStarved or hasRareToStock) then
@@ -5863,7 +5927,7 @@ local function ApplyBxhStockSchedule(totals, booth, lockMap, needsShelf, hasOrde
     end
     if (not forced) and (not hasOrderNeed) and (not hasBox9Ready) and (not needsShelf)
         and (not hasRareToStock)
-        and (booth.occupied >= boothFloor) and ((booth.tier[1] or 0) >= 3 or booth.occupied >= 10) then
+        and (booth.occupied >= boothFloor) then
         return
     end
     local urgentDemand = needsShelf or hasOrderNeed or hasBox9Ready or hasRareToStock or hasSurplusFloor or (booth.occupied <= 2 and actionableBox) or forced
@@ -5873,17 +5937,17 @@ local function ApplyBxhStockSchedule(totals, booth, lockMap, needsShelf, hasOrde
         return
     end
     if hasPassiveLow and not urgentDemand then
-        SQ.NextPassiveStockAt = now + 10.0
+        SQ.NextPassiveStockAt = now + 8.0
     end
     local highUrgent = hasOrderNeed or hasBox9Ready or boothStarved or forced
-    local hold = highUrgent and math.min(1.4, 0.50 + 0.16 * math.max(1, booth.free))
+    local hold = highUrgent and math.min(1.5, 0.55 + 0.14 * math.max(1, booth.free))
         or math.min(0.95, 0.40 + 0.10 * math.max(1, booth.free))
     SQ.StockStartedAt = now
     SQ.StockUntil = now + hold
     SQ.StockCooldownUntil = now + (forced and 0.4 or (highUrgent and 2.5 or 8.5))
 end
 
-local function StepStock(plotModel, _bzCf, lockMap)
+function SQ.StepStock(plotModel, _bzCf, lockMap)
     if Config.SquishyAutoStock == false then
         SQ.ClearStockWindow()
         return
@@ -5984,7 +6048,7 @@ function SQ.PlaceRoot(hrp, target)
     hrp.CFrame = CFrame.new(target)
 end
 
-local function AnchorCharacter(bzCf)
+function SQ.AnchorCharacter(bzCf)
     local hrp = DK2.HRP()
     if not hrp or clock() < (DK2.TeleportHoldUntil or 0) then return end
     local target
@@ -6000,7 +6064,7 @@ local function AnchorCharacter(bzCf)
     elseif Config.SquishyRainbowFarm ~= false and SQ.RainbowPos then
         target = SQ.RainbowPos
     elseif not ultBurst and not holdingB1Sweep and DK2.IsBxhGoal() and SQ.Level >= 5
-        and Config.SquishyAnchorOnStockPad ~= false and SQ.StockPadPos ~= nil
+        and Config.SquishyAnchorOnStockPad == true and SQ.StockPadPos ~= nil
     then
         target = SQ.StockPadPos
     elseif bzCf then
@@ -7000,7 +7064,7 @@ function ECO.StepRecall(plot, model, lockMap)
     local targetRecalls = isBox1Sweep and math.max(1, math.min(2, sweepCap)) or 1
     local recalled, attempts, maxAttempts = 0, 0, math.min(booth.maxSlots + 1, 5)
     local lastTier = nil
-    if isBox1Sweep and Config.SquishyAnchorOnStockPad ~= false and SQ.StockPadPos ~= nil and SQ.LastBzCf ~= nil then
+    if isBox1Sweep and Config.SquishyAnchorOnStockPad == true and SQ.StockPadPos ~= nil and SQ.LastBzCf ~= nil then
         local hrp = DK2.HRP()
         if hrp and DK2.HorizontalDist(hrp.Position, SQ.StockPadPos) < 25 and now >= (DK2.TeleportHoldUntil or 0) then
             pcall(SQ.PlaceRoot, hrp, SQ.LastBzCf.Position + UP_OFFSET)
@@ -7465,6 +7529,7 @@ function SQ.StepFast()
         EnsureBreakableHook()
         local deadCheck = HasDeadPetTarget(now)
         local needRefresh = SQ.BreakablesDirty or not TargetAlive(SQ.ActiveTarget) or deadCheck
+            or ((now - (SQ.LastDispatchAt or 0)) >= 0.15)
         if needRefresh and (now - SQ.FastTargetAt) >= 0.03 then
             SQ.FastTargetAt = now
             SQ.BreakablesDirty = false
@@ -7744,8 +7809,8 @@ local function StepMediumPlotOps(plot, model, bzCf, farm)
     local worked = StepCombine(plot)
     lockMap = StepLocks(plot, lockMap) or lockMap
     worked = ECO.StepRecall(plot, model, lockMap) or worked
-    StepStock(model, bzCf, lockMap)
-    AnchorCharacter(bzCf)
+    SQ.StepStock(model, bzCf, lockMap)
+    SQ.AnchorCharacter(bzCf)
     worked = StepUpgrades() or worked
     if farm and Config.AutoEvent ~= false and SQ.RainbowPos == nil and SQ.TargetCount <= 1 and (clock() - SQ.EnteredAt) >= 12 then
         local nowEmpty = clock()
@@ -7962,12 +8027,19 @@ DK2.OnTeardown(function()
         local ok, pets = pcall(pp.GetByPlayer, DK2.LP)
         if ok and type(pets) == "table" then
             for _, pet in pairs(pets) do
-                if type(pet) == "table" and pet.AIHold == "DK2" then
-                    pet.AIHold = nil
+                if type(pet) == "table" then
+                    if pet.AIHold == "DK2" then
+                        pet.AIHold = nil
+                    end
+                    local origSpd = SQ.OrigPetSpeed[pet]
+                    if origSpd ~= nil then
+                        pet.speedMult = origSpd
+                    end
                 end
             end
         end
     end
+    table.clear(SQ.OrigPetSpeed)
 end)
 end
 -- <<< 03_farm_squishy.lua
