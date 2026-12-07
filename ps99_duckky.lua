@@ -20,7 +20,7 @@
 local DK2_BUILD = {
     name = "Duckky",
     version = "1.0.21",
-    revision = "w59",
+    revision = "w60",
     modules = 7,
 }
 local DK2_DEFAULTS = {
@@ -5814,7 +5814,7 @@ local function ApplyBxhStockSchedule(totals, booth, lockMap, needsShelf, hasOrde
         SQ.StockCooldownUntil = now + (forced and 0.4 or (priorityRainbow and 5.0 or 12.0))
         return
     end
-    local boothStarvedMin = math.max(4, math.floor(booth.maxSlots * 0.4))
+    local boothStarvedMin = math.max(4, math.floor(booth.maxSlots * 0.45))
     local boothFloor = math.min(booth.maxSlots - 1, math.max(6, math.floor(booth.maxSlots * 0.65)))
     local actionableBox = (t1StockAllowed and ((totals[1] or 0) >= 1)) or hasRareToStock
     local boothEmpty = booth.occupied <= boothStarvedMin and (actionableBox or hasBox9Ready)
@@ -5838,11 +5838,12 @@ local function ApplyBxhStockSchedule(totals, booth, lockMap, needsShelf, hasOrde
     if hasPassiveLow and not urgentDemand then
         SQ.NextPassiveStockAt = now + 10.0
     end
-    local hold = math.min(2.2, 0.8 + 0.35 * math.max(1, booth.free))
+    local highUrgent = hasOrderNeed or hasBox9Ready or boothStarved or forced
+    local hold = highUrgent and math.min(1.4, 0.50 + 0.16 * math.max(1, booth.free))
+        or math.min(0.95, 0.40 + 0.10 * math.max(1, booth.free))
     SQ.StockStartedAt = now
     SQ.StockUntil = now + hold
-    local urgentGoal = needsShelf or hasOrderNeed or hasBox9Ready or hasRareToStock or boothStarved or forced
-    SQ.StockCooldownUntil = now + (forced and 0.4 or (urgentGoal and 2.5 or 10.0))
+    SQ.StockCooldownUntil = now + (forced and 0.4 or (highUrgent and 2.5 or 8.5))
 end
 
 local function StepStock(plotModel, _bzCf, lockMap)
@@ -5855,8 +5856,10 @@ local function StepStock(plotModel, _bzCf, lockMap)
     local pad = plotModel and plotModel:FindFirstChild("StockPad")
     if not (pad and pad:IsA("BasePart")) then
         SQ.ClearStockWindow()
+        SQ.StockPadPos = nil
         return
     end
+    SQ.StockPadPos = pad.Position + Vector3.new(0, pad.Size.Y * 0.5 + 2.4, 0)
     lockMap = lockMap or ReadLockMap()
     local totals = SQ.BoxTotals
     local isBxh = DK2.IsBxhGoal()
@@ -5903,7 +5906,7 @@ local function StepStock(plotModel, _bzCf, lockMap)
     if now < SQ.StockUntil then
         if canStock or now < SQ.ForceStockUntil then
             SQ.PadBlockedSince = 0
-            if isBxh and SQ.Level >= 5 and (now - (SQ.StockStartedAt or now)) >= 0.65
+            if isBxh and SQ.Level >= 5 and (now - (SQ.StockStartedAt or now)) >= 0.35
                 and (not IsTierLocked(lockMap, 3) or not IsTierLocked(lockMap, 4))
                 and not needsShelf and not hasOrderNeed
                 and ((totals[9] or 0) == 0 or booth.free <= 0 or IsTierLocked(lockMap, 9))
@@ -5912,14 +5915,14 @@ local function StepStock(plotModel, _bzCf, lockMap)
                 local _, rareStillNeed = SQ.HasRareToStock(totals, booth, lockMap, SQ.Demand.orderNeed, keepCfg)
                 if not rareStillNeed then
                     SQ.ClearStockWindow()
-                    SQ.StockCooldownUntil = now + 2.5
+                    SQ.StockCooldownUntil = math.max(SQ.StockCooldownUntil or 0, now + 2.5)
                 end
             end
         elseif SQ.PadBlockedSince == 0 then
             SQ.PadBlockedSince = now
         elseif (now - SQ.PadBlockedSince) >= 2.0 then
             SQ.ClearStockWindow()
-            SQ.StockCooldownUntil = now + 2.5
+            SQ.StockCooldownUntil = math.max(SQ.StockCooldownUntil or 0, now + 2.5)
         end
         return
     end
@@ -5929,7 +5932,6 @@ local function StepStock(plotModel, _bzCf, lockMap)
     end
     if now < SQ.StockCooldownUntil then return end
     SQ.PadBlockedSince = 0
-    SQ.StockPadPos = pad.Position + Vector3.new(0, pad.Size.Y * 0.5 + 2.4, 0)
     if isBxh then
         ApplyBxhStockSchedule(totals, booth, lockMap, needsShelf, hasOrderNeed, now)
     else
@@ -5958,6 +5960,20 @@ local function AnchorCharacter(bzCf)
         target = SQ.RainbowPos
     elseif bzCf then
         target = bzCf.Position + UP_OFFSET
+        local padPos = SQ.StockPadPos
+        if padPos ~= nil then
+            local dx, dz = padPos.X - target.X, padPos.Z - target.Z
+            local dist = math.sqrt(dx * dx + dz * dz)
+            if dist > 30 then
+                local bzSize = SQ.LastBzSize
+                local shiftMax = bzSize and math.floor(math.min(bzSize.X, bzSize.Z) * 0.25) or 16
+                local step = math.min(18, math.max(0, shiftMax))
+                if step >= 1 then
+                    local inv = step / dist
+                    target = target + Vector3.new(dx * inv, 0, dz * inv)
+                end
+            end
+        end
     else
         return
     end
@@ -7724,6 +7740,7 @@ function SQ.StepMedium()
             SQ.BoothMaxAt = -1e9
             SQ.LevelPlotId = nil
             SQ.BoothSlotsMaxed = false
+            SQ.StockPadPos = nil
             table.clear(SQ.RecallSkipUntil)
             table.clear(SQ.DeadUids)
         end
@@ -7739,6 +7756,7 @@ function SQ.StepMedium()
         SQ.PlotModel = nil
         SQ.LastBzCf = nil
         SQ.LastBzSize = nil
+        SQ.StockPadPos = nil
         SQ.RainbowPart = 0
         SQ.RainbowEndOpen = false
         SQ.RainbowPos = nil
