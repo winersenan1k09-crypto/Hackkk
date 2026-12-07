@@ -20,7 +20,7 @@
 local DK2_BUILD = {
     name = "Duckky",
     version = "1.0.21",
-    revision = "w61",
+    revision = "w62",
     modules = 7,
 }
 local DK2_DEFAULTS = {
@@ -68,9 +68,10 @@ local DK2_DEFAULTS = {
     SquishyBxhBox9Cap = 99,
     SquishyBxhOverflowB3Threshold = 5,
     SquishyBxhMaxPetsPerChest = 2,
-    SquishyBxhNormalMaxTargets = 7,
+    SquishyBxhNormalMaxTargets = 15,
     SquishyEndZoneMaxTargets = 7,
-    SquishyBxhMaxHeavyTargets = 3,
+    SquishyBxhMaxHeavyTargets = 2,
+    SquishyMultiPlotFarm = true,
     SquishyUseCocktailInBxh = true,
     SquishyRainbowFarm = true,
     SquishyRainbowStallHop = true,
@@ -940,9 +941,9 @@ local function NormalizeConfig(cfg, userKeys)
     cfg.SquishyBxhBox5Cap = math.max(1, math.floor(tonumber(cfg.SquishyBxhBox5Cap) or 99))
     cfg.SquishyBxhBox9Cap = math.max(1, math.floor(tonumber(cfg.SquishyBxhBox9Cap) or 99))
     cfg.SquishyBxhMaxPetsPerChest = math.clamp(math.floor(tonumber(cfg.SquishyBxhMaxPetsPerChest) or 2), 1, 99)
-    cfg.SquishyBxhNormalMaxTargets = math.clamp(math.floor(tonumber(cfg.SquishyBxhNormalMaxTargets) or 7), 1, 99)
+    cfg.SquishyBxhNormalMaxTargets = math.clamp(math.floor(tonumber(cfg.SquishyBxhNormalMaxTargets) or 15), 1, 99)
     cfg.SquishyEndZoneMaxTargets = math.clamp(math.floor(tonumber(cfg.SquishyEndZoneMaxTargets) or 7), 1, 99)
-    cfg.SquishyBxhMaxHeavyTargets = math.clamp(math.floor(tonumber(cfg.SquishyBxhMaxHeavyTargets) or 3), 1, 99)
+    cfg.SquishyBxhMaxHeavyTargets = math.clamp(math.floor(tonumber(cfg.SquishyBxhMaxHeavyTargets) or 2), 1, 99)
 
     if cfg.SquishyGoal == "bxh" then
         if not userKeys.SquishyBox5Target then cfg.SquishyBox5Target = cfg.SquishyBxhBox5Cap end
@@ -952,6 +953,7 @@ local function NormalizeConfig(cfg, userKeys)
         if not userKeys.SquishyEndZoneFarm then cfg.SquishyEndZoneFarm = true end
         if cfg.SquishyAnchorOnStockPad == nil then cfg.SquishyAnchorOnStockPad = true end
         if cfg.SquishySellMidOnT9 == nil then cfg.SquishySellMidOnT9 = false end
+        if cfg.SquishyMultiPlotFarm == nil then cfg.SquishyMultiPlotFarm = true end
         if cfg.SquishyUseCocktailInBxh == true and not userKeys.Potions and type(cfg.Potions) == "table" then
             EnsureListItem(cfg.Potions, "The Cocktail")
         end
@@ -4796,6 +4798,12 @@ local function BelongsToStore(model, attrs, bzCf, bzSize)
             end
         end
     end
+    local isMultiPlot = (rbPart == 0 or SQ.RainbowPos == nil)
+        and DK2.IsBxhGoal()
+        and Config.SquishyMultiPlotFarm ~= false
+    if isMultiPlot and string.find(areaId, "MysteryStoreZone_", 1, true) then
+        return true, nil
+    end
     local plotId = SQ.PlotId
     if type(attrs) == "table" and attrs.Plot ~= nil then
         return tostring(attrs.Plot) == tostring(plotId), nil
@@ -4882,7 +4890,11 @@ end
 local function IsHeavyBreakable(cls, bId)
     if cls ~= "Normal" then return true end
     local low = SQ.LowerId(bId)
-    return string.find(low, "vault", 1, true) ~= nil or string.find(low, "safe", 1, true) ~= nil
+    if string.find(low, "vault", 1, true) ~= nil then return true end
+    if SQ.RainbowEndOpen or not (DK2.IsBxhGoal() and Config.SquishyMultiPlotFarm ~= false) then
+        return string.find(low, "safe", 1, true) ~= nil
+    end
+    return false
 end
 
 local function RefreshTargets(inStore, bzCf, bzSize)
@@ -4937,8 +4949,8 @@ local function RefreshTargets(inStore, bzCf, bzSize)
         tsort(targets, ByScoreDesc)
         if DK2.IsBxhGoal() and ((SQ.RainbowPart or 0) == 0 or SQ.RainbowEndOpen == true) then
             local capEff = SQ.RainbowEndOpen and mfloor(tonumber(Config.SquishyEndZoneMaxTargets) or 7)
-                or mfloor(tonumber(Config.SquishyBxhNormalMaxTargets) or 7)
-            local capHeavy = mfloor(tonumber(Config.SquishyBxhMaxHeavyTargets) or 3)
+                or mfloor(tonumber(Config.SquishyBxhNormalMaxTargets) or 15)
+            local capHeavy = mfloor(tonumber(Config.SquishyBxhMaxHeavyTargets) or 2)
             BalanceBxhTargetMix(targets, n, mmax(1, capEff), mmax(1, capHeavy))
         end
     end
@@ -4995,7 +5007,7 @@ local function SetPetTarget(pet, model)
     if type(fnSet) == "function" then pcall(fnSet, pet, model) end
 end
 
-local function PickPetTargetEntry(petCount, petIdx, euid, n, focusAll, chestSplit, chestCap, maxPer)
+local function PickPetTargetEntry(petCount, petIdx, euid, effN, focusAll, chestSplit, chestCap, maxPer, totalN)
     local targets = SQ.Targets
     local first = targets[1]
     if focusAll then return first end
@@ -5010,7 +5022,7 @@ local function PickPetTargetEntry(petCount, petIdx, euid, n, focusAll, chestSpli
     local aliveMap = SQ.TargetAliveMap
     if stickyUid then
         local sj = SQ.TargetIdx[stickyUid]
-        if sj and sj <= n and aliveMap[sj] then
+        if sj and sj <= effN and aliveMap[sj] then
             local capJ = (chestSplit and (sj == 1 or targets[sj].isChest)) and chestCap or maxPer
             if (engaged[stickyUid] or 0) < capJ then
                 return targets[sj]
@@ -5019,8 +5031,12 @@ local function PickPetTargetEntry(petCount, petIdx, euid, n, focusAll, chestSpli
     end
     local bestLoad, entry = math.huge, nil
     local fbLoad, fbEntry = math.huge, nil
-    for j = 1, n do
+    local seenAlive = 0
+    local limit = totalN or effN
+    for j = 1, limit do
         if not aliveMap[j] then continue end
+        seenAlive = seenAlive + 1
+        if seenAlive > effN then break end
         local e = targets[j]
         local load = engaged[e.uid] or 0
         local capJ = (chestSplit and (j == 1 or e.isChest)) and chestCap or maxPer
@@ -5098,19 +5114,24 @@ local function DispatchPets()
     local first = targets[1]
     local endZoneMode = SQ.RainbowEndOpen == true
     local bxhGoal = DK2.IsBxhGoal()
+    local multiPlotBxh = bxhGoal and not endZoneMode and ((SQ.RainbowPart or 0) == 0 or SQ.RainbowPos == nil) and Config.SquishyMultiPlotFarm ~= false
     local effN = endZoneMode
         and mmin(n, mmax(1, mfloor(tonumber(Config.SquishyEndZoneMaxTargets) or 7)))
-        or (bxhGoal and mmin(n, mmax(1, mfloor(tonumber(Config.SquishyBxhNormalMaxTargets) or 7))) or n)
+        or (bxhGoal and mmin(n, mmax(1, mfloor(tonumber(Config.SquishyBxhNormalMaxTargets) or 15))) or n)
     local bxhSplit = bxhGoal and effN > 1
-    if bxhSplit then
+    if bxhSplit and not multiPlotBxh then
         effN = mmin(effN, mmax(1, mfloor(petCount * 0.5)))
         bxhSplit = effN > 1
+    elseif multiPlotBxh then
+        effN = mmin(effN, petCount)
     end
-    local chestCap = bxhSplit and mmax(1, mfloor(tonumber(Config.SquishyBxhMaxPetsPerChest) or 2)) or petCount
-    if bxhSplit and effN <= 3 then chestCap = mmax(chestCap, mceil(petCount / mmax(1, effN))) end
+    local chestCap = (multiPlotBxh and effN >= petCount) and 1
+        or (bxhSplit and mmax(1, mfloor(tonumber(Config.SquishyBxhMaxPetsPerChest) or 2)) or petCount)
+    if bxhSplit and not multiPlotBxh and effN <= 3 then chestCap = mmax(chestCap, mceil(petCount / mmax(1, effN))) end
     local focusAll = (first ~= nil and aliveMap[1] == true) and (effN == 1 or (first.isChest and (not bxhSplit or petCount <= chestCap)))
     local chestSplit = (not focusAll) and bxhSplit and (first ~= nil and aliveMap[1] == true) and first.isChest
-    local maxPer = chestSplit and mmax(1, mceil((petCount - chestCap) / mmax(1, effN - 1))) or mmax(1, mceil(petCount / effN))
+    local maxPer = (multiPlotBxh and effN >= petCount) and 1
+        or (chestSplit and mmax(1, mceil((petCount - chestCap) / mmax(1, effN - 1))) or mmax(1, mceil(petCount / effN)))
 
     local latch, steer, join = DK2.Buf("dk2_latch"), DK2.Buf("dk2_steer"), DK2.Buf("dk2_join")
     local anyLatch, anyJoin, now = false, false, clock()
@@ -5118,7 +5139,7 @@ local function DispatchPets()
     for i = 1, petCount do
         local pet = pets[i]
         local euid = (type(pet.euid) == "string") and pet.euid or tostring(pet.euid or "")
-        local entry = PickPetTargetEntry(petCount, i, euid, effN, focusAll, chestSplit, chestCap, maxPer)
+        local entry = PickPetTargetEntry(petCount, i, euid, effN, focusAll, chestSplit, chestCap, maxPer, n)
         if not entry then continue end
         local entryUid = entry.uid
         SQ.Engaged[entryUid] = (SQ.Engaged[entryUid] or 0) + 1
@@ -5323,10 +5344,11 @@ local function TapTarget(hrpPos)
     local active = SQ.ActiveTarget
     local endZone = SQ.RainbowEndOpen == true
     local bxhNormal = (not endZone) and DK2.IsBxhGoal()
+    local multiPlotBxh = bxhNormal and ((SQ.RainbowPart or 0) == 0 or SQ.RainbowPos == nil) and Config.SquishyMultiPlotFarm ~= false
     local tappedUid = nil
     local fpsCap = tonumber(Config.FPSCap) or 0
     local burst = (Config.CPUSaver ~= false or fpsCap <= 15)
-    local rangeSq = SQ.TAP_RANGE_SQ
+    local rangeSq = (SQ.InStore and multiPlotBxh) and (700 * 700) or SQ.TAP_RANGE_SQ
     local ufn = Net.ResolveUnreliable()
     local hx, hz = hrpPos.X, hrpPos.Z
     local batch = SQ.TapBatch
@@ -5349,12 +5371,12 @@ local function TapTarget(hrpPos)
     if n == 0 then return CommitTapBatch(ufn, batch, batchN) end
     local tapN = endZone
         and mmin(n, mmax(1, mfloor(tonumber(Config.SquishyEndZoneMaxTargets) or 7)))
-        or (bxhNormal and mmin(n, mmax(1, mfloor(tonumber(Config.SquishyBxhNormalMaxTargets) or 7))) or n)
+        or (bxhNormal and mmin(n, mmax(1, mfloor(tonumber(Config.SquishyBxhNormalMaxTargets) or 15))) or n)
     local tUids, tModels, tPx, tPz = SQ.TargetUids, SQ.TargetModels, SQ.TargetPx, SQ.TargetPz
     local start = (SQ.TapIdx % tapN) + 1
     local maxQuota = endZone
         and (burst and mmin(6, tapN) or 1)
-        or (bxhNormal and mmin(2, tapN) or (burst and mmin(6, tapN) or 1))
+        or (multiPlotBxh and mmin(6, tapN) or (bxhNormal and mmin(2, tapN) or (burst and mmin(6, tapN) or 1)))
     local extraQuota = (tappedUid ~= nil and (burst or bxhNormal)) and mmax(0, maxQuota - 1) or maxQuota
     if extraQuota > 0 then
         local passes = (start > 1) and 2 or 1
@@ -8004,6 +8026,7 @@ local CC = {
     EnchantMasteryLvl = -1,
     EnchantCraftNextAt = 0,
     EnchantCraftBlockedUntil = 0,
+    EncBulkLockedUntil = 0,
     KnownUnlockedSlots = 0,
     LockedMaxSlots = nil,
     LockedSlotsUntil = 0,
@@ -9214,6 +9237,34 @@ local function ByEncTierCostAsc(a, b)
     return a.uid < b.uid
 end
 
+local function TryActivateEnchantsFallback(machCmds, batchMap)
+    local okStd, canStd = DK2.CallAsGame1(machCmds.CanUse, "UpgradeEnchantsMachine")
+    if okStd and canStd == false then
+        return false, "locked", 0
+    end
+    local used, didBatches, lastErr = 0, 0, nil
+    for uid, rawCnt in pairs(batchMap) do
+        if not DK2.IsRunning() or DK2.IsTradeActive() then break end
+        local cnt = math.min(math.floor(tonumber(rawCnt) or 0), 30)
+        if cnt >= 1 then
+            if used >= 1 then task.wait(0.48) end
+            local okS, resS, errS = Net.Invoke("UpgradeEnchantsMachine_Activate", uid, cnt)
+            used = used + 1
+            if okS and resS ~= false then
+                didBatches = didBatches + cnt
+            else
+                lastErr = errS or resS
+                if didBatches == 0 then
+                    return false, lastErr, 0
+                end
+                break
+            end
+            if used >= 5 then break end
+        end
+    end
+    return didBatches > 0, lastErr, didBatches
+end
+
 function CC.StepEnchantCraft()
     if Config.AutoCraftEnchants == false or Config.AutoEnchants == false or not DK2.IsBxhGoal() then return false end
     if not DK2.IsRunning() or DK2.IsTradeActive() then return false end
@@ -9230,8 +9281,9 @@ function CC.StepEnchantCraft()
         CC.EnchantCraftNextAt = now + 60
         return false
     end
-    local okUse, canUse = DK2.CallAsGame1(machCmds.CanUse, "UpgradeEnchantsMachineBulk")
-    if not okUse or canUse ~= true then
+    local okUseB, canUseB = DK2.CallAsGame1(machCmds.CanUse, "UpgradeEnchantsMachineBulk")
+    local okUseS, canUseS = DK2.CallAsGame1(machCmds.CanUse, "UpgradeEnchantsMachine")
+    if not ((okUseB and canUseB == true) or (okUseS and canUseS == true)) then
         CC.EnchantCraftNextAt = now + 60
         return false
     end
@@ -9330,7 +9382,21 @@ function CC.StepEnchantCraft()
     end
 
     CC.EnchantCraftNextAt = now + 6.0
-    local ok, res, err = Net.Invoke("UpgradeEnchantsMachine_ActivateBulk", batchMap)
+    local ok, res, err = false, false, nil
+    if now >= CC.EncBulkLockedUntil and okUseB and canUseB == true then
+        ok, res, err = Net.Invoke("UpgradeEnchantsMachine_ActivateBulk", batchMap)
+        if not (ok and res ~= false) then
+            local bMsg = string.lower(tostring(err or res or ""))
+            if string.find(bMsg, "unlock", 1, true) then
+                CC.EncBulkLockedUntil = now + 3600
+                ok, err, res = TryActivateEnchantsFallback(machCmds, batchMap)
+                if ok and type(res) == "number" and res > 0 then batches = res end
+            end
+        end
+    else
+        ok, err, res = TryActivateEnchantsFallback(machCmds, batchMap)
+        if ok and type(res) == "number" and res > 0 then batches = res end
+    end
     if ok and res ~= false then
         DK2.SaveGet(true)
         local newMst = CurrentEnchantMastery()
@@ -9970,6 +10036,7 @@ DK2.OnTeardown(function()
     CC.EnchantMasteryLvl = -1
     CC.EnchantCraftNextAt = 0
     CC.EnchantCraftBlockedUntil = 0
+    CC.EncBulkLockedUntil = 0
     CC.KnownUnlockedSlots = 0
     CC.LockedMaxSlots = nil
     CC.LockedSlotsUntil = 0
