@@ -20,7 +20,7 @@
 local DK2_BUILD = {
     name = "Duckky",
     version = "1.0.21",
-    revision = "w66",
+    revision = "w67",
     modules = 7,
 }
 local DK2_DEFAULTS = {
@@ -9637,7 +9637,7 @@ function CC.StepEnchantCraft()
     local canCraftFn = (mc and type(mc.CanCraftEnchant) == "function") and mc.CanCraftEnchant or nil
 
     local cands = {}
-    local maxTier = (budget >= 500000) and 5 or 4
+    local maxTier = (budget >= 20000) and 5 or 4
     for uid, data in pairs(inv) do
         local uStr = tostring(uid)
         if type(data) == "table" and type(data.id) == "string" and data._lk ~= true and not eqUids[uStr]
@@ -9659,7 +9659,7 @@ function CC.StepEnchantCraft()
                         continue
                     end
                 end
-                local keep = (tier >= 5) and 3 or 0
+                local keep = (tier >= 5 and (ENCHANT_WEIGHTS_BXH[data.id] or 0) >= 300) and 3 or 0
                 local avail = math.max(1, math.floor(tonumber(data._am) or 1)) - keep
                 local req = EnchantsPerCraft(tier)
                 if avail >= req then
