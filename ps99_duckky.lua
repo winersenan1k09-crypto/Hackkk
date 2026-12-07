@@ -20,7 +20,7 @@
 local DK2_BUILD = {
     name = "Duckky",
     version = "1.0.21",
-    revision = "w58",
+    revision = "w59",
     modules = 7,
 }
 local DK2_DEFAULTS = {
@@ -69,6 +69,8 @@ local DK2_DEFAULTS = {
     SquishyBxhOverflowB3Threshold = 5,
     SquishyBxhMaxPetsPerChest = 2,
     SquishyBxhNormalMaxTargets = 7,
+    SquishyEndZoneMaxTargets = 7,
+    SquishyBxhMaxHeavyTargets = 3,
     SquishyUseCocktailInBxh = true,
     SquishyRainbowFarm = true,
     SquishyRainbowStallHop = true,
@@ -932,6 +934,8 @@ local function NormalizeConfig(cfg, userKeys)
     cfg.SquishyBxhBox9Cap = math.max(1, math.floor(tonumber(cfg.SquishyBxhBox9Cap) or 99))
     cfg.SquishyBxhMaxPetsPerChest = math.clamp(math.floor(tonumber(cfg.SquishyBxhMaxPetsPerChest) or 2), 1, 99)
     cfg.SquishyBxhNormalMaxTargets = math.clamp(math.floor(tonumber(cfg.SquishyBxhNormalMaxTargets) or 7), 1, 99)
+    cfg.SquishyEndZoneMaxTargets = math.clamp(math.floor(tonumber(cfg.SquishyEndZoneMaxTargets) or 7), 1, 99)
+    cfg.SquishyBxhMaxHeavyTargets = math.clamp(math.floor(tonumber(cfg.SquishyBxhMaxHeavyTargets) or 3), 1, 99)
 
     if cfg.SquishyGoal == "bxh" then
         if not userKeys.SquishyBox5Target then cfg.SquishyBox5Target = cfg.SquishyBxhBox5Cap end
@@ -3415,6 +3419,8 @@ local SQ = {
     DestroyedBound = false,
     LowerIds = {},
     LowerIdCount = 0,
+    MixFast = {},
+    MixOut = {},
 
     Sticky = {},
     Engaged = {},
@@ -4698,6 +4704,57 @@ local function ByScoreDesc(a, b)
     return tostring(a.uid) < tostring(b.uid)
 end
 
+local function BalanceBxhTargetMix(targets, n, maxEff, maxHeavy)
+    if n <= maxHeavy or maxEff <= maxHeavy then return end
+    local fastBuf, outBuf = SQ.MixFast, SQ.MixOut
+    tclear(fastBuf)
+    tclear(outBuf)
+    local fastCap = maxEff - maxHeavy
+    local heavyKept, fastTaken = 0, 0
+    for i = 1, n do
+        local e = targets[i]
+        if e.isChest and heavyKept < maxHeavy then
+            heavyKept = heavyKept + 1
+            outBuf[heavyKept] = e
+        elseif (not e.isChest) and fastTaken < fastCap then
+            fastTaken = fastTaken + 1
+            fastBuf[fastTaken] = e
+        end
+    end
+    if fastTaken == 0 then
+        tclear(fastBuf)
+        tclear(outBuf)
+        return
+    end
+    local writeN = heavyKept
+    for i = 1, fastTaken do
+        writeN = writeN + 1
+        outBuf[writeN] = fastBuf[i]
+    end
+    local skippedHeavy, skippedFast = 0, 0
+    for i = 1, n do
+        local e = targets[i]
+        if e.isChest then
+            skippedHeavy = skippedHeavy + 1
+            if skippedHeavy > heavyKept then
+                writeN = writeN + 1
+                outBuf[writeN] = e
+            end
+        else
+            skippedFast = skippedFast + 1
+            if skippedFast > fastTaken then
+                writeN = writeN + 1
+                outBuf[writeN] = e
+            end
+        end
+    end
+    for i = 1, n do
+        targets[i] = outBuf[i]
+    end
+    tclear(fastBuf)
+    tclear(outBuf)
+end
+
 local function BelongsToStore(model, attrs, bzCf, bzSize)
     local areaId = tostring((type(attrs) == "table" and (attrs.AreaID or attrs.areaID)) or model:GetAttribute("AreaID") or "")
     local rbPart = SQ.RainbowPart or 0
@@ -4869,6 +4926,12 @@ local function RefreshTargets(inStore, bzCf, bzSize)
     end
     if n > 1 then
         tsort(targets, ByScoreDesc)
+        if DK2.IsBxhGoal() and ((SQ.RainbowPart or 0) == 0 or SQ.RainbowEndOpen == true) then
+            local capEff = SQ.RainbowEndOpen and mfloor(tonumber(Config.SquishyEndZoneMaxTargets) or 7)
+                or mfloor(tonumber(Config.SquishyBxhNormalMaxTargets) or 7)
+            local capHeavy = mfloor(tonumber(Config.SquishyBxhMaxHeavyTargets) or 3)
+            BalanceBxhTargetMix(targets, n, mmax(1, capEff), mmax(1, capHeavy))
+        end
     end
     for i = 1, n do
         local e = targets[i]
@@ -5027,17 +5090,17 @@ local function DispatchPets()
     local endZoneMode = SQ.RainbowEndOpen == true
     local bxhGoal = DK2.IsBxhGoal()
     local effN = endZoneMode
-        and mmin(n, mmax(1, mfloor(tonumber(Config.SquishyEndZoneMaxTargets) or 3)))
+        and mmin(n, mmax(1, mfloor(tonumber(Config.SquishyEndZoneMaxTargets) or 7)))
         or (bxhGoal and mmin(n, mmax(1, mfloor(tonumber(Config.SquishyBxhNormalMaxTargets) or 7))) or n)
-    local bxhSplit = (not endZoneMode) and bxhGoal and effN > 1
+    local bxhSplit = bxhGoal and effN > 1
     if bxhSplit then
         effN = mmin(effN, mmax(1, mfloor(petCount * 0.5)))
         bxhSplit = effN > 1
     end
     local chestCap = bxhSplit and mmax(1, mfloor(tonumber(Config.SquishyBxhMaxPetsPerChest) or 2)) or petCount
     if bxhSplit and effN <= 3 then chestCap = mmax(chestCap, mceil(petCount / mmax(1, effN))) end
-    local focusAll = (first ~= nil and aliveMap[1] == true) and (effN == 1 or ((not endZoneMode) and first.isChest and (not bxhSplit or petCount <= chestCap)))
-    local chestSplit = (not endZoneMode) and (not focusAll) and bxhSplit and (first ~= nil and aliveMap[1] == true) and first.isChest
+    local focusAll = (first ~= nil and aliveMap[1] == true) and (effN == 1 or (first.isChest and (not bxhSplit or petCount <= chestCap)))
+    local chestSplit = (not focusAll) and bxhSplit and (first ~= nil and aliveMap[1] == true) and first.isChest
     local maxPer = chestSplit and mmax(1, mceil((petCount - chestCap) / mmax(1, effN - 1))) or mmax(1, mceil(petCount / effN))
 
     local latch, steer, join = DK2.Buf("dk2_latch"), DK2.Buf("dk2_steer"), DK2.Buf("dk2_join")
@@ -5276,7 +5339,7 @@ local function TapTarget(hrpPos)
     local n = SQ.TargetCount
     if n == 0 then return CommitTapBatch(ufn, batch, batchN) end
     local tapN = endZone
-        and mmin(n, mmax(1, mfloor(tonumber(Config.SquishyEndZoneMaxTargets) or 3)))
+        and mmin(n, mmax(1, mfloor(tonumber(Config.SquishyEndZoneMaxTargets) or 7)))
         or (bxhNormal and mmin(n, mmax(1, mfloor(tonumber(Config.SquishyBxhNormalMaxTargets) or 7))) or n)
     local tUids, tModels, tPx, tPz = SQ.TargetUids, SQ.TargetModels, SQ.TargetPx, SQ.TargetPz
     local start = (SQ.TapIdx % tapN) + 1
@@ -5726,7 +5789,7 @@ local function ApplyBxhStockSchedule(totals, booth, lockMap, needsShelf, hasOrde
     local b1OnBooth = booth.tier[1] or 0
     local leftoverB1Slot = (not t1MergePending) and ((totals[1] or 0) >= 1)
         and (((totals[1] or 0) + b1OnBooth) < (k1 + r1))
-        and (booth.occupied < 10) and (b1OnBooth < 4)
+        and (booth.occupied <= 5) and (b1OnBooth < 2)
         and (SQ.LastBox1SweepAt <= 0 or (now - SQ.LastBox1SweepAt) >= 10.0)
     local t1StockAllowed = (SQ.Level < 5) or highTiersLocked or leftoverB1Slot
     local hasUnlockedBox = (t1StockAllowed and ((totals[1] or 0) >= 1)) or hasRareInBag
@@ -6808,17 +6871,17 @@ local function ResolveRecallPlan(plot, booth, d, totals, locks, isBxh, now)
             local bag1 = totals[1] or 0
             local needToMerge = (k1 + ratio1) - bag1
             local mergeDue = (needToMerge >= 1 and excessB1 >= needToMerge)
-                and (bag1 >= 1 or excessB1 >= ratio1)
-                and (now - (SQ.LastBox1SweepAt or 0)) >= 5.0
+                and (bag1 >= 1 or (excessB1 >= ratio1 and (now - (SQ.LastBox1SweepAt or 0)) >= 5.0))
             local rareReplaceSlots = (rareStockReady >= 2 and booth.free <= 1) and math.max(1, rareStockReady - booth.free) or 0
             local fullB1Sweep = (booth.free == 0 and b1OnBooth >= math.max(9, booth.maxSlots - 3) and bag1 >= k1)
                 and ((bag1 + excessB1) >= (k1 + ratio1) or rareReplaceSlots >= 1)
             local forceRareReplace = (rareReplaceSlots >= 1 and excessB1 >= 1)
+            local capByMerge = mergeDue and math.min(2, needToMerge) or 2
             if excessB1 >= 1 and (forceRareReplace or mergeDue or fullB1Sweep) then
                 isBox1Sweep = true
-                sweepCap = (mergeDue or fullB1Sweep)
-                    and math.min(2, excessB1)
-                    or math.min(2, excessB1, rareReplaceSlots)
+                sweepCap = (mergeDue and not forceRareReplace)
+                    and math.min(capByMerge, excessB1)
+                    or ((mergeDue or fullB1Sweep) and math.min(2, excessB1) or math.min(2, excessB1, rareReplaceSlots))
             end
         end
     end
@@ -7823,6 +7886,8 @@ DK2.OnTeardown(function()
     table.clear(SQ.TargetPx)
     table.clear(SQ.TargetPz)
     table.clear(SQ.TapBatch)
+    table.clear(SQ.MixFast)
+    table.clear(SQ.MixOut)
     local pp = DK2.Mod("PlayerPet")
     if pp and type(pp.GetByPlayer) == "function" then
         local ok, pets = pcall(pp.GetByPlayer, DK2.LP)
@@ -8672,16 +8737,16 @@ local ENCHANT_WEIGHTS_FARM = {
 }
 
 local ENCHANT_WEIGHTS_BXH = {
-    ["Happy Pets"] = 320,
-    ["Chest Breaker"] = 315,
-    ["Super Lightning"] = 310,
-    ["Explosive"] = 305,
+    ["Happy Pets"] = 360,
+    ["Chest Breaker"] = 355,
+    ["Super Lightning"] = 350,
+    ["Explosive"] = 345,
     ["Treasure Hunter"] = 295,
-    ["Large Taps"] = 285,
-    ["Blast"] = 278,
-    ["Strong Pets"] = 210,
-    ["Criticals"] = 175,
-    ["Tap Power"] = 120,
+    ["Strong Pets"] = 240,
+    ["Criticals"] = 225,
+    ["Tap Power"] = 210,
+    ["Large Taps"] = 165,
+    ["Blast"] = 160,
     ["Speed"] = 95,
     ["Magnet"] = 70,
     ["Coins"] = 30,
@@ -8797,7 +8862,7 @@ end
 local function EnchantDupPenalty(id)
     if id and SINGLE_COPY_ENCHANTS[id] then return 150 end
     if id == "Treasure Hunter" then return 100 end
-    return 38
+    return 65
 end
 
 local function FindBestEnchant(inv, weights, eqUids, eqCounts, now, ignoreId, mc)
