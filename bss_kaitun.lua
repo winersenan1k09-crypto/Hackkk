@@ -72,10 +72,11 @@ local BSS_DEFAULTS = {
     AutoStickerStack = false,
     AllowTicketStickerRefresh = false,
     Translator1Target = "Bucko Bee",
-    Translator2Target = "Riley Bee",
+    Translator2Target = "Stick Bug",
     SpiritPetal1Target = "Petal Belt",
     SpiritPetal2Target = "Petal Wand",
     SpiritBearMaxBeforePivot = 10,
+    SpiritBearMaxTotal = 20,
     AllowShareJellyBeanHop = true,
     ShareJellyBeanWaitSec = 600,
     AutoQuestWindShrine = true,
@@ -93,6 +94,7 @@ local BSS_DEFAULTS = {
     AutoBlender = true,
     AutoMobs = true,
     AutoBosses = true,
+    BossHoverMode = true,
     BabyLoveLastHitSync = true,
     AutoNightVicious = true,
     VicHoppingSprint = false,
@@ -116,6 +118,7 @@ local BSS_DEFAULTS = {
     AutoReplaceBestGear = true,
     SkipSparkStaff = true,
     SkipHoneyMask = true,
+    SkipHoneycombBelt = true,
     DelayCrimsonGuard = true,
     FreezeSlotsAt45BeforeSSA = true,
     AutoHiveBrain = true,
@@ -890,6 +893,22 @@ local Cache = {
     NeedsServerRefresh = false,
     DirtyKeys = {},
     LastServerRefreshAt = -1e9,
+    CoreStatsRef = nil,
+    HoneyRef = nil,
+    PollenRef = nil,
+    CapacityRef = nil,
+    BeeStatsAt = -1e9,
+    BeeStatsHc = nil,
+    BeeStatsCount = 0,
+    BeeStatsMaxLv = 0,
+    BeeStatsMinLv = 0,
+    BeeStatsVicLv = 0,
+    BeeStatsUniq29 = 0,
+    BeeStatsTotGifted = 0,
+    BeeStatsAvgLv = 0,
+    BuffSnap = nil,
+    BuffSnapAt = -1e9,
+    BuffSnapOs = 0,
     TexMap = {},
     TexBuilt = false,
     Fields = {},
@@ -1007,6 +1026,9 @@ local DEFAULT_REFRESH_KEYS = { "Honeycomb", "Eggs", "Quests", "Totals", "Equippe
 
 function Cache.MarkDirty(key)
     Cache.StatsAt = -1e9
+    Cache.BeeStatsAt = -1e9
+    Cache.BeeStatsHc = nil
+    Cache.BuffSnapAt = -1e9
     Cache.NeedsServerRefresh = true
     if type(key) == "string" and key ~= "" then
         Cache.DirtyKeys[key] = true
@@ -1062,28 +1084,40 @@ function Cache.GetOsTime()
     return os.time()
 end
 
-function Cache.GetHoney()
+local function GetCoreStatValueObj(refField, childName)
+    local ref = Cache[refField]
+    if ref ~= nil and ref.Parent ~= nil then
+        return ref
+    end
     local lp = BSS.LP
-    local cs = lp and lp:FindFirstChild("CoreStats")
-    local h = cs and cs:FindFirstChild("Honey")
+    if not lp then return nil end
+    local cs = Cache.CoreStatsRef
+    if cs == nil or cs.Parent == nil then
+        cs = lp:FindFirstChild("CoreStats")
+        Cache.CoreStatsRef = cs
+    end
+    if not cs then return nil end
+    local child = cs:FindFirstChild(childName)
+    Cache[refField] = child
+    return child
+end
+
+function Cache.GetHoney()
+    local h = GetCoreStatValueObj("HoneyRef", "Honey")
     if h and type(h.Value) == "number" then return h.Value end
     local st = Cache.GetStats(false)
     return (st and tonumber(st.Honey)) or 0
 end
 
 function Cache.GetPollen()
-    local lp = BSS.LP
-    local cs = lp and lp:FindFirstChild("CoreStats")
-    local p = cs and cs:FindFirstChild("Pollen")
+    local p = GetCoreStatValueObj("PollenRef", "Pollen")
     if p and type(p.Value) == "number" then return p.Value end
     local st = Cache.GetStats(false)
     return (st and tonumber(st.Pollen)) or 0
 end
 
 function Cache.GetCapacity()
-    local lp = BSS.LP
-    local cs = lp and lp:FindFirstChild("CoreStats")
-    local c = cs and cs:FindFirstChild("Capacity")
+    local c = GetCoreStatValueObj("CapacityRef", "Capacity")
     if c and type(c.Value) == "number" and c.Value > 0 then return c.Value end
     return 200
 end
@@ -1127,18 +1161,27 @@ function Cache.IsCellGifted(cell)
     return false
 end
 
+-- Pre-allocated scratch table for zero-GC CountBeesAndStats() + StatsAt/Honeycomb memoization!
+local GIFTED_SCRATCH = {}
+
 -- Parse ClientStatCache.Honeycomb (supports live xN/yN + cell.Type/Traits AND mock T/G structures)
 function Cache.CountBeesAndStats()
     local st = Cache.GetStats(false)
+    local hc = st and st.Honeycomb
+    if Cache.BeeStatsAt == Cache.StatsAt and Cache.BeeStatsHc == hc and Cache.BeeStatsAt > 0 then
+        return Cache.BeeStatsCount, Cache.BeeStatsMaxLv, Cache.BeeStatsMinLv,
+            Cache.BeeStatsVicLv, Cache.BeeStatsUniq29, Cache.BeeStatsTotGifted, Cache.BeeStatsAvgLv
+    end
+
     local count = 0
     local maxLvl = 0
     local minLvl = 99
+    local sumLvl = 0
     local viciousLv = 0
-    local giftedNonEventSet = {}
+    tclear(GIFTED_SCRATCH)
     local uniqueNonEventGifted = 0
     local totalGiftedInHive = 0
 
-    local hc = st and st.Honeycomb
     if type(hc) == "table" then
         for _, col in pairs(hc) do
             if type(col) == "table" then
@@ -1147,6 +1190,7 @@ function Cache.CountBeesAndStats()
                     if bt then
                         count = count + 1
                         local lv = tonumber(cell.Lvl) or 1
+                        sumLvl = sumLvl + lv
                         if lv > maxLvl then maxLvl = lv end
                         if lv < minLvl then minLvl = lv end
                         if bt == "Vicious" and lv > viciousLv then
@@ -1154,8 +1198,8 @@ function Cache.CountBeesAndStats()
                         end
                         if Cache.IsCellGifted(cell) then
                             totalGiftedInHive = totalGiftedInHive + 1
-                            if NON_EVENT_29[bt] and not giftedNonEventSet[bt] then
-                                giftedNonEventSet[bt] = true
+                            if NON_EVENT_29[bt] and not GIFTED_SCRATCH[bt] then
+                                GIFTED_SCRATCH[bt] = true
                                 uniqueNonEventGifted = uniqueNonEventGifted + 1
                             end
                         end
@@ -1165,7 +1209,17 @@ function Cache.CountBeesAndStats()
         end
     end
     if count == 0 then minLvl = 0 end
-    return count, maxLvl, minLvl, viciousLv, uniqueNonEventGifted, totalGiftedInHive
+    local avgLvl = count > 0 and (sumLvl / count) or 0
+    Cache.BeeStatsAt = Cache.StatsAt
+    Cache.BeeStatsHc = hc
+    Cache.BeeStatsCount = count
+    Cache.BeeStatsMaxLv = maxLvl
+    Cache.BeeStatsMinLv = minLvl
+    Cache.BeeStatsVicLv = viciousLv
+    Cache.BeeStatsUniq29 = uniqueNonEventGifted
+    Cache.BeeStatsTotGifted = totalGiftedInHive
+    Cache.BeeStatsAvgLv = avgLvl
+    return count, maxLvl, minLvl, viciousLv, uniqueNonEventGifted, totalGiftedInHive, avgLvl
 end
 
 function Cache.GetBeeCount()
@@ -1273,25 +1327,41 @@ function Cache.HasDapperShopAccess()
     return false
 end
 
-function Cache.GetBuffRemaining(buffName)
-    local st = Cache.GetStats(false)
-    if not st or type(buffName) ~= "string" then return 0 end
-
-    -- 1. Client-safe StatModifiers.GetBuffs (covers all buffs + field boosts + Pop Star + Baby Love + Nectars)
+-- 0.35s cached StatModifiers.GetBuffs snapshot (turns 51 identity-2 calls per ScoreBestField into 1!)
+function Cache.GetBuffsCached(st)
+    local now = clock()
+    if Cache.BuffSnap ~= nil and (now - Cache.BuffSnapAt) < 0.35 then
+        return Cache.BuffSnap, Cache.BuffSnapOs
+    end
     local sm = Cache.GetMod("StatModifiers")
     if type(sm) == "table" and type(sm.GetBuffs) == "function" then
         local okG, buffs = BSS.CallAsGame2(sm.GetBuffs, nil, st)
         if okG and type(buffs) == "table" then
             local nowOs = Cache.GetOsTime()
-            for _, b in pairs(buffs) do
-                if type(b) == "table" and b.Type == buffName then
-                    local dur = tonumber(b.Dur)
-                    local start = tonumber(b.Start)
-                    if dur and start then
-                        return mmax(0, dur - (nowOs - start))
-                    end
-                    return dur or 1
+            Cache.BuffSnap = buffs
+            Cache.BuffSnapAt = now
+            Cache.BuffSnapOs = nowOs
+            return buffs, nowOs
+        end
+    end
+    return nil, Cache.GetOsTime()
+end
+
+function Cache.GetBuffRemaining(buffName)
+    local st = Cache.GetStats(false)
+    if not st or type(buffName) ~= "string" then return 0 end
+
+    -- 1. Client-safe cached StatModifiers.GetBuffs (covers all buffs + field boosts + Pop Star + Baby Love + Nectars)
+    local buffs, nowOs = Cache.GetBuffsCached(st)
+    if type(buffs) == "table" then
+        for _, b in pairs(buffs) do
+            if type(b) == "table" and b.Type == buffName then
+                local dur = tonumber(b.Dur)
+                local start = tonumber(b.Start)
+                if dur and start then
+                    return mmax(0, dur - (nowOs - start))
                 end
+                return dur or 1
             end
         end
     end
@@ -1373,20 +1443,16 @@ function Cache.RefreshExpiringBuffs(thresholdSec)
     local st = Cache.GetStats(false)
     if not st then return out end
     local thresh = tonumber(thresholdSec) or 6.5
-    local sm = Cache.GetMod("StatModifiers")
-    if type(sm) == "table" and type(sm.GetBuffs) == "function" then
-        local okG, buffs = BSS.CallAsGame2(sm.GetBuffs, nil, st)
-        if okG and type(buffs) == "table" then
-            local nowOs = Cache.GetOsTime()
-            for _, b in pairs(buffs) do
-                if type(b) == "table" and EXPIRING_BUFF_WATCH[b.Type] then
-                    local dur = tonumber(b.Dur)
-                    local start = tonumber(b.Start)
-                    if dur and start then
-                        local rem = dur - (nowOs - start)
-                        if rem > 0 and rem <= thresh then
-                            out[b.Type] = true
-                        end
+    local buffs, nowOs = Cache.GetBuffsCached(st)
+    if type(buffs) == "table" then
+        for _, b in pairs(buffs) do
+            if type(b) == "table" and EXPIRING_BUFF_WATCH[b.Type] then
+                local dur = tonumber(b.Dur)
+                local start = tonumber(b.Start)
+                if dur and start then
+                    local rem = dur - (nowOs - start)
+                    if rem > 0 and rem <= thresh then
+                        out[b.Type] = true
                     end
                 end
             end
@@ -1579,37 +1645,59 @@ local RARE_EGG_KEYS = {
 
 local ABILITY_SCORES = {
     ["Token Link"] = 1000,
-    ["Baby Love"] = 850,
-    ["Melody"] = 820,
-    ["Focus"] = 780,
-    ["Inspire"] = 840,
+    ["Tabby Love"] = 1000,
+    ["Baby Love"] = 990,
+    ["Inspire"] = 975,
+    ["Festive Gift"] = 965,
+    ["Melody"] = 950,
+    ["Inflate Balloons"] = 940,
+    ["Surprise Party"] = 920,
+    ["Summon Frog"] = 890,
+    ["Blue Boost"] = 840,
+    ["Blue Pulse"] = 830,
     ["Target Practice"] = 830,
-    ["Surprise Party"] = 810,
-    ["Summon Frog"] = 790,
-    ["Festive Gift"] = 920,
-    ["Blue Boost"] = 660,
-    ["Haste"] = 640,
-    ["Haste+"] = 680,
-    ["Red Boost"] = 520,
-    ["Fuzz Bombs"] = 620,
-    ["Pollen Haze"] = 650,
-    ["Blue Bomb"] = 480,
-    ["Blue Bomb+"] = 540,
-    ["Blue Bomb Sync"] = 560,
-    ["Buzz Bomb"] = 420,
-    ["Buzz Bomb+"] = 480,
-    ["Honey Mark"] = 470,
-    ["Pollen Mark"] = 470,
-    ["Festive Mark"] = 620,
-    ["Scratch"] = 520,
-    ["Beamstorm"] = 560,
-    ["Impale"] = 740,
+    ["Focus"] = 820,
+    ["Bear Morph"] = 810,
+    ["Haste+"] = 760,
+    ["Impale"] = 760,
+    ["Haste"] = 720,
+    ["Pollen Haze"] = 720,
+    ["Fuzz Bombs"] = 700,
     ["Tornado"] = 680,
-    ["Glob"] = 490,
+    ["Blueberry Gift"] = 660,
+    ["Festive Mark"] = 640,
+    ["Blue Bomb Sync"] = 620,
+    ["Blue Bomb+"] = 600,
+    ["Beamstorm"] = 580,
+    ["Scratch"] = 560,
+    ["Blue Bomb"] = 540,
     ["Gumdrop Barrage"] = 520,
     ["Rage"] = 510,
-    ["Bear Morph"] = 760,
+    ["Glob"] = 490,
+    ["Honey Mark"] = 485,
+    ["Pollen Mark"] = 485,
+    ["Red Boost"] = 480,
+    ["Buzz Bomb+"] = 480,
+    ["Buzz Bomb"] = 420,
 }
+
+function Cache.GetAbilityScore(name)
+    return ABILITY_SCORES[name] or 450
+end
+
+-- Verified live ReplicatedStorage.EggTypes keys for Planters ("Blue ClayPlanter" & "Red ClayPlanter" keep a space!)
+local PLANTER_EGG_KEYS = {
+    ["Blue Clay Planter"] = "Blue ClayPlanter",
+    ["Red Clay Planter"] = "Red ClayPlanter",
+    ["The Planter Of Plenty"] = "PlentyPlanter",
+}
+
+function Cache.ResolvePlanterEggKey(planterName)
+    if type(planterName) ~= "string" then return "" end
+    local exact = PLANTER_EGG_KEYS[planterName]
+    if exact then return exact end
+    return (string.gsub(planterName, " ", ""))
+end
 
 local function ExtractAssetId(tex)
     if type(tex) ~= "string" or tex == "" then return nil end
@@ -1830,6 +1918,8 @@ local twait = task.wait
 
 local Nav = {
     ActiveGlide = false,
+    ActiveHover = false,
+    HoverBV = nil,
     LastMoveAt = 0,
     LastPos = nil,
     StuckSince = 0,
@@ -1929,9 +2019,48 @@ function Nav.ApplySafeWalkSpeed()
     return false
 end
 
+local function SafeDestroy(inst)
+    inst:Destroy()
+end
+
+local function DestroyHoverForce(hrp)
+    if Nav.HoverBV ~= nil then
+        pcall(SafeDestroy, Nav.HoverBV)
+        Nav.HoverBV = nil
+    end
+    if hrp then
+        local old = hrp:FindFirstChild("DuckkBSS_HoverBV")
+        if old then
+            pcall(SafeDestroy, old)
+        end
+    end
+end
+
+local function EnsureHoverForce(hrp)
+    local bv = Nav.HoverBV
+    if bv and bv.Parent == hrp then
+        bv.Velocity = Vector3.zero
+        return bv
+    end
+    DestroyHoverForce(hrp)
+    local ok, inst = pcall(Instance.new, "BodyVelocity")
+    if ok and inst then
+        inst.Name = "DuckkBSS_HoverBV"
+        inst.MaxForce = Vector3.new(1e6, 1e6, 1e6)
+        inst.P = 12500
+        inst.Velocity = Vector3.zero
+        inst.Parent = hrp
+        Nav.HoverBV = inst
+        return inst
+    end
+    return nil
+end
+
 function Nav.ClearMoveState()
     Nav.ActiveGlide = false
+    Nav.ActiveHover = false
     local _, hum, hrp = Nav.GetCharParts()
+    DestroyHoverForce(hrp)
     if hrp then
         hrp.Anchored = false
         hrp.AssemblyLinearVelocity = Vector3.zero
@@ -2088,6 +2217,9 @@ function Nav.WalkTo(targetPos, maxSec, arriveDist, preemptPriority, clampField, 
 
     local _, hum, hrp = Nav.GetCharParts()
     if not hum or not hrp then return "dead" end
+    if Nav.ActiveHover then
+        Nav.ReleaseHover()
+    end
 
     Nav.EnsureUpright()
     Nav.ApplySafeWalkSpeed()
@@ -2096,7 +2228,7 @@ function Nav.WalkTo(targetPos, maxSec, arriveDist, preemptPriority, clampField, 
     local lastCheckPos = hrp.Position
     local lastCheckAt = clock()
     local stuckSince = 0
-    local nextMoveAt = lastCheckAt + 0.30
+    local nextMoveAt = lastCheckAt + 0.24
 
     while BSS.IsRunning() do
         local now = clock()
@@ -2146,7 +2278,7 @@ function Nav.WalkTo(targetPos, maxSec, arriveDist, preemptPriority, clampField, 
             Nav.EnsureUpright()
             Nav.ApplySafeWalkSpeed()
             h2:MoveTo(dest)
-            nextMoveAt = now + 0.30
+            nextMoveAt = now + 0.24
         end
         -- Keep auto-clicking continuously while walking inside a flower field
         if clampField ~= nil and BSS.Farm and type(BSS.Farm.PulseFieldClick) == "function" then
@@ -2173,7 +2305,7 @@ function Nav.WalkTo(targetPos, maxSec, arriveDist, preemptPriority, clampField, 
             end
         end
 
-        twait(0.06)
+        twait(0.04)
     end
     return "stopped"
 end
@@ -2259,6 +2391,8 @@ function Nav.TravelTo(targetPos, maxSec, preemptPriority)
     end
     local _, hum, hrp = Nav.GetCharParts()
     if not hum or not hrp then return false, "dead" end
+    DestroyHoverForce(hrp)
+    Nav.ActiveHover = false
 
     local dist = (targetPos - hrp.Position).Magnitude
     -- Short horizontal hops on same elevation prefer clean fast WalkTo
@@ -2306,24 +2440,31 @@ function Nav.TravelTo(targetPos, maxSec, preemptPriority)
     end
 
     Nav.EnsureUpright()
-    twait(0.06)
+    -- Force a brief grounded physics nudge after un-anchoring so Roblox client ALWAYS replicates the new position to server!
+    if hum and hrp then
+        hum:MoveTo(targetPos)
+    end
+    twait(0.16)
     return true, "arrived"
 end
 
-function Nav.TravelToField(fieldName, preemptPriority)
+function Nav.TravelToField(fieldName, preemptPriority, hoverOffsetY)
     if not Nav.CanAccessField(fieldName) then
         return false, "locked_or_invalid_field"
     end
     local center = Nav.GetFieldCenter(fieldName)
     if not center then return false, "missing_field" end
 
+    local airOff = tonumber(hoverOffsetY) or 0
+    local dest = airOff > 0 and (center + Vector3.new(0, airOff, 0)) or center
+
     local _, _, hrp = Nav.GetCharParts()
-    if hrp and Nav.IsPointInField(hrp.Position, fieldName, 2) then
+    if airOff <= 0 and hrp and Nav.IsPointInField(hrp.Position, fieldName, 2) then
         Nav.LastField = fieldName
         return true, "already_in_field"
     end
 
-    local ok, reason = Nav.TravelTo(center, 22, preemptPriority)
+    local ok, reason = Nav.TravelTo(dest, 22, preemptPriority)
     if ok then
         Nav.LastField = fieldName
     end
@@ -2380,6 +2521,56 @@ function Nav.KiteStep(centerPos, radius, angleRad, figure8, doJump)
     return true
 end
 
+-- Mode 4: Velocity-capped unanchored BodyVelocity aerial hover for bosses (Vicious / Windy / Coconut Crab / Mondo / King Beetle / Commando)
+-- Keeps Anchored=false + PlatformStand=false + zero-velocity BodyVelocity so hrp.CFrame replicates continuously to the server (0 server ghost lag!)
+function Nav.HoverStep(targetPos, dtSec, maxSpeed)
+    if typeof(targetPos) ~= "Vector3" then return false end
+    local _, hum, hrp = Nav.GetCharParts()
+    if not hum or not hrp then return false end
+    Nav.ActiveHover = true
+    hum.PlatformStand = false
+    hum.Sit = false
+    hrp.Anchored = false
+    EnsureHoverForce(hrp)
+    hrp.AssemblyLinearVelocity = Vector3.zero
+    hrp.AssemblyAngularVelocity = Vector3.zero
+
+    local cur = hrp.Position
+    local diff = targetPos - cur
+    local dist = diff.Magnitude
+    local spd = (tonumber(maxSpeed) or tonumber(Config.NavSpeed) or 115) * (tonumber(Nav.AdaptiveSpeedScale) or 1.0)
+    local dt = mmin(0.18, mmax(0.016, tonumber(dtSec) or 0.05))
+    local step = spd * dt
+    if dist <= step or dist < 0.25 then
+        hrp.CFrame = CFrame.new(targetPos)
+    else
+        hrp.CFrame = CFrame.new(cur + (diff / dist) * step)
+    end
+    hrp.AssemblyLinearVelocity = Vector3.zero
+    hrp.AssemblyAngularVelocity = Vector3.zero
+    return true
+end
+
+function Nav.ReleaseHover()
+    local _, hum, hrp = Nav.GetCharParts()
+    local hadHover = Nav.ActiveHover or (Nav.HoverBV ~= nil) or (hrp ~= nil and hrp:FindFirstChild("DuckkBSS_HoverBV") ~= nil)
+    if not hadHover then return false end
+    Nav.ActiveHover = false
+    DestroyHoverForce(hrp)
+    if hrp then
+        hrp.Anchored = false
+        hrp.AssemblyLinearVelocity = Vector3.zero
+        hrp.AssemblyAngularVelocity = Vector3.zero
+    end
+    if hum then
+        hum.PlatformStand = false
+        hum.Sit = false
+        hum.AutoRotate = true
+    end
+    Nav.EnsureUpright()
+    return true
+end
+
 BSS.AddTeardown("Nav", CleanupNavOnTeardown)
 end
 -- <<< 03_navigation.lua
@@ -2428,6 +2619,7 @@ local Farm = {
     IgnoredTokKeys = {},
     LastIgnorePruneAt = clock(),
     LastDodgeAt = -1e9,
+    LastEndgameBuffAt = -1e9,
     FieldRetreatWindow = {},
     FieldHazardBackoffUntil = {},
     -- Underfill / Overfill rolling telemetry
@@ -2459,19 +2651,73 @@ local SPRINKLER_COUNTS = {
     ["The Supreme Saturator"] = 1,
 }
 
+-- Unified 0->End-Blue Phase-Aware Master Policy Profiles (governs Farming, Bubbles, Hive, RJ/Treat/Fruit/Mutation & Consumables across P0..P5!)
+local PHASE_PROFILES = {
+    P0_Boot = {
+        pineBase = 95, bubbleScore = 620, minBeeLvTarget = 3,
+        rjShopCap = 0, allowBasicGiftedBuy = false, allowBlueFruitGifting = false,
+        allowAutoMutation = false, allowEndgameBoostExtract = false,
+        comfortingBiasSec = 7200,
+    },
+    P1_Early25 = {
+        pineBase = 195, bubbleScore = 680, minBeeLvTarget = 6,
+        rjShopCap = 0, allowBasicGiftedBuy = false, allowBlueFruitGifting = false,
+        allowAutoMutation = false, allowEndgameBoostExtract = false,
+        comfortingBiasSec = 7200,
+    },
+    P2_Mid35 = {
+        pineBase = 195, bubbleScore = 680, minBeeLvTarget = 8,
+        rjShopCap = 0, allowBasicGiftedBuy = false, allowBlueFruitGifting = false,
+        allowAutoMutation = false, allowEndgameBoostExtract = false,
+        comfortingBiasSec = 7200,
+    },
+    P3_PreSSA45 = {
+        pineBase = 240, bubbleScore = 700, minBeeLvTarget = 12,
+        rjShopCap = 500, allowBasicGiftedBuy = true, allowBlueFruitGifting = false,
+        allowAutoMutation = false, allowEndgameBoostExtract = false,
+        comfortingBiasSec = 9000,
+    },
+    P4_BluePivot = {
+        pineBase = 520, bubbleScore = 760, minBeeLvTarget = 17,
+        rjShopCap = 25000, allowBasicGiftedBuy = true, allowBlueFruitGifting = true,
+        allowAutoMutation = true, allowEndgameBoostExtract = false,
+        comfortingBiasSec = 10800,
+    },
+    P5_EndBlue50 = {
+        pineBase = 560, bubbleScore = 780, minBeeLvTarget = 20,
+        rjShopCap = 25000, allowBasicGiftedBuy = true, allowBlueFruitGifting = true,
+        allowAutoMutation = true, allowEndgameBoostExtract = true,
+        comfortingBiasSec = 10800,
+    },
+}
+
+function Farm.GetPhaseProfile(phase)
+    return PHASE_PROFILES[phase or BSS.Stats.Phase] or PHASE_PROFILES.P2_Mid35
+end
+
+-- Helper: checks whether equipped Star Amulet is an SSA WITH Pop Star passive (never enters Blue Pivot on Scorching/Gummy SSA!)
+function Farm.HasPopStarSSA(st)
+    if type(st) ~= "table" or type(st.Amulets) ~= "table" then return false end
+    local amulets = st.Amulets
+    local star = type(amulets["Supreme Star Amulet"]) == "table" and amulets["Supreme Star Amulet"]
+        or (type(amulets.Star) == "table" and amulets.Star.Type == "Supreme Star Amulet" and amulets.Star or nil)
+    if not star then return false end
+    if BSS.Hive and type(BSS.Hive.ScoreBlueSSA) == "function" then
+        local _, hasPop = BSS.Hive.ScoreBlueSSA(star)
+        if hasPop then return true end
+        -- If passive table is present and lacks Pop Star, strictly return false (still hunting Pop Star SSA!)
+        if type(star.Passives) == "table" or type(star.Passive) == "string" then
+            return false
+        end
+    end
+    return true
+end
+
 function Farm.DetectPhase()
     local bees, maxLv, minLv = Cache.CountBeesAndStats()
     local giftedDisc = Cache.GetGiftedDiscoveredCount()
     local st = Cache.GetStats(false)
-    local amulets = st and st.Amulets
-    local hasSSA = false
-    if type(amulets) == "table" then
-        if type(amulets["Supreme Star Amulet"]) == "table" then
-            hasSSA = true
-        elseif type(amulets.Star) == "table" and amulets.Star.Type == "Supreme Star Amulet" then
-            hasSSA = true
-        end
-    end
+    local hasPopSSA = Farm.HasPopStarSSA(st)
 
     local phase = "P1_Early25"
     if bees == 0 then
@@ -2480,7 +2726,7 @@ function Farm.DetectPhase()
         phase = "P1_Early25"
     elseif bees < 35 then
         phase = "P2_Mid35"
-    elseif not hasSSA then
+    elseif not hasPopSSA then
         phase = "P3_PreSSA45"
     elseif bees < 50 or minLv < 17 then
         phase = "P4_BluePivot"
@@ -2488,7 +2734,7 @@ function Farm.DetectPhase()
         phase = "P5_EndBlue50"
     end
     BSS.Stats.Phase = phase
-    return phase, bees, maxLv, minLv, giftedDisc, hasSSA
+    return phase, bees, maxLv, minLv, giftedDisc, hasPopSSA
 end
 
 function Farm.GetBagPct()
@@ -2714,6 +2960,9 @@ function Farm.DoConvertCycle(preemptPriority)
 
     while BSS.IsRunning() and clock() < deadline do
         BSS.TouchHeartbeat("P1_Convert")
+        if BSS.HUD and type(BSS.HUD.Tick) == "function" then
+            BSS.HUD.Tick()
+        end
 
         local bagPct = Farm.GetBagPct()
         local curPollen = Cache.GetPollen()
@@ -2986,18 +3235,57 @@ function Farm.ComputeNextSweepPos(anchorPos, fieldName, stepIdx, isTightBuff)
     return cand
 end
 
+-- Pure Quest-Driven Ability/Item Token Magnet (unit-testable!):
+-- Boosts exact quest-needed tokens (Star Journey Haste/RedBoost/BlueBoost/Focus/TokenLink/Bomb/Honey, Bucko Blue Ability, Spirit Inspire/Fruits!)
+local BLUE_ABILITY_SET = {
+    ["Blue Boost"] = true, ["Blue Bomb"] = true, ["Blue Bomb+"] = true, ["Blue Bomb Sync"] = true,
+    ["Bubble Bombs"] = true, ["Summon Frog"] = true, ["Surprise Party"] = true, ["Inflate Balloons"] = true,
+}
+
+function Farm.GetQuestTokenBonus(kindName, neededTags)
+    if type(kindName) ~= "string" or type(neededTags) ~= "table" then return 0 end
+    local k = tostring(kindName)
+    if neededTags[k] == true then
+        return 480
+    end
+    if neededTags["Bomb"] and string.find(k, "Bomb", 1, true) ~= nil then
+        return 420
+    end
+    if neededTags["Mark"] and string.find(k, "Mark", 1, true) ~= nil then
+        return 420
+    end
+    if neededTags["Boost"] and (k == "Blue Boost" or k == "Red Boost") then
+        return 420
+    end
+    if neededTags["Blue Ability"] and BLUE_ABILITY_SET[k] then
+        return 360
+    end
+    if neededTags["Red Ability"] and (k == "Red Boost" or string.find(k, "Red Bomb", 1, true) ~= nil or string.find(k, "Flame", 1, true) ~= nil) then
+        return 360
+    end
+    return 0
+end
+
 -- Pure token/bubble/precision priority scorer (unit-testable!)
--- Supports dynamic Token Link chain multiplier & expiring ability stack refresh (+450)!
-function Farm.ComputeTargetScore(baseScore, dist, isPopStar, kind, fieldTokCount, buffExpiring)
+-- Supports dynamic Token Link chain multiplier, expiring ability stack refresh (+450) & Quest Token Magnet (+360..+480)!
+function Farm.ComputeTargetScore(baseScore, dist, isPopStar, kind, fieldTokCount, buffExpiring, questBonus)
     local sc = tonumber(baseScore) or 420
     if kind == "Bubble" then
-        sc = isPopStar and 900 or 620
+        if isPopStar then
+            -- Pro Blue Pop Star mechanic: popping bubbles scales Pop Star multiplier up to x6-x10!
+            sc = 965
+        else
+            local prof = Farm.GetPhaseProfile(BSS.Stats.Phase)
+            sc = (Config.FocusBlueSpeedrun ~= false) and prof.bubbleScore or 620
+        end
     elseif kind == "Precision" then
         sc = 860
     elseif kind == "FuzzBomb" then
         sc = 720
     elseif kind == "Flame" then
         sc = 640
+    elseif kind == "Sparkle" or kind == "Leaf" then
+        sc = 840
     elseif kind == "Token Link" then
         local extra = mmax(0, (tonumber(fieldTokCount) or 0) - 1)
         sc = sc + mmin(550, extra * 55)
@@ -3005,7 +3293,12 @@ function Farm.ComputeTargetScore(baseScore, dist, isPopStar, kind, fieldTokCount
         -- Human-like stack preservation: save 10x Focus/Haste/Melody/Boost stacks before expiry!
         sc = sc + 450
     end
-    local penalty = 1.0 + mmax(0, dist) * 0.045
+    if type(questBonus) == "number" and questBonus > 0 then
+        sc = sc + questBonus
+    end
+    -- S-Tier tokens (>= 980) and active Pop Star Bubbles use gentler distance decay so character sprints to grow Pop Star stacks!
+    local decay = (sc >= 980) and 0.024 or ((isPopStar and kind == "Bubble") and 0.028 or 0.045)
+    local penalty = 1.0 + mmax(0, dist) * decay
     return sc / penalty
 end
 
@@ -3036,6 +3329,7 @@ function Farm.ScanFieldTargets(fieldName, myPos)
         hazCount = Farm.CollectFieldFastMobs(fieldName)
     end
     local expiring = Cache.RefreshExpiringBuffs and Cache.RefreshExpiringBuffs(6.5) or nil
+    local qNeedTags = (BSS.Quests and type(BSS.Quests.QuestNeededTokenTags) == "table" and next(BSS.Quests.QuestNeededTokenTags) ~= nil) and BSS.Quests.QuestNeededTokenTags or nil
     local tokCount = 0
 
     -- 1. Workspace.Collectibles (strictly inside field X/Z AND within +/-10 studs Y of field plane!)
@@ -3066,6 +3360,7 @@ function Farm.ScanFieldTargets(fieldName, myPos)
                             local base = info and info.score or 440
                             local kindName = (info and info.name) or "Token"
                             local isExp = (expiring ~= nil and expiring[kindName] == true)
+                            local qTokBonus = qNeedTags and Farm.GetQuestTokenBonus(kindName, qNeedTags) or 0
                             local dx = pos.X - myPos.X
                             local dz = pos.Z - myPos.Z
                             local dist = msqrt(dx * dx + dz * dz)
@@ -3074,7 +3369,7 @@ function Farm.ScanFieldTargets(fieldName, myPos)
                             TokX[count] = pos.X
                             TokY[count] = pos.Y
                             TokZ[count] = pos.Z
-                            TokScore[count] = Farm.ComputeTargetScore(base, dist, popActive, kindName, 1, isExp)
+                            TokScore[count] = Farm.ComputeTargetScore(base, dist, popActive, kindName, 1, isExp, qTokBonus)
                             TokKind[count] = kindName
                             TokInst[count] = p
                         end
@@ -3114,10 +3409,12 @@ function Farm.ScanFieldTargets(fieldName, myPos)
         end
     end
 
-    -- 2. Workspace.Particles ("Bubble" for Blue Hive / Pop Star, "FuzzBomb" flower pollination, "Flame" for Flame quests!)
+    -- 2. Workspace.Particles ("Bubble", "FuzzBomb", "Flame", plus Quest "Sparkle" & "Leaf" hunters for Spirit/Science Bear!)
     local partF = ws:FindFirstChild("Particles")
     if partF then
         local needFlames = BSS.Quests and BSS.Quests.QuestNeedsFlames == true
+        local needSparkles = BSS.Quests and BSS.Quests.QuestNeedsSparkles == true
+        local needLeaves = BSS.Quests and BSS.Quests.QuestNeedsLeaves == true
         local kids = partF:GetChildren()
         for i = 1, #kids do
             if count >= MAX_TOK then break end
@@ -3131,12 +3428,25 @@ function Farm.ScanFieldTargets(fieldName, myPos)
                 pKind = "FuzzBomb"; pBase = 720
             elseif needFlames and (pName == "Flame" or string.find(pName, "Flame", 1, true)) then
                 pKind = "Flame"; pBase = 640
+            elseif needSparkles and string.find(pName, "Sparkle", 1, true) then
+                pKind = "Sparkle"; pBase = 840
+            elseif needLeaves and string.find(pName, "Leaf", 1, true) then
+                pKind = "Leaf"; pBase = 840
             end
             if pKind ~= nil then
                 local part = p:IsA("BasePart") and p or p:FindFirstChildWhichIsA("BasePart")
                 if part then
                     local pos = part.Position
-                    if mabs(pos.Y - fieldY) <= 10 and Nav.IsPointInField(pos, fieldName, 0) then
+                    local nearHazard = false
+                    for hi = 1, hazCount do
+                        local hdx = pos.X - HazX[hi]
+                        local hdz = pos.Z - HazZ[hi]
+                        if (hdx * hdx + hdz * hdz) < 729 then
+                            nearHazard = true
+                            break
+                        end
+                    end
+                    if not nearHazard and mabs(pos.Y - fieldY) <= 10 and Nav.IsPointInField(pos, fieldName, 0) then
                         local dx = pos.X - myPos.X
                         local dz = pos.Z - myPos.Z
                         local dist = msqrt(dx * dx + dz * dz)
@@ -3211,7 +3521,7 @@ function Farm.PruneIgnoredTokens()
 end
 
 local FAST_DANGEROUS_MOBS = {
-    Werewolf = 32,
+    Werewolf = 38,
     Spider = 26,
     Mantis = 30,
     Scorpion = 29,
@@ -3335,9 +3645,54 @@ function Farm.ComputeSafeEscapePos(myPos, threatPos, fieldName, stepDist)
     return (s2 >= s3) and cand2 or cand3
 end
 
--- Multi-step continuous jump-kite dodge (up to 3.2s): keeps safe 28-30 stud separation from twin Mantises/Scorpions while bees shred them!
+-- Multi-step threat clearance (up to 7.5s for fast mobs):
+-- For fast dangerous field mobs (Mantis/Scorpion/Spider/Werewolf) with BossHoverMode=true, hovers cleanly at groundY+15.5
+-- right above the mob (keeps aggro so Werewolf never resets, clears all ground bites, NEVER drops early across field borders!).
 local function DoInFieldThreatDodge(hum, hrp, threatPos, fieldName, preemptPriority)
     Farm.LastDodgeAt = clock()
+    local fastCnt = Farm.CollectFieldFastMobs(fieldName)
+    if Config.BossHoverMode ~= false and fastCnt > 0 and type(Nav.HoverStep) == "function" then
+        local fc = Nav.GetFieldCenter(fieldName)
+        local groundY = fc and (fc.Y - 3.5) or (hrp.Position.Y - 3)
+        -- Mantis leaps up to ~18-19 studs vertically; hover +21.5 in Mantis/Scorpion/Spider fields, +15.5 in Cactus/Pumpkin/Pine (Werewolf anti-reset)!
+        local isWerewolfZone = (fieldName == "Cactus Field" or fieldName == "Pumpkin Patch")
+        local hoverY = groundY + (isWerewolfZone and 15.5 or 21.5)
+        local hoverEnd = clock() + 7.5
+        local lastStepAt = clock()
+        local curT = threatPos
+        while BSS.IsRunning() and clock() < hoverEnd do
+            if Farm.ShouldConvert() then
+                Nav.ReleaseHover()
+                return "bag_full"
+            end
+            if preemptPriority ~= nil and BSS.IsPreemptedByHigher(preemptPriority) then
+                Nav.ReleaseHover()
+                return "preempted"
+            end
+            local nowT = clock()
+            local dt = nowT - lastStepAt
+            lastStepAt = nowT
+            local hPos = Nav.ClampToField(Vector3.new(curT.X, hoverY, curT.Z), fieldName, 6)
+            Nav.HoverStep(Vector3.new(hPos.X, hoverY, hPos.Z), dt, 135)
+            twait(0.05)
+            if Farm.CollectFieldFastMobs(fieldName) > 0 then
+                curT = Vector3.new(HazX[1], groundY + 3, HazZ[1])
+            else
+                -- Also check borderless threat around player (catches Werewolf stepping across Cactus/Pumpkin/Pine edge!)
+                local _, _, rCheck = Nav.GetCharParts()
+                local nearAny = rCheck and Farm.FindNearbyThreatInField(rCheck.Position, nil) or nil
+                if nearAny then
+                    curT = nearAny
+                else
+                    break
+                end
+            end
+        end
+        Nav.ReleaseHover()
+        Farm.LastDodgeAt = clock()
+        return "arrived"
+    end
+
     local kiteEnd = clock() + 3.2
     local curThreat = threatPos
     local lastRes = "arrived"
@@ -3353,11 +3708,11 @@ local function DoInFieldThreatDodge(hum, hrp, threatPos, fieldName, preemptPrior
         if hK.MaxHealth > 0 and (hK.Health / hK.MaxHealth) < 0.45 then
             return "arrived"
         end
-        local escPos = Farm.ComputeSafeEscapePos(rK.Position, curThreat, fieldName, 30)
+        local escPos = Farm.ComputeSafeEscapePos(rK.Position, curThreat, fieldName, 32)
         Nav.EnsureUpright()
         Nav.ApplySafeWalkSpeed()
         hK.Jump = true
-        lastRes = Nav.WalkTo(escPos, 0.55, 4.5, preemptPriority, fieldName, true)
+        lastRes = Nav.WalkTo(escPos, 0.50, 4.5, preemptPriority, fieldName, true)
         if lastRes == "bag_full" or lastRes == "preempted" or lastRes == "stopped" or lastRes == "dead" then
             return lastRes
         end
@@ -3372,15 +3727,22 @@ local function DoInFieldThreatDodge(hum, hrp, threatPos, fieldName, preemptPrior
     return lastRes
 end
 
+-- Pure HP retreat evaluator (unit-testable!): retreats if threat nearby (<45% HP) OR critically low (<35% HP standalone)
+function Farm.ShouldRetreatForHP(hpPct, hasThreat)
+    local pct = tonumber(hpPct) or 1.0
+    if hasThreat and pct < 0.45 then return true end
+    if pct < 0.35 then return true end
+    return false
+end
+
 local function RetreatFromFieldIfLowHP(hum, fieldName, preemptPriority)
     if not hum or hum.MaxHealth <= 0 then return false end
     local hpPct = hum.Health / hum.MaxHealth
     if hpPct >= 0.45 then return false end
     local _, _, hrp = Nav.GetCharParts()
     if not hrp then return false end
-    -- Only retreat if an active threat is nearby (<45% HP) OR critically low (<22% HP); never flee safe fields!
     local hasThreat = Farm.FindNearbyThreatInField(hrp.Position, fieldName) ~= nil
-    if (hasThreat and hpPct < 0.45) or hpPct < 0.22 then
+    if Farm.ShouldRetreatForHP(hpPct, hasThreat) then
         Farm.StopFieldAutoClick()
         -- If same field forces >=2 HP retreats within 240s (e.g. twin Lv6 Scorpions in Rose Field), back off 180s to farm safe fields!
         if type(fieldName) == "string" then
@@ -3400,6 +3762,7 @@ local function RetreatFromFieldIfLowHP(hum, fieldName, preemptPriority)
             end
         end
         BSS.LogThrottled("farm_low_hp", 20, "WARN", "HP < 45% in " .. tostring(fieldName) .. " -> retreating to Hive to save Pollen bag")
+        BSS.Stats.ArbiterTask = "P6_HPRegen"
         -- Emergency HP retreat must NEVER be preempted mid-flight by P2/P3 events!
         Nav.ReturnToHive(false, nil)
         local startedConv = false
@@ -3407,11 +3770,14 @@ local function RetreatFromFieldIfLowHP(hum, fieldName, preemptPriority)
             Net.Call1("PlayerHiveCommand", "ToggleHoneyMaking", 1.2)
             startedConv = true
         end
-        local regenEnd = clock() + 30.0
+        local regenEnd = clock() + 35.0
         while BSS.IsRunning() and clock() < regenEnd do
             BSS.TouchHeartbeat("P6_Regen")
+            if BSS.HUD and type(BSS.HUD.Tick) == "function" then
+                BSS.HUD.Tick()
+            end
             local _, h2 = Nav.GetCharParts()
-            if not h2 or h2.MaxHealth <= 0 or (h2.Health / h2.MaxHealth) >= 0.85 then
+            if not h2 or h2.MaxHealth <= 0 or (h2.Health / h2.MaxHealth) >= 0.90 then
                 break
             end
             twait(0.4)
@@ -3425,12 +3791,64 @@ local function RetreatFromFieldIfLowHP(hum, fieldName, preemptPriority)
     return false
 end
 
+-- Pure Phase-5 Endgame Consumable Booster evaluator (unit-testable!):
+-- NEVER burns Blue Extract or Tropical Drink in P0..P4 (100% locked for Masks/Boots/Tide Popper)!
+-- In P5_EndBlue50 (all endgame Blue gear owned) during a Pine Tree Field Boost (>180s) with warmed-up Bubble Bloat & huge surplus, pops Blue Extract / Tropical Drink!
+function Farm.ShouldUseEndgameFieldBuff(phase, fieldName, boostRemSec, hasEndGear, blueExt, tropDrink, blueBuffRem, tropBuffRem, bloatRemSec)
+    local prof = Farm.GetPhaseProfile(phase)
+    if not prof.allowEndgameBoostExtract then return nil end
+    if fieldName ~= "Pine Tree Forest" or (tonumber(boostRemSec) or 0) <= 180 or not hasEndGear then
+        return nil
+    end
+    -- Pro Meta: never burn Blue Extract / Tropical Drink when Bubble Bloat is completely cold (0s)!
+    if bloatRemSec ~= nil and (tonumber(bloatRemSec) or 0) <= 30 then
+        return nil
+    end
+    if (tonumber(blueExt) or 0) > 600 and (tonumber(blueBuffRem) or 0) <= 5 then
+        return "Blue Extract"
+    end
+    if (tonumber(tropDrink) or 0) > 250 and (tonumber(tropBuffRem) or 0) <= 5 then
+        return "Tropical Drink"
+    end
+    return nil
+end
+
+local function PulseEndgameFieldBuff(fieldName)
+    local now = clock()
+    if (now - Farm.LastEndgameBuffAt) < 30 then return end
+    Farm.LastEndgameBuffAt = now
+    if BSS.Stats.Phase ~= "P5_EndBlue50" or fieldName ~= "Pine Tree Forest" then return end
+    local hasEndGear = Cache.HasItem("Accessory", "Diamond Mask")
+        and Cache.HasItem("Accessory", "Petal Belt")
+        and Cache.HasItem("Accessory", "Coconut Canister")
+        and Cache.HasItem("Accessory", "Gummy Boots")
+        and Cache.HasItem("Collector", "Tide Popper")
+    local useItem = Farm.ShouldUseEndgameFieldBuff(
+        BSS.Stats.Phase,
+        fieldName,
+        Cache.GetFieldBoostRemaining(fieldName),
+        hasEndGear,
+        Cache.GetEggCount("BlueExtract"),
+        Cache.GetEggCount("TropicalDrink"),
+        Cache.GetBuffRemaining("Blue Extract"),
+        Cache.GetBuffRemaining("Tropical Drink"),
+        Cache.GetBuffRemaining("Bubble Bloat")
+    )
+    if useItem then
+        local okU = Net.Call1("PlayerActivesCommand", { Name = useItem }, 10.0)
+        if okU then
+            BSS.Log("INFO", "P5 Endgame Pine Tree Boost -> used surplus " .. useItem)
+        end
+    end
+end
+
 function Farm.FarmFieldTick(fieldName, preemptPriority)
     if not Nav.CanAccessField(fieldName) then
         fieldName = "Sunflower Field"
     end
     BSS.Stats.TargetField = fieldName
     Farm.PruneIgnoredTokens()
+    PulseEndgameFieldBuff(fieldName)
 
     local _, hum0, hrp = Nav.GetCharParts()
     if not hum0 or not hrp then return false end
@@ -3454,6 +3872,9 @@ function Farm.FarmFieldTick(fieldName, preemptPriority)
     while BSS.IsRunning() and clock() < burstEnd and steps < maxSteps do
         steps = steps + 1
         BSS.TouchHeartbeat("P6_Farm")
+        if BSS.HUD and type(BSS.HUD.Tick) == "function" then
+            BSS.HUD.Tick()
+        end
         if Farm.ShouldConvert() then
             Farm.StopFieldAutoClick()
             return true
@@ -3724,15 +4145,17 @@ function Mobs.CanEngageCombat(minBees)
     if bees < (tonumber(minBees) or 1) then return false, "under_bee_gate" end
     local _, hum = Nav.GetCharParts()
     if not hum or hum.MaxHealth <= 0 then return false, "dead" end
-    if (hum.Health / hum.MaxHealth) < 0.80 then return false, "low_hp" end
+    if (hum.Health / hum.MaxHealth) < 0.88 then return false, "low_hp" end
     return true, "ready"
 end
 
 local function RetreatToHiveIfLowHP(preemptPriority)
     if IsPlayerLowHealth() then
+        Nav.ReleaseHover()
         Mobs.RetreatCooldownUntil = clock() + 90
         local evName = (type(Mobs.LastEventName) == "string" and Mobs.LastEventName ~= "") and Mobs.LastEventName or "combat"
         BSS.LogThrottled("mob_low_hp", 15, "WARN", "HP < 56% during " .. evName .. " -> retreating to hive to regen (90s cooldown)")
+        BSS.Stats.ArbiterTask = "P4_HPRegen"
         -- Emergency HP retreat must NEVER be preempted mid-flight by P2/P3 events!
         Nav.ReturnToHive(false, nil)
         local startedConv = false
@@ -3740,11 +4163,14 @@ local function RetreatToHiveIfLowHP(preemptPriority)
             Net.Call1("PlayerHiveCommand", "ToggleHoneyMaking", 1.2)
             startedConv = true
         end
-        local regenEnd = clock() + 30.0
+        local regenEnd = clock() + 35.0
         while BSS.IsRunning() and clock() < regenEnd do
             BSS.TouchHeartbeat("P4_Regen")
+            if BSS.HUD and type(BSS.HUD.Tick) == "function" then
+                BSS.HUD.Tick()
+            end
             local _, hum = Nav.GetCharParts()
-            if not hum or hum.MaxHealth <= 0 or (hum.Health / hum.MaxHealth) >= 0.85 then
+            if not hum or hum.MaxHealth <= 0 or (hum.Health / hum.MaxHealth) >= 0.90 then
                 break
             end
             twait(0.4)
@@ -3859,28 +4285,36 @@ local function CollectLootInRadius(centerPos, radius, maxSec, preemptPriority)
     local ws = Svc.Workspace
     local colF = ws and ws:FindFirstChild("Collectibles")
     if not colF then return 0 end
-    local deadline = clock() + (tonumber(maxSec) or 4.5)
+    local deadline = clock() + (tonumber(maxSec) or 5.5)
     local maxTrans = tonumber(Config.TokenMaxTransparency) or 0.65
     local radSq = radius * radius
     local triedKeys = {}
     local steps = 0
 
-    while BSS.IsRunning() and clock() < deadline and steps < 28 do
+    while BSS.IsRunning() and clock() < deadline and steps < 48 do
         BSS.TouchHeartbeat("P2_Loot")
+        local _, _, hrpL = Nav.GetCharParts()
+        local refP = hrpL and hrpL.Position or centerPos
         local found = nil
         local foundKey = 0
+        local bestDistSq = 1e18
         local kids = colF:GetChildren()
         for i = 1, #kids do
             local p = kids[i]
             if p:IsA("BasePart") and p.Transparency <= maxTrans then
                 local pos = p.Position
                 local d = pos - centerPos
-                if (d.X * d.X + d.Z * d.Z) <= radSq and mabs(d.Y) <= 12 then
+                if (d.X * d.X + d.Z * d.Z) <= radSq and mabs(d.Y) <= 18 then
                     local qKey = mfloor(pos.X * 0.5) * 65536 + mfloor(pos.Z * 0.5)
                     if not triedKeys[qKey] then
-                        found = pos
-                        foundKey = qKey
-                        break
+                        local rx = pos.X - refP.X
+                        local rz = pos.Z - refP.Z
+                        local rSq = rx * rx + rz * rz
+                        if rSq < bestDistSq then
+                            bestDistSq = rSq
+                            found = pos
+                            foundKey = qKey
+                        end
                     end
                 end
             end
@@ -3939,6 +4373,16 @@ function Mobs.IsSafeEventField(fieldName)
     return true
 end
 
+local function IsMonsterImmune(mon)
+    if not mon then return false end
+    local imm = mon:FindFirstChild("Immune")
+    if imm and imm:IsA("BoolValue") and imm.Value == true then
+        return true
+    end
+    return false
+end
+Mobs.IsMonsterImmune = IsMonsterImmune
+
 -- 1. Night Vicious Bee Spike Sniper (requires >= 12 bees + >= 80% HP + outside retreat cooldown)
 function Mobs.FindActiveVicious()
     if not Config.AutoNightVicious then return nil, nil end
@@ -3948,7 +4392,9 @@ function Mobs.FindActiveVicious()
     if mon and hrp then
         local fn = Nav.FindFieldAtPosition(hrp.Position)
         if fn and Mobs.IsSafeEventField(fn) then
-            return "mob", hrp.Position, fn
+            -- Live BSS keeps sleeping Vicious Bee inside Workspace.Monsters with Immune=true until player touches spike!
+            local kind = IsMonsterImmune(mon) and "spike" or "mob"
+            return kind, hrp.Position, fn
         end
     end
     local ws = Svc.Workspace
@@ -3971,99 +4417,573 @@ function Mobs.FindActiveVicious()
     return nil, nil, nil
 end
 
+-- Collect all active WarningDisk, rising Vicious Thorn/Spike, and optional Commando Grenade positions in Workspace.Particles within maxDist
+local function IsActiveHazardParticle(name, isBasePart, includeGrenades)
+    if name == "WarningDisk" and isBasePart then return true end
+    if includeGrenades == true and name == "Grenade" then return true end
+    if name ~= "WaitingThorn" and (string.find(name, "Thorn", 1, true) ~= nil or string.find(name, "Spike", 1, true) ~= nil) then
+        return true
+    end
+    return false
+end
+Mobs.IsActiveHazardParticle = IsActiveHazardParticle
+
+local function CollectNearbyWarningDisks(refPos, maxDist, includeGrenades, secondRefPos)
+    local ws = Svc.Workspace
+    local partF = ws and ws:FindFirstChild("Particles")
+    if not partF or not refPos then return nil end
+    local radSq = (tonumber(maxDist) or 48) ^ 2
+    local kids = partF:GetChildren()
+    local list = nil
+    for i = 1, #kids do
+        local p = kids[i]
+        if IsActiveHazardParticle(p.Name, p:IsA("BasePart"), includeGrenades) then
+            local pos = p:IsA("BasePart") and p.Position or Nav.GetInstPosition(p)
+            if pos then
+                local dx = pos.X - refPos.X
+                local dz = pos.Z - refPos.Z
+                local near = (dx * dx + dz * dz) <= radSq
+                if not near and secondRefPos ~= nil then
+                    local sx = pos.X - secondRefPos.X
+                    local sz = pos.Z - secondRefPos.Z
+                    near = (sx * sx + sz * sz) <= radSq
+                end
+                if near then
+                    if not list then list = {} end
+                    list[#list + 1] = pos
+                end
+            end
+        end
+    end
+    return list
+end
+
+local function MinHorizDistToDisks(x, z, disks)
+    local bestSq = 1e18
+    for i = 1, #disks do
+        local d = disks[i]
+        local dx = x - d.X
+        local dz = z - d.Z
+        local dSq = dx * dx + dz * dz
+        if dSq < bestSq then
+            bestSq = dSq
+        end
+    end
+    return math.sqrt(bestSq)
+end
+
+-- Pure overhead boss hover coordinate calculator (unit-testable!):
+-- Places player cleanly above bossPos at fixedY (or fieldY + heightOffset), dodges single OR multiple WarningDisks
+-- (>= 15 studs horizontal clearance from ALL active spikes/falling coconuts), and strictly clamps X/Z inside fieldName (inset 8)!
+function Mobs.ComputeBossHoverPos(bossPos, fieldName, heightOffset, fixedY, dodgeDisks, minClearOverride)
+    local hOff = tonumber(heightOffset) or 15
+    local minClear = tonumber(minClearOverride) or 15.0
+    local fieldCenter = fieldName and Nav.GetFieldCenter(fieldName) or nil
+    local hoverY = tonumber(fixedY) or ((fieldCenter and (fieldCenter.Y - 3.5 + hOff)) or (bossPos.Y + hOff))
+
+    local function ClampHoverXZ(cx, cz)
+        local cand = Vector3.new(cx, hoverY, cz)
+        if fieldName then
+            local cl = Nav.ClampToField(cand, fieldName, 8)
+            return Vector3.new(cl.X, hoverY, cl.Z)
+        end
+        return cand
+    end
+
+    local basePos = ClampHoverXZ(bossPos.X, bossPos.Z)
+    if dodgeDisks == nil then
+        return basePos
+    end
+
+    -- Support both single Vector3 (backward-compatible) and list of Vector3 disks
+    if typeof(dodgeDisks) == "Vector3" then
+        local dx = bossPos.X - dodgeDisks.X
+        local dz = bossPos.Z - dodgeDisks.Z
+        local d = math.sqrt(dx * dx + dz * dz)
+        local ux = d > 0.1 and (dx / d) or 1
+        local uz = d > 0.1 and (dz / d) or 0
+        local push = math.max(17, minClear + 2)
+        return ClampHoverXZ(dodgeDisks.X + ux * push, dodgeDisks.Z + uz * push)
+    end
+
+    if type(dodgeDisks) == "table" and #dodgeDisks > 0 then
+        -- Stay right above boss head when zero WarningDisks threaten basePos!
+        if MinHorizDistToDisks(basePos.X, basePos.Z, dodgeDisks) >= minClear then
+            return basePos
+        end
+        local bestPos = basePos
+        local bestScore = -1e9
+        local r1 = math.max(18, minClear + 3)
+        local r2 = math.max(26, minClear + 11)
+        local capClear = math.max(18.0, minClear + 2.0)
+        for ri = 1, 2 do
+            local rad = (ri == 1) and r1 or r2
+            for k = 0, 11 do
+                local a = k * (math.pi / 6)
+                local cand = ClampHoverXZ(bossPos.X + math.cos(a) * rad, bossPos.Z + math.sin(a) * rad)
+                local minD = MinHorizDistToDisks(cand.X, cand.Z, dodgeDisks)
+                local dBoss = math.sqrt((cand.X - bossPos.X) ^ 2 + (cand.Z - bossPos.Z) ^ 2)
+                local sc = math.min(capClear, minD) * 5.0 - dBoss * 0.25
+                if sc > bestScore then
+                    bestScore = sc
+                    bestPos = cand
+                end
+            end
+        end
+        return bestPos
+    end
+
+    return basePos
+end
+
+-- Pure Vicious Bee aerial altitude calculator (unit-testable!):
+-- Stays >= 24..28 studs above field floor AND >= 16 studs above Vicious Bee to clear full Impale spike reach + Spider mobs!
+function Mobs.ComputeViciousHoverY(groundY, bossY, hoverHeight)
+    local g = tonumber(groundY) or 0
+    local b = tonumber(bossY) or g
+    local h = math.max(24.0, tonumber(hoverHeight) or 28.0)
+    return math.min(g + 36.0, math.max(g + h, b + 16.0))
+end
+
+-- Pure Vicious Bee wake-drop guard (unit-testable!):
+-- ONLY drops out of aerial hover to touch the ground BEFORE Vicious Bee has woken up!
+-- Once awake (or mid-fight burrow/immune animation while Impale spikes are active), NEVER drops out of hover!
+function Mobs.ShouldDropToWakeVicious(isImmune, alreadyAwakened)
+    return isImmune == true and alreadyAwakened ~= true
+end
+
+-- 1. Vicious Bee (Spike + Aerial Overhead Hover Combat -> 0 damage!)
 function Mobs.RunVicious(preemptPriority)
     local kind, pos, fieldName = Mobs.FindActiveVicious()
     if not kind or not pos then return false end
+    local useHover = Config.BossHoverMode ~= false
+    local viciousAwakened = (kind ~= "spike")
     Mobs.LastEventName = "ViciousBee(" .. tostring(fieldName) .. ")"
     BSS.Log("INFO", "Engaging Vicious Bee in " .. tostring(fieldName))
 
     if kind == "spike" then
         local ok = Nav.TravelTo(pos + Vector3.new(0, 2, 0), 14, preemptPriority)
         if not ok then return false end
-        Nav.WalkTo(pos, 3, 3.5, preemptPriority, fieldName)
-        local m0, r0 = Mobs.WaitForBossAppear("Vicious Bee", nil, 3.5, false, preemptPriority)
+        -- Jump continuously while touching WaitingThorn (dodges Spider below!), and break IMMEDIATELY once touched/awake!
+        local wakeEnd = clock() + 3.2
+        local touchedSpike = false
+        while BSS.IsRunning() and clock() < wakeEnd do
+            local mW, rW = FindMonsterByPrefix("Vicious Bee")
+            if mW and rW and not IsMonsterImmune(mW) then
+                pos = rW.Position
+                viciousAwakened = true
+                break
+            end
+            local _, humW, hrpW = Nav.GetCharParts()
+            local tgt = (rW and rW.Position) or pos
+            if humW and hrpW then
+                Nav.EnsureUpright()
+                Nav.ApplySafeWalkSpeed()
+                humW.Jump = true
+                humW:MoveTo(tgt)
+                if (hrpW.Position - tgt).Magnitude <= 6.5 then
+                    touchedSpike = true
+                    twait(0.18)
+                    break
+                end
+            else
+                break
+            end
+            twait(0.06)
+        end
+        -- Immediate rapid climb burst to groundY + 28 BEFORE waiting on ground for Vicious Bee to finish rising!
+        if useHover then
+            local fcWake = Nav.GetFieldCenter(fieldName)
+            local gWake = fcWake and (fcWake.Y - 3.5) or (pos.Y - 6)
+            local liftT = Vector3.new(pos.X, Mobs.ComputeViciousHoverY(gWake, pos.Y, 28.0), pos.Z)
+            local climbEnd = clock() + 0.65
+            while BSS.IsRunning() and clock() < climbEnd do
+                Nav.HoverStep(liftT, 0.14, 155)
+                local _, _, rUp = Nav.GetCharParts()
+                if rUp and rUp.Position.Y >= (gWake + 25.0) then
+                    break
+                end
+                twait(0.04)
+            end
+        end
+        local m0, r0 = FindMonsterByPrefix("Vicious Bee")
         if not m0 or not r0 then
+            if touchedSpike then
+                twait(0.45)
+                m0, r0 = FindMonsterByPrefix("Vicious Bee")
+            end
+            if not m0 or not r0 then
+                m0, r0 = Mobs.WaitForBossAppear("Vicious Bee", nil, 3.0, false, preemptPriority)
+            end
+        end
+        if not m0 or not r0 then
+            Nav.ReleaseHover()
             return false
+        end
+        if touchedSpike then
+            viciousAwakened = true
         end
         pos = r0.Position
     else
-        Nav.TravelToField(fieldName, preemptPriority)
+        Nav.TravelToField(fieldName, preemptPriority, useHover and 28 or nil)
     end
 
-    local deadline = clock() + 75
+    local deadline = clock() + 95
     local orbitSign = 1
+    local lastStepAt = clock()
+    local hoverHeight = 28.0
+    local lastHp = -1
+    local lastHpDropAt = clock()
+    -- Immediate 3-step aerial climb burst after waking a spike so first Impale volley/Spider below never hits us!
+    if useHover and kind == "spike" then
+        local fc0 = Nav.GetFieldCenter(fieldName)
+        local g0 = fc0 and (fc0.Y - 3.5) or (pos.Y - 6)
+        local liftTarget = Vector3.new(pos.X, Mobs.ComputeViciousHoverY(g0, pos.Y, 28.0), pos.Z)
+        for _ = 1, 3 do
+            Nav.HoverStep(liftTarget, 0.14, 150)
+            twait(0.04)
+        end
+        lastStepAt = clock()
+    end
     while BSS.IsRunning() and clock() < deadline do
         BSS.TouchHeartbeat("P2_Vicious")
+        if BSS.HUD and type(BSS.HUD.Tick) == "function" then BSS.HUD.Tick() end
         if RetreatToHiveIfLowHP(preemptPriority) then
+            Nav.ReleaseHover()
             Mobs.ViciousBackoffUntil = clock() + 300
             return false
         end
         local mon, mHrp, mHum = FindMonsterByPrefix("Vicious Bee")
         if not mon or not mHrp then
             twait(0.25)
-            mon, mHrp = FindMonsterByPrefix("Vicious Bee")
+            mon, mHrp, mHum = FindMonsterByPrefix("Vicious Bee")
             if not mon or not mHrp then
-                CollectLootInRadius(pos, 36, 4.5, preemptPriority)
+                Nav.ReleaseHover()
+                CollectLootInRadius(pos, 40, 4.5, preemptPriority)
                 BSS.Stats.MobsKilled = BSS.Stats.MobsKilled + 1
                 return true
             end
         end
         pos = mHrp.Position
-        if mHum and mHum.MaxHealth > 0 and (mHum.Health / mHum.MaxHealth) <= 0.22 then
-            Mobs.TryWaitForBabyLove(pos, 2.5, preemptPriority)
+        local curImmune = IsMonsterImmune(mon)
+        if not curImmune then
+            viciousAwakened = true
         end
-        local dodged = TryDodgeWarningDisk(pos, 30, 16, fieldName)
-        if not dodged then
-            local _, humV, hrpV = Nav.GetCharParts()
-            if humV and hrpV and type(Mobs.ComputeMonsterKitePos) == "function" then
-                local kPos, newSign = Mobs.ComputeMonsterKitePos(hrpV.Position, pos, fieldName, 26, orbitSign)
-                orbitSign = newSign
-                Nav.EnsureUpright()
-                Nav.ApplySafeWalkSpeed()
-                if (hrpV.Position - pos).Magnitude < 30 then
-                    humV.Jump = true
+        -- ONLY touch ground if Vicious Bee has NEVER woken up yet; NEVER release hover during mid-fight burrow/immune spikes!
+        if Mobs.ShouldDropToWakeVicious(curImmune, viciousAwakened) then
+            Nav.ReleaseHover()
+            Nav.WalkTo(pos, 1.2, 3.0, preemptPriority, fieldName, true)
+            viciousAwakened = true
+            lastStepAt = clock()
+            lastHpDropAt = clock()
+            twait(0.08)
+        elseif useHover then
+            local nowT = clock()
+            local dt = nowT - lastStepAt
+            lastStepAt = nowT
+            if mHum and mHum.Health > 0 then
+                if lastHp < 0 or mHum.Health < lastHp then
+                    lastHp = mHum.Health
+                    lastHpDropAt = nowT
+                elseif (nowT - lastHpDropAt) >= 6.0 and hoverHeight > 24.0 then
+                    hoverHeight = math.max(24.0, hoverHeight - 2.0)
+                    lastHpDropAt = nowT
                 end
-                humV:MoveTo(kPos)
-            else
-                Nav.KiteStep(pos, 26, clock() * 2.5, false, true)
             end
+            local _, _, myHrpV = Nav.GetCharParts()
+            local myPosV = myHrpV and myHrpV.Position or nil
+            -- Scan WarningDisks / rising Spikes around BOTH Vicious Bee AND the player (catches under-player Impale rings!)
+            local disks = CollectNearbyWarningDisks(pos, 64, false, myPosV)
+            local fCenterV = Nav.GetFieldCenter(fieldName)
+            local groundYV = fCenterV and (fCenterV.Y - 3.5) or (pos.Y - 6)
+            local vicHoverY = Mobs.ComputeViciousHoverY(groundYV, pos.Y, hoverHeight)
+            local hTarget = Mobs.ComputeBossHoverPos(pos, fieldName, hoverHeight, vicHoverY, disks, 18.0)
+            Nav.HoverStep(hTarget, dt, 145)
+            twait(0.05)
+        else
+            local dodged = TryDodgeWarningDisk(pos, 30, 16, fieldName)
+            if not dodged then
+                local _, humV, hrpV = Nav.GetCharParts()
+                if humV and hrpV and type(Mobs.ComputeMonsterKitePos) == "function" then
+                    local kPos, newSign = Mobs.ComputeMonsterKitePos(hrpV.Position, pos, fieldName, 26, orbitSign)
+                    orbitSign = newSign
+                    Nav.EnsureUpright()
+                    Nav.ApplySafeWalkSpeed()
+                    if (hrpV.Position - pos).Magnitude < 30 then
+                        humV.Jump = true
+                    end
+                    humV:MoveTo(kPos)
+                else
+                    Nav.KiteStep(pos, 26, clock() * 2.5, false, true)
+                end
+            end
+            twait(0.14)
         end
-        twait(0.14)
     end
+    Nav.ReleaseHover()
     Mobs.ViciousBackoffUntil = clock() + 300
     return false
 end
 
--- 2. Mondo Chick (:00 + Mondo Blessing)
-function Mobs.RunMondoChick(preemptPriority)
-    if not Config.AutoMondoChick or not Nav.CanAccessField("Mountain Top Field") then return false end
-    local mon, mHrp = FindMonsterByPrefix("Mondo Chick")
-    if not mon or not mHrp then return false end
-    Mobs.LastEventName = "MondoChick"
+-- Pure Wild Windy Bee level readiness gate (unit-testable!):
+-- Skips high-level Wild Windy Bees (e.g. Lv9-14) when hive bees are too low level to hit reliably!
+function Mobs.IsWildWindyReady(bees, maxLv, avgLv, windyLv)
+    local b = tonumber(bees) or 0
+    if b < 12 then return false end
+    local wLv = tonumber(windyLv) or 0
+    if wLv <= 0 then return true end
+    local mx = tonumber(maxLv) or 0
+    local avg = tonumber(avgLv) or mx
+    if wLv > (mx + 1) then return false end
+    if wLv >= 8 and b < 30 and avg < 7.8 then return false end
+    return true
+end
 
-    local ok = Nav.TravelToField("Mountain Top Field", preemptPriority)
+-- 1b. Wild Windy Bee (Dedicated Aerial Overhead Hover Boss — immune to Tornadoes & Gust knockback!)
+function Mobs.FindActiveWindy()
+    if not Config.AutoWindyBee then return nil, nil, nil end
+    if not Mobs.CanEngageCombat(12) then return nil, nil, nil end
+    local mon, hrp = FindMonsterByPrefix("Wild Windy Bee")
+    if not mon or not hrp then return nil, nil, nil end
+    local bees, maxLv, _, _, _, _, avgLv = Cache.CountBeesAndStats()
+    local windyLv = tonumber(string.match(tostring(mon.Name or ""), "Lvl (%d+)")) or 0
+    if not Mobs.IsWildWindyReady(bees, maxLv, avgLv, windyLv) then
+        return nil, nil, nil
+    end
+    local fn = Nav.FindFieldAtPosition(hrp.Position)
+    if fn and Mobs.IsSafeEventField(fn) then
+        return mon, hrp.Position, fn
+    end
+    return nil, nil, nil
+end
+
+function Mobs.RunWildWindy(preemptPriority)
+    local mon0, pos0, fn0 = Mobs.FindActiveWindy()
+    if not mon0 or not pos0 or not fn0 then return false end
+    Mobs.LastEventName = "WindyBee(" .. fn0 .. ")"
+    BSS.Log("INFO", "Engaging Wild Windy Bee in " .. fn0)
+
+    local useHover = Config.BossHoverMode ~= false
+    local airOffW = (useHover and not IsMonsterImmune(mon0)) and 20 or nil
+    local ok = Nav.TravelToField(fn0, preemptPriority, airOffW)
     if not ok then return false end
 
-    local deadline = clock() + 90
-    local ang = 0
-    local lastPos = mHrp.Position
+    local deadline = clock() + 85
+    local lastPos = pos0
+    local curField = fn0
+    local lastStepAt = clock()
     while BSS.IsRunning() and clock() < deadline do
-        BSS.TouchHeartbeat("P2_Mondo")
-        local m2, r2, h2 = FindMonsterByPrefix("Mondo Chick")
+        BSS.TouchHeartbeat("P2_Windy")
+        if BSS.HUD and type(BSS.HUD.Tick) == "function" then BSS.HUD.Tick() end
+        if RetreatToHiveIfLowHP(preemptPriority) then
+            Nav.ReleaseHover()
+            return false
+        end
+        local m2, r2 = FindMonsterByPrefix("Wild Windy Bee")
         if not m2 or not r2 then
-            CollectLootInRadius(lastPos, 48, 6.0, preemptPriority)
-            BSS.Stats.MobsKilled = BSS.Stats.MobsKilled + 1
-            return true
+            twait(0.55)
+            m2, r2 = FindMonsterByPrefix("Wild Windy Bee")
+            if not m2 or not r2 then
+                Nav.ReleaseHover()
+                CollectLootInRadius(lastPos, 46, 5.0, preemptPriority)
+                BSS.Stats.MobsKilled = BSS.Stats.MobsKilled + 1
+                return true
+            end
+        end
+        local nextField = Nav.FindFieldAtPosition(r2.Position)
+        if nextField and nextField ~= curField then
+            -- Windy relocated to another field: scoop dropped tokens here first, then follow if accessible!
+            Nav.ReleaseHover()
+            CollectLootInRadius(lastPos, 44, 3.5, preemptPriority)
+            if not Mobs.IsSafeEventField(nextField) then
+                return true
+            end
+            curField = nextField
+            Mobs.LastEventName = "WindyBee(" .. curField .. ")"
+            Nav.TravelToField(curField, preemptPriority)
+            lastStepAt = clock()
         end
         lastPos = r2.Position
-        if h2 and h2.MaxHealth > 0 and (h2.Health / h2.MaxHealth) <= 0.18 then
-            Mobs.TryWaitForBabyLove(lastPos, 3.0, preemptPriority)
+        if IsMonsterImmune(m2) then
+            Nav.ReleaseHover()
+            Nav.WalkTo(lastPos, 1.5, 3.5, preemptPriority, curField, true)
+            lastStepAt = clock()
+            twait(0.10)
+        elseif useHover then
+            local nowT = clock()
+            local dt = nowT - lastStepAt
+            lastStepAt = nowT
+            local fCenter = Nav.GetFieldCenter(curField)
+            local groundY = fCenter and (fCenter.Y - 3.5) or (lastPos.Y - 6)
+            local hoverY = math.min(groundY + 32, math.max(groundY + 20, lastPos.Y + 14))
+            local hTarget = Mobs.ComputeBossHoverPos(lastPos, curField, 20, hoverY, nil)
+            Nav.HoverStep(hTarget, dt, 115)
+            twait(0.05)
+        else
+            Farm.FarmFieldTick(curField, preemptPriority)
         end
-        ang = ang + 0.45
-        Nav.KiteStep(lastPos, 22, ang, false)
-        Farm.SwingCollector()
-        twait(0.2)
     end
+    Nav.ReleaseHover()
+    CollectLootInRadius(lastPos, 42, 4.0, preemptPriority)
+    return true
+end
+
+-- Pure 0-damage zero-alloc perimeter 4-corner aerial hover for Mondo Chick (Mountain Top Field [29..127, -220..-110]):
+-- Never hovers directly above Mondo's jump hitbox; glides along outer perimeter between inset-12 corners keeping >= 36 studs horizontal separation!
+local MONDO_CX = { 41, 115, 115, 41 }
+local MONDO_CZ = { -208, -208, -122, -122 }
+
+function Mobs.ComputeMondoCornerHover(bossPos, curCornerIdx, groundY)
+    local y = (tonumber(groundY) or 174) + 24.0
+    local idx = tonumber(curCornerIdx) or 1
+    if idx < 1 or idx > 4 then idx = 1 end
+    if typeof(bossPos) ~= "Vector3" then
+        return Vector3.new(MONDO_CX[idx], y, MONDO_CZ[idx]), idx
+    end
+
+    local bx, bz = bossPos.X, bossPos.Z
+    local cdx = MONDO_CX[idx] - bx
+    local cdz = MONDO_CZ[idx] - bz
+    local curSq = cdx * cdx + cdz * cdz
+    -- Sweet-spot band [44..78] studs: clears 32-40x35 Mondo leap hitbox with zero contact AND keeps bees close for high DPS!
+    if curSq >= 1936 and curSq <= 6084 then
+        return Vector3.new(MONDO_CX[idx], y, MONDO_CZ[idx]), idx
+    end
+
+    -- Perimeter-only transition: pick adjacent corner closest to ideal safe DPS radius (always >= 44 studs away, never diagonal!)
+    local prevIdx = ((idx - 2) % 4) + 1
+    local nextIdx = (idx % 4) + 1
+    local pdx, pdz = MONDO_CX[prevIdx] - bx, MONDO_CZ[prevIdx] - bz
+    local ndx, ndz = MONDO_CX[nextIdx] - bx, MONDO_CZ[nextIdx] - bz
+    local pSq = pdx * pdx + pdz * pdz
+    local nSq = ndx * ndx + ndz * ndz
+    if curSq < 1936 then
+        -- Too close: pick further adjacent corner
+        if pSq >= nSq then
+            return Vector3.new(MONDO_CX[prevIdx], y, MONDO_CZ[prevIdx]), prevIdx
+        end
+        return Vector3.new(MONDO_CX[nextIdx], y, MONDO_CZ[nextIdx]), nextIdx
+    end
+    -- Too far (>78 studs): close in along perimeter to whichever adjacent corner stays >=44 studs safe & is closer!
+    local pSafe = pSq >= 1936
+    local nSafe = nSq >= 1936
+    if pSafe and (not nSafe or pSq <= nSq) then
+        return Vector3.new(MONDO_CX[prevIdx], y, MONDO_CZ[prevIdx]), prevIdx
+    elseif nSafe then
+        return Vector3.new(MONDO_CX[nextIdx], y, MONDO_CZ[nextIdx]), nextIdx
+    end
+    return Vector3.new(MONDO_CX[idx], y, MONDO_CZ[idx]), idx
+end
+
+-- Pure initial Mondo Chick entry corner picker: always picks the FURTHEST perimeter corner so TravelTo NEVER lands near Mondo!
+function Mobs.PickInitialMondoCorner(bossPos, groundY)
+    local y = (tonumber(groundY) or 174) + 24.0
+    if typeof(bossPos) ~= "Vector3" then
+        return Vector3.new(MONDO_CX[1], y, MONDO_CZ[1]), 1
+    end
+    local bestIdx = 1
+    local bestSq = -1
+    for i = 1, 4 do
+        local dx = MONDO_CX[i] - bossPos.X
+        local dz = MONDO_CZ[i] - bossPos.Z
+        local dSq = dx * dx + dz * dz
+        if dSq > bestSq then
+            bestSq = dSq
+            bestIdx = i
+        end
+    end
+    return Vector3.new(MONDO_CX[bestIdx], y, MONDO_CZ[bestIdx]), bestIdx
+end
+
+-- Pure Mondo Chick readiness gate (unit-testable!):
+-- Strictly skips Lv8 300K-HP Mondo Chick until hive has >= 30 bees AND (avgLv >= 8.0 OR Vicious Lv8+)!
+-- Prevents low-level 26-bee Lv5-7 hives from wasting 10-15m missing hits on Mondo Chick!
+function Mobs.IsMondoChickReady(bees, avgLv, viciousLv, mondoHp, mondoMaxHp)
+    local b = tonumber(bees) or 0
+    if b < 30 then return false, "bee_gate" end
+    local avg = tonumber(avgLv) or 0
+    local vLv = tonumber(viciousLv) or 0
+    if avg >= 8.0 or vLv >= 8 then
+        return true, "ready"
+    end
+    return false, "under_level"
+end
+
+-- Returns true when Mondo Chick is alive on Mountain Top Field and this hive should avoid Mountain Top until Mondo despawns/dies!
+function Mobs.IsMondoBlockingMountainTop()
+    local mon, mHrp, mHum = FindMonsterByPrefix("Mondo Chick")
+    if not mon or not mHrp then return false end
+    local bees, _, _, vicLv, _, _, avgLv = Cache.CountBeesAndStats()
+    local mHp = (mHum and mHum.Health) or 300000
+    local mMax = (mHum and mHum.MaxHealth) or 300000
+    local ready = Mobs.IsMondoChickReady(bees, avgLv, vicLv, mHp, mMax)
+    return not ready
+end
+
+-- 2. Mondo Chick (:00 + Mondo Blessing — 0-Damage Perimeter 4-Corner Aerial Hover, gated behind 30+ bees & Lv8+ / Vicious Lv8+!)
+function Mobs.RunMondoChick(preemptPriority)
+    if not Config.AutoMondoChick or not Nav.CanAccessField("Mountain Top Field") then return false end
+    if not Mobs.CanEngageCombat(25) then return false end
+    local mon, mHrp, mHum = FindMonsterByPrefix("Mondo Chick")
+    if not mon or not mHrp then return false end
+    local bees, _, _, vicLv, _, _, avgLv = Cache.CountBeesAndStats()
+    local mHp = (mHum and mHum.Health) or 300000
+    local mMax = (mHum and mHum.MaxHealth) or 300000
+    local ready = Mobs.IsMondoChickReady(bees, avgLv, vicLv, mHp, mMax)
+    if not ready then return false end
+    Mobs.LastEventName = "MondoChick"
+
+    local useHover = Config.BossHoverMode ~= false
+    local mtCenter = Nav.GetFieldCenter("Mountain Top Field")
+    local mtGroundY = mtCenter and (mtCenter.Y - 3.5) or 173.5
+    -- Enter Mountain Top ALREADY at the FURTHEST perimeter corner at Y=ground+24 (NEVER lands near Mondo Chick!)
+    local cornerTarget, cornerIdx = Mobs.PickInitialMondoCorner(mHrp.Position, mtGroundY)
+    local ok
+    if useHover then
+        ok = Nav.TravelTo(cornerTarget, 22, preemptPriority)
+    else
+        ok = Nav.TravelToField("Mountain Top Field", preemptPriority)
+    end
+    if not ok then return false end
+
+    local deadline = clock() + 300
+    local ang = 0
+    local lastPos = mHrp.Position
+    local lastStepAt = clock()
+    while BSS.IsRunning() and clock() < deadline do
+        BSS.TouchHeartbeat("P2_Mondo")
+        if BSS.HUD and type(BSS.HUD.Tick) == "function" then BSS.HUD.Tick() end
+        if RetreatToHiveIfLowHP(preemptPriority) then
+            Nav.ReleaseHover()
+            return false
+        end
+        local m2, r2 = FindMonsterByPrefix("Mondo Chick")
+        if not m2 or not r2 then
+            twait(0.25)
+            m2, r2 = FindMonsterByPrefix("Mondo Chick")
+            if not m2 or not r2 then
+                Nav.ReleaseHover()
+                CollectLootInRadius(lastPos, 56, 7.0, preemptPriority)
+                BSS.Stats.MobsKilled = BSS.Stats.MobsKilled + 1
+                return true
+            end
+        end
+        lastPos = r2.Position
+        if useHover then
+            local nowT = clock()
+            local dt = nowT - lastStepAt
+            lastStepAt = nowT
+            cornerTarget, cornerIdx = Mobs.ComputeMondoCornerHover(lastPos, cornerIdx, mtGroundY)
+            Nav.HoverStep(cornerTarget, dt, 150)
+            twait(0.05)
+        else
+            ang = ang + 0.45
+            Nav.KiteStep(lastPos, 22, ang, false)
+            Farm.SwingCollector()
+            twait(0.2)
+        end
+    end
+    Nav.ReleaseHover()
     return false
 end
 
@@ -4077,6 +4997,26 @@ local SPROUT_RARITY_SCORES = {
     Rare = 3,
 }
 
+-- Pure End-Blue Sprout ROI filter (unit-testable!):
+-- In Speedrun at 15+ bees, chase Rare+/Moon/Blue-field sprouts OR ANY safe Sprout when a Science/Spirit quest requires Sprout tokens!
+local BLUE_SPROUT_FIELDS = {
+    ["Pine Tree Forest"] = true,
+    ["Bamboo Field"] = true,
+    ["Blue Flower Field"] = true,
+}
+
+function Mobs.ShouldChaseSprout(fieldName, pri, isMoon, focusSpeedrun, bees, questNeedsSprouts)
+    if not fieldName then return false end
+    if questNeedsSprouts == true then return true end
+    if focusSpeedrun == false then return true end
+    local b = tonumber(bees) or 0
+    if b < 15 then return true end
+    if isMoon == true then return true end
+    if (tonumber(pri) or 1) >= 3 then return true end
+    if BLUE_SPROUT_FIELDS[fieldName] then return true end
+    return false
+end
+
 -- 3. Sprouts & Night Moon Sprouts
 function Mobs.FindActiveSprout()
     if not Config.AutoSprouts then return nil, nil end
@@ -4086,6 +5026,8 @@ function Mobs.FindActiveSprout()
     local kids = sf:GetChildren()
     local bestField = nil
     local bestPri = -1
+    local focusSr = Config.FocusBlueSpeedrun ~= false
+    local bees = Cache.GetBeeCount()
     for i = 1, #kids do
         local s = kids[i]
         local p = Nav.GetInstPosition(s)
@@ -4100,7 +5042,10 @@ function Mobs.FindActiveSprout()
                         pri = val
                     end
                 end
-                if (not isMoon or Config.AutoMoonSprouts) and pri > bestPri then
+                local qNeedSpr = BSS.Quests and BSS.Quests.QuestNeedsSprouts == true
+                if (not isMoon or Config.AutoMoonSprouts)
+                    and Mobs.ShouldChaseSprout(fn, pri, isMoon, focusSr, bees, qNeedSpr)
+                    and pri > bestPri then
                     bestPri = pri
                     bestField = fn
                 end
@@ -4269,15 +5214,24 @@ function Mobs.RunPuffshroom(preemptPriority)
     return true
 end
 
--- 5. Fireflies (Night Moon Charms), Wild Windy Bee, Public Meteor Showers
+-- Pure Firefly/Sparkle Quest Hunt Gate (unit-testable!):
+-- Skips random Fireflies in Speedrun UNLESS a Spirit/Science Bear quest explicitly requires Collect Tokens from Sparkles!
+function Mobs.ShouldHuntFireflies(focusSpeedrun, questNeedsSparkles)
+    if questNeedsSparkles == true then return true end
+    return focusSpeedrun == false
+end
+
+-- 5. Fireflies (Night Moon Charms + Quest Sparkles!), Wild Windy Bee, Public Meteor Showers
 function Mobs.RunWorldMiniEvents(preemptPriority)
-    -- In FocusBlueSpeedrun mode, skip low-ROI mini-event detours so character stays glued to Blue/Quest farming!
-    if Config.FocusBlueSpeedrun ~= false then return false end
+    local focusSr = Config.FocusBlueSpeedrun ~= false
+    local qSpark = BSS.Quests and BSS.Quests.QuestNeedsSparkles == true
+    local allowFireflies = Mobs.ShouldHuntFireflies(focusSr, qSpark)
+    if focusSr and not allowFireflies then return false end
     local ws = Svc.Workspace
     if not ws then return false end
 
-    -- Wild Windy Bee
-    if Config.AutoWindyBee then
+    -- Wild Windy Bee (handled by dedicated aerial RunWildWindy in Speedrun)
+    if not focusSr and Config.AutoWindyBee then
         local mon, hrp = FindMonsterByPrefix("Wild Windy Bee")
         if mon and hrp then
             local fn = Nav.FindFieldAtPosition(hrp.Position)
@@ -4290,8 +5244,9 @@ function Mobs.RunWorldMiniEvents(preemptPriority)
         end
     end
 
-    -- Night Fireflies (90s cooldown + bag < 75% guard so Fireflies never yank player out of active farming!)
-    if Config.AutoFireflies and (clock() - Mobs.LastFireflyAt) >= 90 and Farm.GetBagPct() < 0.75 and not Farm.ShouldConvert() then
+    -- Night Fireflies (90s cooldown, or 25s when chasing Quest Sparkles + bag < 75% guard!)
+    local ffCd = qSpark and 25 or 90
+    if allowFireflies and Config.AutoFireflies and (clock() - Mobs.LastFireflyAt) >= ffCd and Farm.GetBagPct() < 0.75 and not Farm.ShouldConvert() then
         local nb = ws:FindFirstChild("NPCBees")
         if nb then
             local kids = nb:GetChildren()
@@ -4311,8 +5266,8 @@ function Mobs.RunWorldMiniEvents(preemptPriority)
         end
     end
 
-    -- Public Meteor Shower
-    if Config.AutoMeteorShower then
+    -- Public Meteor Shower (skip in Speedrun)
+    if not focusSr and Config.AutoMeteorShower then
         local partF = ws:FindFirstChild("Particles")
         if partF then
             local kids = partF:GetChildren()
@@ -4409,98 +5364,244 @@ function Mobs.PickSafestKingBeetleCorner(myPos, bossPos, curIdx)
     return KB_CORNERS[bestIdx], bestIdx
 end
 
+-- Tight inner aerial perimeter corners inside KingBeetleCave (X[150..210], Z[162..216], Y=22.5):
+-- Stays strictly inside bee attack range (36..58 studs) & King Beetle walkable arena while >= 26 studs clear of its 16-stud radius!
+local KB_HOVER_CORNERS = {
+    Vector3.new(150, 22.5, 162),
+    Vector3.new(210, 22.5, 162),
+    Vector3.new(210, 22.5, 216),
+    Vector3.new(150, 22.5, 216),
+}
+
+local function PointToSegDistXZ(px, pz, ax, az, bx, bz)
+    local vx, vz = bx - ax, bz - az
+    local lenSq = vx * vx + vz * vz
+    if lenSq < 0.01 then
+        return math.sqrt((px - ax) ^ 2 + (pz - az) ^ 2)
+    end
+    local t = ((px - ax) * vx + (pz - az) * vz) / lenSq
+    if t < 0 then t = 0 elseif t > 1 then t = 1 end
+    local cx, cz = ax + t * vx, az + t * vz
+    return math.sqrt((px - cx) ^ 2 + (pz - cz) ^ 2)
+end
+
+function Mobs.PickSafestKingBeetleHoverCorner(myPos, bossPos, curIdx)
+    local idx = tonumber(curIdx) or 1
+    if idx < 1 or idx > 4 then idx = 1 end
+    local curC = KB_HOVER_CORNERS[idx]
+    local curBossD = math.sqrt((curC.X - bossPos.X) ^ 2 + (curC.Z - bossPos.Z) ^ 2)
+    local myBossD = math.sqrt((myPos.X - bossPos.X) ^ 2 + (myPos.Z - bossPos.Z) ^ 2)
+    local distToCur = math.sqrt((curC.X - myPos.X) ^ 2 + (curC.Z - myPos.Z) ^ 2)
+    -- 1. If actively gliding toward a safe destination corner, STAY LOCKED on it (zero 50ms ping-pong while escaping!)
+    if distToCur > 6 and curBossD >= 32 then
+        return curC, idx
+    end
+    -- 2. If parked at current corner and King Beetle is >= 36 studs away, hold corner so all bees deal continuous DPS!
+    if distToCur <= 6 and curBossD >= 36 and myBossD >= 36 then
+        return curC, idx
+    end
+    -- 3. ONLY advance to an adjacent perimeter corner (idx+1 or idx-1) so flight path NEVER cuts diagonally across King Beetle!
+    local adj1 = (idx % 4) + 1
+    local adj2 = ((idx - 2) % 4) + 1
+    local c1, c2 = KB_HOVER_CORNERS[adj1], KB_HOVER_CORNERS[adj2]
+    local s1 = PointToSegDistXZ(bossPos.X, bossPos.Z, myPos.X, myPos.Z, c1.X, c1.Z) * 2.0 + math.sqrt((c1.X - bossPos.X) ^ 2 + (c1.Z - bossPos.Z) ^ 2)
+    local s2 = PointToSegDistXZ(bossPos.X, bossPos.Z, myPos.X, myPos.Z, c2.X, c2.Z) * 2.0 + math.sqrt((c2.X - bossPos.X) ^ 2 + (c2.Z - bossPos.Z) ^ 2)
+    if s1 >= s2 then
+        return c1, adj1
+    end
+    return c2, adj2
+end
+
 function Mobs.IsKingBeetleReady(bees, maxLv, minLv, speedrun)
     local b = tonumber(bees) or 0
     if speedrun then
+        -- With BossHoverMode overhead hover (0 damage!), 22+ bees & Lv7+ bees melt King Beetle cleanly for Amulet/Extracts/Tickets/RJ!
+        if Config.BossHoverMode ~= false then
+            return b >= 22 and (tonumber(maxLv) or 0) >= 7
+        end
         return b >= 25 and (tonumber(minLv) or 0) >= 7
     end
     return b >= 18 and (tonumber(maxLv) or 0) >= 7
+end
+
+-- High-value boss readiness helpers (Tunnel Bear = Gifted Egg/Star Jelly/Extracts, Coconut Crab = Tropical Drinks/Star Jelly/Glitter, Commando = Tickets/Star Jelly/Mythic Egg!)
+function Mobs.IsTunnelBearReady(bees, maxLv, minLv, viciousLv, avgLv)
+    local b = tonumber(bees) or 0
+    local mx = tonumber(maxLv) or 0
+    local vl = tonumber(viciousLv) or 0
+    if avgLv ~= nil then
+        local avg = tonumber(avgLv) or 0
+        return b >= 25 and ((mx >= 8 and avg >= 7.8) or vl >= 8)
+    end
+    return b >= 25 and (mx >= 8 or vl >= 8)
+end
+
+function Mobs.IsCoconutCrabReady(bees, maxLv, minLv, viciousLv, avgLv)
+    local b = tonumber(bees) or 0
+    local mx = tonumber(maxLv) or 0
+    local effLv = tonumber(avgLv) or tonumber(minLv) or 0
+    local vl = tonumber(viciousLv) or 0
+    local minVic = tonumber(Config.CoconutCrabMinViciousLv) or 12
+    if b < 35 then return false end
+    if Config.BossHoverMode ~= false then
+        -- Overhead hover (0 damage, never resets Crab) lets 35+ bees kill Crab cleanly from Vicious Lv10 or Lv11+ hive!
+        return vl >= math.min(10, minVic) or mx >= 11 or (b >= 40 and effLv >= 10)
+    end
+    return vl >= minVic
+end
+
+function Mobs.IsCommandoReady(bees, maxLv, minLv, kills, speedrun, avgLv, viciousLv)
+    local b = tonumber(bees) or 0
+    local mx = tonumber(maxLv) or 0
+    local mn = tonumber(minLv) or 0
+    local effLv = tonumber(avgLv) or mn
+    local vl = tonumber(viciousLv) or 0
+    local k = tonumber(kills) or 0
+    local maxKills = tonumber(Config.CommandoMaxKills) or 50
+    if k >= maxKills then return false end
+    local reqLv = Mobs.GetCommandoChickLevel(k)
+    if speedrun then
+        -- Commando hides with BonusDefense=15 & 60% Dodge: in Speedrun ONLY spend time on >=3 kills once we melt it fast (Vicious Bee OR 30+ bees +2 Lv)!
+        if k < 3 then
+            return b >= 20 and effLv >= reqLv and mx >= (reqLv + 1)
+        end
+        return (b >= 22 and vl >= reqLv) or (b >= 30 and effLv >= (reqLv + 2) and mx >= (reqLv + 2))
+    end
+    if Config.BossHoverMode ~= false then
+        return b >= 20 and effLv >= reqLv and mx >= (reqLv + 1)
+    end
+    return (k < 3 and mx >= (reqLv - 1)) or (b >= 22 and effLv >= (reqLv - 1) and mx >= (reqLv + 1))
 end
 
 -- 6. Boss Runners (King Beetle, Tunnel Bear, Coconut Crab, Commando Chick, Ant Challenge)
 function Mobs.RunBossIfReady(preemptPriority, forceAntChallenge)
     if not Config.AutoBosses then return false end
     if not Mobs.CanEngageCombat(15) then return false end
-    local bees, maxLv, minLv, viciousLv = Cache.CountBeesAndStats()
+    local bees, maxLv, minLv, viciousLv, _, _, avgLv = Cache.CountBeesAndStats()
+    local useHover = Config.BossHoverMode ~= false
 
-    -- King Beetle (MonsterLevel=7 -> in FocusBlueSpeedrun require 25+ bees & minLv >= 7 for fast zero-retreat kills!)
+    -- King Beetle (MonsterLevel=7; live-verified KingBeetleCave Territory Y=[-0.1..25.9], floor=1.1, ceiling=26.87 -> aerial 4-corner hover Y=22.5!)
     local kbReady = Mobs.IsKingBeetleReady(bees, maxLv, minLv, Config.FocusBlueSpeedrun ~= false)
     if Config.AutoKingBeetle and kbReady and Mobs.IsSpawnerEligible("King Beetle Cave") then
         local sp = Cache.Spawners["King Beetle Cave"]
         if sp then
             Mobs.LastEventName = "KingBeetle"
             local arenaPos = Vector3.new(180, 4, 188)
-            local aggroPos = Vector3.new(182, 4, 218)
+            -- Enter airborne at Corner 1 [150, 22.5, 162] (84 studs clear of spawner [182, 12, 240], inside open cave & bee attack range!)
+            local aggroPos = useHover and Vector3.new(150, 18.5, 162) or Vector3.new(182, 4, 218)
             local ok = Nav.TravelTo(aggroPos, 18, nil)
             if ok then
-                -- Rapid 60ms spawn watch (never stand frozen while King Beetle spawns and lunges!)
                 local m0, r0 = nil, nil
                 local spEnd = clock() + Mobs.BossSpawnGraceSec
+                local spStepAt = clock()
                 while BSS.IsRunning() and clock() < spEnd do
+                    if useHover then
+                        local nowS = clock()
+                        Nav.HoverStep(Vector3.new(150, 22.5, 162), nowS - spStepAt, 115)
+                        spStepAt = nowS
+                    end
                     m0, r0 = FindMonsterByPrefix("King Beetle")
                     if m0 and r0 then break end
-                    twait(0.06)
+                    twait(0.05)
                 end
                 if not m0 or not r0 then
+                    Nav.ReleaseHover()
                     Mobs.SpawnerBackoffUntil["King Beetle Cave"] = clock() + 300
                     return false
                 end
-                local deadline = clock() + 95
+                local deadline = clock() + 140
                 local cornerIdx = 1
+                local lastStepAt = clock()
                 while BSS.IsRunning() and clock() < deadline do
                     BSS.TouchHeartbeat("P4_KingBeetle")
+                    if BSS.HUD and type(BSS.HUD.Tick) == "function" then BSS.HUD.Tick() end
                     if RetreatToHiveIfLowHP(nil) then
+                        Nav.ReleaseHover()
                         Mobs.SpawnerBackoffUntil["King Beetle Cave"] = clock() + 900
                         return false
                     end
-                    local m, r, h = FindMonsterByPrefix("King Beetle")
+                    local m, r = FindMonsterByPrefix("King Beetle")
                     if not m or not r then
                         twait(0.25)
                         m, r = FindMonsterByPrefix("King Beetle")
                         if not m or not r then
+                            Nav.ReleaseHover()
                             Cache.MarkDirty("MonsterTimes")
-                            CollectLootInRadius(arenaPos, 54, 5.5, nil)
+                            CollectLootInRadius(arenaPos, 54, 7.5, nil)
                             BSS.Stats.MobsKilled = BSS.Stats.MobsKilled + 1
                             return true
                         end
                     end
-                    if h and h.MaxHealth > 0 and (h.Health / h.MaxHealth) <= 0.2 then
-                        Mobs.TryWaitForBabyLove(r.Position, 2.5, nil)
-                    end
-                    local _, humK, hrpK = Nav.GetCharParts()
-                    if humK and hrpK then
-                        local kPos, nextIdx = Mobs.PickSafestKingBeetleCorner(hrpK.Position, r.Position, cornerIdx)
+                    if useHover then
+                        local nowT = clock()
+                        local dt = nowT - lastStepAt
+                        lastStepAt = nowT
+                        local _, _, hrpH = Nav.GetCharParts()
+                        local myP = hrpH and hrpH.Position or Vector3.new(150, 22.5, 162)
+                        local hCorner, nextIdx = Mobs.PickSafestKingBeetleHoverCorner(myP, r.Position, cornerIdx)
                         cornerIdx = nextIdx
-                        Nav.EnsureUpright()
-                        Nav.ApplySafeWalkSpeed()
-                        if (hrpK.Position - r.Position).Magnitude < 34 then
-                            humK.Jump = true
+                        Nav.HoverStep(hCorner, dt, 115)
+                        twait(0.05)
+                    else
+                        local _, humK, hrpK = Nav.GetCharParts()
+                        if humK and hrpK then
+                            local kPos, nextIdx = Mobs.PickSafestKingBeetleCorner(hrpK.Position, r.Position, cornerIdx)
+                            cornerIdx = nextIdx
+                            Nav.EnsureUpright()
+                            Nav.ApplySafeWalkSpeed()
+                            if (hrpK.Position - r.Position).Magnitude < 34 then
+                                humK.Jump = true
+                            end
+                            humK:MoveTo(kPos)
                         end
-                        humK:MoveTo(kPos)
+                        twait(0.10)
                     end
-                    twait(0.10)
                 end
+                Nav.ReleaseHover()
                 Mobs.SpawnerBackoffUntil["King Beetle Cave"] = clock() + 900
                 return false
             end
         end
     end
 
-    -- Tunnel Bear (MonsterLevel=9 -> require >= 20 bees & Lv 8+; TunnelBearTunnel floor Y=7, runs along +X axis X=323..1013!)
-    if Config.AutoTunnelBear and bees >= 20 and maxLv >= 8 and Mobs.IsSpawnerEligible("TunnelBear") then
+    -- Tunnel Bear (MonsterLevel=9; live-verified TunnelBearTunnel floor=3.3, ceiling=29.1, Territory Y=[2.3..33.7] -> aerial hover Y=25.0 = 0 damage!)
+    if Config.AutoTunnelBear and Mobs.IsTunnelBearReady(bees, maxLv, minLv, viciousLv, avgLv) and Mobs.IsSpawnerEligible("TunnelBear") then
         local sp = Cache.Spawners["TunnelBear"]
         if sp then
             Mobs.LastEventName = "TunnelBear"
-            local entryPos = Vector3.new(355, 7, -47)
+            -- In hover mode, enter tunnel airborne at Y=25 (21+4) -> zero 1-shot risk on spawn!
+            local entryPos = useHover and Vector3.new(365, 21, -47) or Vector3.new(355, 7, -47)
             local ok = Nav.TravelTo(entryPos, 18, preemptPriority)
             if ok then
-                local m0, r0 = Mobs.WaitForBossAppear("Tunnel Bear", "TunnelBear", Mobs.BossSpawnGraceSec, false, preemptPriority)
-                if not m0 or not r0 then return false end
-                local deadline = clock() + 65
+                local m0, r0 = nil, nil
+                if useHover then
+                    local spEndT = clock() + Mobs.BossSpawnGraceSec
+                    local spStepT = clock()
+                    local waitPosT = Vector3.new(365, 25.0, -47)
+                    while BSS.IsRunning() and clock() < spEndT do
+                        local nowT0 = clock()
+                        Nav.HoverStep(waitPosT, nowT0 - spStepT, 115)
+                        spStepT = nowT0
+                        m0, r0 = FindMonsterByPrefix("Tunnel Bear")
+                        if m0 and r0 then break end
+                        twait(0.05)
+                    end
+                else
+                    m0, r0 = Mobs.WaitForBossAppear("Tunnel Bear", "TunnelBear", Mobs.BossSpawnGraceSec, false, preemptPriority)
+                end
+                if not m0 or not r0 then
+                    Nav.ReleaseHover()
+                    Mobs.SpawnerBackoffUntil["TunnelBear"] = clock() + 300
+                    return false
+                end
+                local deadline = clock() + 135
                 local lastBossPos = r0.Position
+                local lastStepAt = clock()
                 while BSS.IsRunning() and clock() < deadline do
                     BSS.TouchHeartbeat("P4_TunnelBear")
+                    if BSS.HUD and type(BSS.HUD.Tick) == "function" then BSS.HUD.Tick() end
                     if RetreatToHiveIfLowHP(preemptPriority) then
+                        Nav.ReleaseHover()
                         Mobs.SpawnerBackoffUntil["TunnelBear"] = clock() + 900
                         return false
                     end
@@ -4509,101 +5610,152 @@ function Mobs.RunBossIfReady(preemptPriority, forceAntChallenge)
                         twait(0.25)
                         m, r = FindMonsterByPrefix("Tunnel Bear")
                         if not m or not r then
+                            Nav.ReleaseHover()
                             Cache.MarkDirty("MonsterTimes")
-                            CollectLootInRadius(lastBossPos, 42, 5.0, preemptPriority)
+                            CollectLootInRadius(Vector3.new(lastBossPos.X, 7, -47), 52, 7.5, preemptPriority)
                             BSS.Stats.MobsKilled = BSS.Stats.MobsKilled + 1
                             return true
                         end
                     end
                     lastBossPos = r.Position
-                    if h and h.MaxHealth > 0 and (h.Health / h.MaxHealth) <= 0.2 then
-                        Mobs.TryWaitForBabyLove(r.Position, 2.5, preemptPriority)
+                    if useHover then
+                        local nowT = clock()
+                        local dt = nowT - lastStepAt
+                        lastStepAt = nowT
+                        -- Glide smoothly ahead of Tunnel Bear at Y=25.0 (21.7 above floor 3.3, 4.1 below ceiling 29.1, inside Territory [2.3..33.7]!)
+                        local nextX = math.min(990, math.max(350, r.Position.X + 28))
+                        Nav.HoverStep(Vector3.new(nextX, 25.0, -47), dt, 115)
+                        twait(0.05)
+                    else
+                        if h and h.MaxHealth > 0 and (h.Health / h.MaxHealth) <= 0.2 then
+                            Mobs.TryWaitForBabyLove(r.Position, 2.5, preemptPriority)
+                        end
+                        -- Back-walk down TunnelBearTunnel along +X axis (X=323..1013, Z=-47, Y=7) keeping 22 studs separation
+                        local nextX = math.min(990, r.Position.X + 22)
+                        local kitePos = Vector3.new(nextX, 7, -47)
+                        Nav.WalkTo(kitePos, 0.8, 3.0, preemptPriority, nil)
+                        twait(0.10)
                     end
-                    -- Back-walk down TunnelBearTunnel along +X axis (X=323..1013, Z=-47, Y=7) keeping 22 studs separation
-                    local nextX = math.min(990, r.Position.X + 22)
-                    local kitePos = Vector3.new(nextX, 7, -47)
-                    Nav.WalkTo(kitePos, 0.8, 3.0, preemptPriority, nil)
-                    twait(0.10)
                 end
+                Nav.ReleaseHover()
                 Mobs.SpawnerBackoffUntil["TunnelBear"] = clock() + 900
                 return false
             end
         end
     end
 
-    -- Coconut Crab (>= 35 bees & Vicious Lv >= 12)
-    local minVic = tonumber(Config.CoconutCrabMinViciousLv) or 12
-    if Config.AutoCoconutCrab and bees >= 35 and viciousLv >= minVic and Mobs.IsSpawnerEligible("CoconutCrab") then
+    -- Coconut Crab (High-Value Tropical Drinks/Star Jelly/Glitter/Extracts — Aerial Overhead Hover inside CoconutTerritoryDespawn [63.4..117.0]!)
+    if Config.AutoCoconutCrab and Mobs.IsCoconutCrabReady(bees, maxLv, minLv, viciousLv, avgLv) and Mobs.IsSpawnerEligible("CoconutCrab") then
         Mobs.LastEventName = "CoconutCrab"
-        local ok = Nav.TravelToField("Coconut Field", preemptPriority)
+        local center = Nav.GetFieldCenter("Coconut Field")
+        -- Enter Coconut Field ALREADY airborne at Y~93 (well inside CoconutTerritory Y=[63.4..116.9]!)
+        local ok = Nav.TravelToField("Coconut Field", preemptPriority, useHover and 17 or nil)
         if ok then
-            local m0, r0 = Mobs.WaitForBossAppear("Coconut Crab", "CoconutCrab", Mobs.BossSpawnGraceSec, false, preemptPriority)
-            if not m0 or not r0 then return false end
-            local center = Nav.GetFieldCenter("Coconut Field")
-            local deadline = clock() + 240
+            local m0, r0 = nil, nil
+            if useHover and center then
+                local spEndC = clock() + Mobs.BossSpawnGraceSec
+                local spStepC = clock()
+                local waitPosC = Vector3.new(center.X, center.Y + 20.5, center.Z)
+                while BSS.IsRunning() and clock() < spEndC do
+                    local nowC = clock()
+                    Nav.HoverStep(waitPosC, nowC - spStepC, 115)
+                    spStepC = nowC
+                    m0, r0 = FindMonsterByPrefix("Coconut Crab")
+                    if m0 and r0 then break end
+                    twait(0.05)
+                end
+            else
+                m0, r0 = Mobs.WaitForBossAppear("Coconut Crab", "CoconutCrab", Mobs.BossSpawnGraceSec, false, preemptPriority)
+            end
+            if not m0 or not r0 then
+                Nav.ReleaseHover()
+                Mobs.SpawnerBackoffUntil["CoconutCrab"] = clock() + 300
+                return false
+            end
+            local deadline = clock() + 420
             local ang = 0
+            local lastStepAt = clock()
+            local crabHoverH = 24.0
+            local lastCrabHp = -1
+            local lastCrabDropAt = clock()
             while BSS.IsRunning() and clock() < deadline do
                 BSS.TouchHeartbeat("P4_CocoCrab")
+                if BSS.HUD and type(BSS.HUD.Tick) == "function" then BSS.HUD.Tick() end
                 if RetreatToHiveIfLowHP(preemptPriority) then
+                    Nav.ReleaseHover()
                     Mobs.SpawnerBackoffUntil["CoconutCrab"] = clock() + 900
                     return false
                 end
                 local m, r, h = FindMonsterByPrefix("Coconut Crab")
                 if not m or not r then
                     twait(0.25)
-                    m, r = FindMonsterByPrefix("Coconut Crab")
+                    m, r, h = FindMonsterByPrefix("Coconut Crab")
                     if not m or not r then
+                        Nav.ReleaseHover()
                         Cache.MarkDirty("MonsterTimes")
-                        if center then CollectLootInRadius(center, 55, 6.5, preemptPriority) end
+                        if center then CollectLootInRadius(center, 60, 8.0, preemptPriority) end
                         BSS.Stats.MobsKilled = BSS.Stats.MobsKilled + 1
                         return true
                     end
                 end
-                if h and h.MaxHealth > 0 and (h.Health / h.MaxHealth) <= 0.12 then
-                    Mobs.TryWaitForBabyLove(r.Position, 3.0, preemptPriority)
-                end
-                -- Dodge falling coconut target decals (WarningDisk within 13 studs)
-                local dodged = TryDodgeWarningDisk(center, nil, 13, "Coconut Field")
-                if not dodged then
-                    ang = ang + 0.42
-                    if center then
-                        Nav.KiteStep(center, 26, ang, true)
+                if useHover then
+                    local nowT = clock()
+                    local dt = nowT - lastStepAt
+                    lastStepAt = nowT
+                    if h and h.Health > 0 then
+                        if lastCrabHp < 0 or h.Health < lastCrabHp then
+                            lastCrabHp = h.Health
+                            lastCrabDropAt = nowT
+                        elseif (nowT - lastCrabDropAt) >= 8.0 and crabHoverH > 15.0 then
+                            crabHoverH = math.max(15.0, crabHoverH - 3.0)
+                            lastCrabDropAt = nowT
+                        end
                     end
+                    local disks = CollectNearbyWarningDisks(r.Position, 52)
+                    -- Live-verified CoconutTerritoryDespawn Y=[63.4..117.0], fieldY=69.0 -> adaptive hover +24..15: clears claws & ALL falling coconuts, NEVER resets Crab!
+                    local hTarget = Mobs.ComputeBossHoverPos(r.Position, "Coconut Field", crabHoverH, nil, disks)
+                    Nav.HoverStep(hTarget, dt, 115)
+                    twait(0.05)
+                else
+                    local dodged = TryDodgeWarningDisk(center, nil, 13, "Coconut Field")
+                    if not dodged then
+                        ang = ang + 0.42
+                        if center then
+                            Nav.KiteStep(center, 26, ang, true)
+                        end
+                    end
+                    twait(0.2)
                 end
-                twait(0.2)
             end
+            Nav.ReleaseHover()
             Mobs.SpawnerBackoffUntil["CoconutCrab"] = clock() + 900
             return false
         end
     end
 
-    -- Commando Chick (up to 50 kills Mythic Egg; cave floor LootPos [516, 46, 161], NOT sp.pos Y=91!)
+    -- Commando Chick (High-value Tickets/Magic Beans/Star Jelly/Gold Egg/Star Treat/Mythic Egg @ 50 kills -> overhead hover Y=68.0!)
     if Config.AutoCommandoChick and bees >= 15 and (clock() - Mobs.CommandoSkippedAt) > 1800 and Mobs.IsSpawnerEligible("Commando Chick") then
         local st = Cache.GetStats(false)
         local killsTbl = st and ((type(st.Totals) == "table" and type(st.Totals.Kills) == "table" and st.Totals.Kills) or (type(st.MonsterKills) == "table" and st.MonsterKills)) or nil
         local kills = (killsTbl and tonumber(killsTbl["Commando Chick"])) or 0
-        local maxKills = tonumber(Config.CommandoMaxKills) or 50
-        local reqLv = Mobs.GetCommandoChickLevel(kills)
         local sp = Cache.Spawners["Commando Chick"]
-        -- For Lv6+ Commando Chick (kills >= 3), require whole hive ready; in FocusBlueSpeedrun wait for 25+ bees!
-        local commandoReady
-        if Config.FocusBlueSpeedrun ~= false then
-            commandoReady = (bees >= 25 and minLv >= reqLv)
-        else
-            commandoReady = (kills < 3 and maxLv >= (reqLv - 1)) or (bees >= 22 and minLv >= (reqLv - 1) and maxLv >= (reqLv + 1))
-        end
-        if sp and kills < maxKills and commandoReady then
+        local commandoReady = Mobs.IsCommandoReady(bees, maxLv, minLv, kills, Config.FocusBlueSpeedrun ~= false, avgLv, viciousLv)
+        if sp and commandoReady then
             Mobs.LastEventName = "CommandoChick"
             local arenaPos = GetSpawnerArenaPos(sp, Vector3.new(516, 48, 161))
             local ok = Nav.TravelTo(arenaPos, 16, preemptPriority)
             if ok then
                 local m0, r0 = Mobs.WaitForBossAppear("Commando Chick", "Commando Chick", Mobs.BossSpawnGraceSec, true, preemptPriority)
                 if not m0 or not r0 then return false end
-                local deadline = clock() + 65
+                local deadline = clock() + 180
                 local ang = 0
+                local lastStepAt = clock()
+                local lastCcPos = r0.Position
                 while BSS.IsRunning() and clock() < deadline do
                     BSS.TouchHeartbeat("P4_Commando")
+                    if BSS.HUD and type(BSS.HUD.Tick) == "function" then BSS.HUD.Tick() end
                     if RetreatToHiveIfLowHP(preemptPriority) then
+                        Nav.ReleaseHover()
                         Mobs.CommandoSkippedAt = clock()
                         Mobs.SpawnerBackoffUntil["Commando Chick"] = clock() + 900
                         return false
@@ -4613,25 +5765,42 @@ function Mobs.RunBossIfReady(preemptPriority, forceAntChallenge)
                         twait(0.25)
                         m, r = FindMonsterByPrefix("Commando Chick")
                         if not m or not r then
+                            Nav.ReleaseHover()
                             Cache.MarkDirty("MonsterTimes")
-                            CollectLootInRadius(arenaPos, 36, 4.5, preemptPriority)
+                            CollectLootInRadius(lastCcPos, 54, 5.0, preemptPriority)
+                            CollectLootInRadius(arenaPos, 54, 4.0, preemptPriority)
                             BSS.Stats.MobsKilled = BSS.Stats.MobsKilled + 1
                             return true
                         end
                     end
-                    -- If chick barely takes damage after 18s (level too high), defer 30m
-                    if h and h.MaxHealth > 0 and (deadline - clock()) < 47 and (h.Health / h.MaxHealth) > 0.92 then
+                    lastCcPos = r.Position
+                    if h and h.MaxHealth > 0 and (deadline - clock()) < 150 and (h.Health / h.MaxHealth) > 0.94 then
+                        Nav.ReleaseHover()
                         Mobs.CommandoSkippedAt = clock()
                         return false
                     end
-                    -- Actively dodge Commando Chick grenade WarningDisk circles inside cave floor!
-                    local dodged = TryDodgeWarningDisk(arenaPos, 20, 15, nil)
-                    if not dodged then
-                        ang = ang + 0.55
-                        Nav.KiteStep(arenaPos, 14, ang, false)
+                    if useHover then
+                        local nowT = clock()
+                        local dt = nowT - lastStepAt
+                        lastStepAt = nowT
+                        local disksC = CollectNearbyWarningDisks(r.Position, 38, true)
+                        -- Live-verified CommandoChickTerrain X=[474.8..594.8], Z=[97.9..233.6], floor=43.5, ceiling=105.7
+                        -- Hover Y=59.5 (+12.5 above Commando Y=47) across full cave X[486..568], Z[114..208] + Grenade dodge!
+                        local hTargetC = Mobs.ComputeBossHoverPos(r.Position, nil, 16.0, 59.5, disksC)
+                        local cx = math.max(486, math.min(568, hTargetC.X))
+                        local cz = math.max(114, math.min(208, hTargetC.Z))
+                        Nav.HoverStep(Vector3.new(cx, 59.5, cz), dt, 115)
+                        twait(0.05)
+                    else
+                        local dodged = TryDodgeWarningDisk(arenaPos, 20, 15, nil)
+                        if not dodged then
+                            ang = ang + 0.55
+                            Nav.KiteStep(arenaPos, 14, ang, false)
+                        end
+                        twait(0.16)
                     end
-                    twait(0.16)
                 end
+                Nav.ReleaseHover()
                 Mobs.CommandoSkippedAt = clock()
                 Mobs.SpawnerBackoffUntil["Commando Chick"] = clock() + 900
                 return false
@@ -4639,10 +5808,12 @@ function Mobs.RunBossIfReady(preemptPriority, forceAntChallenge)
         end
     end
 
-    -- Ant Challenge Runner (in FocusBlueSpeedrun: ONLY when quest demands it, no Ant Amulet yet, or >=30 bees for Gold/Supreme!)
+    -- Ant Challenge Runner (in FocusBlueSpeedrun: ONLY when quest demands it, no Ant Amulet yet, or >=30 bees without Supreme Ant Amulet!)
     local stAnt = Cache.GetStats(false)
-    local hasAntAm = stAnt and type(stAnt.Amulets) == "table" and stAnt.Amulets.Ant ~= nil
-    local antWanted = forceAntChallenge or (Config.FocusBlueSpeedrun == false) or (not hasAntAm) or (bees >= 30)
+    local antAm = stAnt and type(stAnt.Amulets) == "table" and stAnt.Amulets.Ant or nil
+    local hasAntAm = antAm ~= nil
+    local hasSupremeAnt = type(antAm) == "table" and tostring(antAm.Type or "") == "Supreme Ant Amulet"
+    local antWanted = forceAntChallenge or (Config.FocusBlueSpeedrun == false) or (not hasAntAm) or (bees >= 30 and not hasSupremeAnt)
     if Config.AutoAntChallenge and bees >= 20 and antWanted and (forceAntChallenge or (clock() - Mobs.LastAntRunAt) > 3600) then
         if Cache.GetEggCount("AntPass") > 0 then
             local toy = Cache.Toys["Ant Challenge"]
@@ -4788,6 +5959,27 @@ function Mobs.ComputeMonsterKitePos(myPos, mobPos, fieldName, desiredDist, orbit
     return clamped, sign
 end
 
+-- Pure field-mob aerial hover position calculator (unit-testable!):
+-- Werewolf roams Cactus + Pumpkin + Pine Tree + WerewolfCave (X[-368..-126], Z[-242..-70]) -> hover at groundY+14.5
+-- without trapping inside Cactus Field so Werewolf NEVER resets or escapes tracking!
+function Mobs.ComputeFieldMobHoverPos(mobPos, monsterName, fieldName, groundY)
+    local g = tonumber(groundY) or (mobPos.Y - 3)
+    if monsterName == "Werewolf" then
+        local hY = g + 14.5
+        local cx = math.max(-368, math.min(-126, mobPos.X))
+        local cz = math.max(-242, math.min(-70, mobPos.Z))
+        return Vector3.new(cx, hY, cz)
+    end
+    -- Mantis leaps up to ~18-19 studs vertically -> +21.5 clears Mantis/Scorpion/Spider leaps 100% while bees keep full DPS!
+    local hY = g + 21.5
+    local cand = Vector3.new(mobPos.X, hY, mobPos.Z)
+    if fieldName then
+        local cl = Nav.ClampToField(cand, fieldName, 6)
+        return Vector3.new(cl.X, hY, cl.Z)
+    end
+    return cand
+end
+
 local function FindLiveFieldMonster(monsterPrefix, fieldName)
     local ws = Svc.Workspace
     local mf = ws and ws:FindFirstChild("Monsters")
@@ -4795,13 +5987,15 @@ local function FindLiveFieldMonster(monsterPrefix, fieldName)
     local lp = BSS.LP
     local kids = mf:GetChildren()
     local plen = #monsterPrefix
+    -- Werewolf's territory spans WerewolfCave (-129,76,-146) + Cactus + Pumpkin + Pine Tree: NEVER drop tracking at Cactus border!
+    local effField = (monsterPrefix == "Werewolf") and nil or fieldName
     for i = 1, #kids do
         local m = kids[i]
         if string.sub(m.Name, 1, plen) == monsterPrefix then
             local hum = m:FindFirstChildOfClass("Humanoid")
             local hrp = m:FindFirstChild("HumanoidRootPart") or m:FindFirstChildWhichIsA("BasePart")
             if hrp and (not hum or hum.Health > 0) then
-                if not BSS.IsMonsterTargetingOther(m) and (fieldName == nil or Nav.IsPointInField(hrp.Position, fieldName, -14)) then
+                if not BSS.IsMonsterTargetingOther(m) and (effField == nil or Nav.IsPointInField(hrp.Position, effField, -14)) then
                     return m, hrp, hum
                 end
             end
@@ -4820,29 +6014,66 @@ function Mobs.RunFieldMobLoop(preemptPriority)
     local now = clock()
     local qMon = BSS.Quests and BSS.Quests.QuestNeedsMonsterType or nil
     local qMonSet = BSS.Quests and BSS.Quests.QuestMonsterSet or nil
+    local qMonPrio = BSS.Quests and BSS.Quests.QuestMonsterPriority or nil
     local hasQuestMon = qMon ~= nil or (type(qMonSet) == "table" and next(qMonSet) ~= nil)
-    -- In FocusBlueSpeedrun: ONLY fight quest-required mobs (90s cadence), SKIP generic Ladybug/Rhino/Mantis grinding!
-    local canQuestPass = hasQuestMon and (now - Mobs.LastMobLoopAt) >= (speedrun and 90 or 30)
+    local topQuestPrio = 0
+    if type(qMonPrio) == "table" then
+        for _, v in pairs(qMonPrio) do
+            if type(v) == "number" and v > topQuestPrio then
+                topQuestPrio = v
+            end
+        end
+    end
+    -- In FocusBlueSpeedrun: ONLY fight quest-required mobs (45s brisk cadence for Tier-S finisher, 90s normal), SKIP generic grinding!
+    local questCadence = speedrun and (topQuestPrio >= 2.8 and 45 or 90) or 30
+    local canQuestPass = hasQuestMon and (now - Mobs.LastMobLoopAt) >= questCadence
     local canGenericPass = (not speedrun) and ((now - Mobs.LastGenericMobAt) >= 150)
     if not canQuestPass and not canGenericPass then return false end
 
     local bees, maxLv = Cache.CountBeesAndStats()
     if bees < 3 and not canQuestPass then return false end
 
-    for pass = 1, 2 do
-        if pass == 1 and not canQuestPass then
-            -- skip Pass 1 until quest cadence
-        elseif pass == 2 and (not canGenericPass or bees < 3) then
-            break
-        else
-            for i = 1, #FIELD_MOB_SPAWNERS do
-                local item = FIELD_MOB_SPAWNERS[i]
-                local isQuestMon = (qMon ~= nil and item.monster == qMon) or (type(qMonSet) == "table" and qMonSet[item.monster] == true)
-                local levelOk = pass == 1 or maxLv >= (item.minLv or 1)
-                local matchPass = (pass == 1 and isQuestMon) or (pass == 2 and bees >= 3 and levelOk)
-                if matchPass and bees >= item.gate and Mobs.IsSpawnerEligible(item.spawner) then
-                    local sp = Cache.Spawners[item.spawner]
-                    if sp and Nav.CanAccessField(item.field) then
+    -- Pick highest-priority ready quest spawner FIRST (e.g. Scorpion finishing Science Bear + overlapping Panda Bear!)
+    local chosenItem = nil
+    local chosenPass = 0
+    if canQuestPass then
+        local bestPrio = -1
+        for i = 1, #FIELD_MOB_SPAWNERS do
+            local item = FIELD_MOB_SPAWNERS[i]
+            local isQuestMon = (qMon ~= nil and item.monster == qMon) or (type(qMonSet) == "table" and qMonSet[item.monster] == true)
+            if isQuestMon and bees >= item.gate and Mobs.IsSpawnerEligible(item.spawner) then
+                local sp = Cache.Spawners[item.spawner]
+                if sp and Nav.CanAccessField(item.field) then
+                    local pr = (type(qMonPrio) == "table" and tonumber(qMonPrio[item.monster])) or 1.0
+                    if pr > bestPrio then
+                        bestPrio = pr
+                        chosenItem = item
+                        chosenPass = 1
+                    end
+                end
+            end
+        end
+    end
+    if not chosenItem and canGenericPass and bees >= 3 then
+        for i = 1, #FIELD_MOB_SPAWNERS do
+            local item = FIELD_MOB_SPAWNERS[i]
+            if bees >= item.gate and maxLv >= (item.minLv or 1) and Mobs.IsSpawnerEligible(item.spawner) then
+                local sp = Cache.Spawners[item.spawner]
+                if sp and Nav.CanAccessField(item.field) then
+                    chosenItem = item
+                    chosenPass = 2
+                    break
+                end
+            end
+        end
+    end
+    if not chosenItem then return false end
+
+    do
+        local item = chosenItem
+        local pass = chosenPass
+        local sp = Cache.Spawners[item.spawner]
+        if sp and Nav.CanAccessField(item.field) then
                         Mobs.LastMobLoopAt = now
                         if pass == 2 then Mobs.LastGenericMobAt = now end
                         Mobs.LastEventName = "Mob(" .. item.spawner .. ")"
@@ -4883,10 +6114,14 @@ function Mobs.RunFieldMobLoop(preemptPriority)
                             local lastHpDropAt = fightStart
                             local killed = false
                             local wantDist = (item.monster == "Werewolf") and 28 or ((item.monster == "Mantis" or item.monster == "Scorpion" or item.monster == "Spider") and 26 or 17)
+                            local useMobHover = (Config.BossHoverMode ~= false) and (item.monster == "Mantis" or item.monster == "Scorpion" or item.monster == "Spider" or item.monster == "Werewolf")
+                            local mobGroundY = arenaCenter.Y - 3.5
+                            local mobLastStepAt = clock()
 
                             while BSS.IsRunning() and clock() < waitEnd do
                                 BSS.TouchHeartbeat("P4_FieldMob")
                                 if RetreatToHiveIfLowHP(nil) then
+                                    Nav.ReleaseHover()
                                     Mobs.SpawnerBackoffUntil[item.spawner] = clock() + 300
                                     return false
                                 end
@@ -4912,17 +6147,29 @@ function Mobs.RunFieldMobLoop(preemptPriority)
                                             lastHpDropAt = nowT
                                         end
                                     end
-                                    -- Monster-locked perpendicular kiting around live monster (bees stay locked, mob misses!)
-                                    local kPos, newSign = Mobs.ComputeMonsterKitePos(hrpM.Position, mHrp.Position, item.field, wantDist, orbitSign)
-                                    orbitSign = newSign
-                                    Nav.EnsureUpright()
-                                    Nav.ApplySafeWalkSpeed()
-                                    local distMob = (hrpM.Position - mHrp.Position).Magnitude
-                                    if distMob < (wantDist + 5) then
-                                        humM.Jump = true
+                                    if useMobHover then
+                                        -- 0-damage anti-reset aerial hover (Werewolf tracks seamlessly across Cactus/Pumpkin/Pine at Y+14.5!)
+                                        local dtM = nowT - mobLastStepAt
+                                        mobLastStepAt = nowT
+                                        local hTargetM = Mobs.ComputeFieldMobHoverPos(mHrp.Position, item.monster, item.field, mobGroundY)
+                                        Nav.HoverStep(hTargetM, dtM, 135)
+                                    else
+                                        -- Monster-locked perpendicular kiting around live monster (bees stay locked, mob misses!)
+                                        local kPos, newSign = Mobs.ComputeMonsterKitePos(hrpM.Position, mHrp.Position, item.field, wantDist, orbitSign)
+                                        orbitSign = newSign
+                                        Nav.EnsureUpright()
+                                        Nav.ApplySafeWalkSpeed()
+                                        local distMob = (hrpM.Position - mHrp.Position).Magnitude
+                                        if distMob < (wantDist + 5) then
+                                            humM.Jump = true
+                                        end
+                                        humM:MoveTo(kPos)
                                     end
-                                    humM:MoveTo(kPos)
                                 else
+                                    if useMobHover then
+                                        Nav.ReleaseHover()
+                                        mobLastStepAt = nowT
+                                    end
                                     if sawMob then
                                         -- Monster just disappeared: re-check MonsterTimes after 0.3s to confirm kill!
                                         twait(0.30)
@@ -4950,8 +6197,9 @@ function Mobs.RunFieldMobLoop(preemptPriority)
                                 if sawMob and (nowT - lastHpDropAt) >= 16.0 then
                                     break
                                 end
-                                twait(0.14)
+                                twait(useMobHover and sawMob and 0.05 or 0.14)
                             end
+                            Nav.ReleaseHover()
 
                             if not killed then
                                 Cache.MarkDirty("MonsterTimes")
@@ -4969,9 +6217,6 @@ function Mobs.RunFieldMobLoop(preemptPriority)
                             return false
                         end
                     end
-                end
-            end
-        end
     end
     return false
 end
@@ -5074,6 +6319,7 @@ end
 -- Priority check helper used by Arbiter P2
 function Mobs.RunTopWorldEvent(preemptPriority)
     if Mobs.RunVicious(preemptPriority) then return true end
+    if Mobs.RunWildWindy(preemptPriority) then return true end
     if Mobs.RunMondoChick(preemptPriority) then return true end
     if Mobs.RunSprout(preemptPriority) then return true end
     if Mobs.RunPuffshroom(preemptPriority) then return true end
@@ -5108,6 +6354,7 @@ local twait = task.wait
 
 local Quests = {
     LastTalkAt = -1e9,
+    LastTotalsSyncAt = -1e9,
     LastBadgeAt = -1e9,
     LastToyAt = -1e9,
     LastPlanterAt = -1e9,
@@ -5123,39 +6370,59 @@ local Quests = {
     AcceptRetryAt = {},
     ActiveSpecialHints = {},
     ActiveQuestCount = 0,
+    ActivePlanterCount = 0,
     CurrentFieldScore = 0,
     QuestNeedsWindShrine = nil,
+    QuestNeedsWindShrines = {},
     QuestNeedsCraft = nil,
+    QuestNeedsCraftAmount = 1,
     QuestNeedsBeeLevel = 0,
     QuestNeedsNectar = nil,
     QuestNeedsAntChallenge = false,
+    QuestNeedsMemoryMatch = false,
     QuestNeedsGooField = nil,
+    QuestNeedsGooColor = nil,
     QuestNeedsPuffshrooms = false,
     QuestNeedsShareBeans = false,
     QuestNeedsEquipBeequip = false,
     QuestNeedsFeedItem = nil,
+    QuestNeedsUseActiveItem = nil,
     QuestNeedsRoyalJelly = false,
     QuestNeedsMonsterType = nil,
     QuestNeedsToy = nil,
+    QuestNeedsToys = {},
+    QuestNeedsNPCPool = nil,
     QuestNeedsFlames = false,
+    QuestNeedsSprouts = false,
+    QuestNeedsSparkles = false,
+    QuestNeedsLeaves = false,
+    QuestNeedsWildWindy = false,
+    QuestNeededTokenTags = {},
+    QuestNeedsPlanterTokens = false,
+    QuestNeedsPlanterFields = {},
+    LastQuestActiveItemAt = -1e9,
     QuestMonsterSet = {},
+    QuestMonsterPriority = {},
+    QuestFocusName = "",
+    QuestFocusPct = 0,
     ShareBeanWaitSince = 0,
     PlanterBonusCount = {},
+    PlanterBonusLastAt = {},
 }
 BSS.Quests = Quests
 
 -- Mandatory questlines + priority weight (verified live RepeatQuests pool names: "Brown Bear 2"!)
 local QUEST_NPCS = {
-    { npc = "Black Bear",   gate = 0,  weight = 1.45, pool = false },
-    { npc = "Mother Bear",  gate = 0,  weight = 1.50, pool = false },
-    { npc = "Panda Bear",   gate = 0,  weight = 1.40, pool = false },
+    { npc = "Spirit Bear",  gate = 35, weight = 2.40, pool = false },
+    { npc = "Bucko Bee",    gate = 15, weight = 2.30, pool = true,  poolName = "Bucko Bee" },
+    { npc = "Science Bear", gate = 10, weight = 2.20, pool = false },
+    { npc = "Dapper Bear",  gate = 10, weight = 2.15, pool = false },
+    { npc = "Mother Bear",  gate = 0,  weight = 2.10, pool = false },
+    { npc = "Onett",        gate = 30, weight = 2.05, pool = false },
+    { npc = "Black Bear",   gate = 0,  weight = 1.95, pool = false },
+    { npc = "Panda Bear",   gate = 0,  weight = 1.25, pool = false },
+    { npc = "Polar Bear",   gate = 15, weight = 0.75, pool = true,  poolName = "Polar Bear" },
     { npc = "Brown Bear",   gate = 0,  weight = 0.85, pool = true,  poolName = "Brown Bear 2" },
-    { npc = "Science Bear", gate = 10, weight = 1.55, pool = false },
-    { npc = "Dapper Bear",  gate = 10, weight = 1.60, pool = false },
-    { npc = "Polar Bear",   gate = 15, weight = 1.15, pool = true,  poolName = "Polar Bear" },
-    { npc = "Bucko Bee",    gate = 15, weight = 1.35, pool = true,  poolName = "Bucko Bee" },
-    { npc = "Onett",        gate = 30, weight = 1.25, pool = false },
-    { npc = "Spirit Bear",  gate = 35, weight = 1.55, pool = false },
 }
 
 -- 1. Badges Auto-Claim (+5/+10/+15/+25/+40 = 95 free Tickets per badge)
@@ -5253,11 +6520,19 @@ function Quests.GetConfiguredPoolName(npcName)
     return npcName
 end
 
+local function IsDriveSideQuest(qName)
+    if type(qName) ~= "string" then return false end
+    return string.find(qName, "Drive", 1, true) ~= nil
+end
+
 local function FindNextStoryQuestForNPC(qm, npcName, st)
+    local skipDrives = Config.FocusBlueSpeedrun ~= false
     if type(qm.GetNextNPCQuest) == "function" then
         local okN, nextQ = BSS.CallAsGame2(qm.GetNextNPCQuest, npcName, st)
         if okN and type(nextQ) == "string" and nextQ ~= "" then
-            return nextQ
+            if not (skipDrives and IsDriveSideQuest(nextQ)) then
+                return nextQ
+            end
         end
     end
     if type(qm.GetAllQuests) ~= "function" then return nil end
@@ -5267,24 +6542,26 @@ local function FindNextStoryQuestForNPC(qm, npcName, st)
     for i = 1, #allQ do
         local q = allQ[i]
         if type(q) == "table" and q.NPC == npcName and not q.Repeatable and not q.Hidden and type(q.Name) == "string" then
-            local done = false
-            if type(qm.FlaggedComplete) == "function" then
-                local okF, resF = BSS.CallAsGame3(qm.FlaggedComplete, qm, q.Name, st)
-                done = okF and resF == true
-            end
-            local active = false
-            if not done and type(qm.GetActiveData) == "function" then
-                local okA, resA = BSS.CallAsGame3(qm.GetActiveData, qm, q.Name, st)
-                active = okA and resA ~= nil
-            end
-            if not done and not active then
-                local okReq = true
-                if type(qm.CheckRequirements) == "function" then
-                    local okR, resR = BSS.CallAsGame3(qm.CheckRequirements, qm, q.Name, st)
-                    okReq = okR and resR == true
+            if not (skipDrives and IsDriveSideQuest(q.Name)) then
+                local done = false
+                if type(qm.FlaggedComplete) == "function" then
+                    local okF, resF = BSS.CallAsGame3(qm.FlaggedComplete, qm, q.Name, st)
+                    done = okF and resF == true
                 end
-                if okReq then
-                    return q.Name
+                local active = false
+                if not done and type(qm.GetActiveData) == "function" then
+                    local okA, resA = BSS.CallAsGame3(qm.GetActiveData, qm, q.Name, st)
+                    active = okA and resA ~= nil
+                end
+                if not done and not active then
+                    local okReq = true
+                    if type(qm.CheckRequirements) == "function" then
+                        local okR, resR = BSS.CallAsGame3(qm.CheckRequirements, qm, q.Name, st)
+                        okReq = okR and resR == true
+                    end
+                    if okReq then
+                        return q.Name
+                    end
                 end
             end
         end
@@ -5292,16 +6569,110 @@ local function FindNextStoryQuestForNPC(qm, npcName, st)
     return nil
 end
 
-local function CountCompletedByPrefix(comp, prefix)
+-- Accurate per-NPC completed quest counter (uses live Quests:Get(name).NPC instead of fragile name-prefix matching!)
+local function CountCompletedByNPC(qm, comp, npcName, fallbackPrefix)
     if type(comp) ~= "table" then return 0 end
+    local isMock = type(qm) == "table" and qm._isMock == true
+    local canGet = type(qm) == "table" and type(qm.Get) == "function"
     local cnt = 0
     for k, v in pairs(comp) do
         local name = type(v) == "string" and v or (type(k) == "string" and k or nil)
-        if name and string.find(name, prefix, 1, true) then
-            cnt = cnt + 1
+        if name then
+            local matched = false
+            if canGet then
+                local okG, qd
+                if isMock then
+                    okG, qd = BSS.CallAsGame1(qm.Get, name)
+                else
+                    okG, qd = BSS.CallAsGame2(qm.Get, qm, name)
+                end
+                if okG and type(qd) == "table" and qd.NPC == npcName then
+                    matched = true
+                end
+            end
+            if not matched and fallbackPrefix and string.find(name, fallbackPrefix, 1, true) then
+                matched = true
+            end
+            if matched then
+                cnt = cnt + 1
+            end
         end
     end
     return cnt
+end
+
+function Quests.CountCompletedForNPC(npcName)
+    local qm = Cache.GetMod("Quests")
+    local st = Cache.GetStats(false)
+    local comp = (st and type(st.Quests) == "table") and st.Quests.Completed or nil
+    return CountCompletedByNPC(qm, comp, npcName, npcName)
+end
+
+-- Pure End-Blue NPC Accept & Stop-Cap Gate (unit-testable!)
+-- Enforces pro End-Blue questline policy:
+--   - Tier S+: Spirit Bear (up to Petal Belt #10 before P5_EndBlue50), Bucko Bee (once Translator given)
+--   - Tier S:  Science Bear (3 Translators, skips *Drive*), Dapper Bear (Planters/Wax), Mother Bear (Star Treat #1), Onett (Star Treat #2), Black Bear (story -> Mythic Egg)
+--   - Tier A:  Panda Bear (Star Treat #3), Polar Bear (ONLY >=30 bees in Speedrun, capped at 200 Polar Power!)
+--   - Tier C:  Brown Bear (STOP >=10 bees in Speedrun), Robo Bear (always skip in Speedrun)
+function Quests.ShouldAcceptQuestNPC(npcName, bees, phase, focusSpeedrun, hasDapper, completedCnt, hasBuckoTranslator, hasTidePopper, forcePool)
+    local b = tonumber(bees) or 0
+    local done = tonumber(completedCnt) or 0
+    local sr = focusSpeedrun ~= false
+    if npcName == "Dapper Bear" then
+        if hasDapper ~= true then return false, "need_dapper_gear" end
+        -- DBQuest13+ requires Robo Bear Challenge (600 Cogs / RBC Upgrades) -> stop cleanly after DBQuest12 in Speedrun!
+        if sr and done >= 12 then
+            return false, "speedrun_dapper_pre_rbc_cap"
+        end
+        return true, "ok"
+    end
+    if npcName == "Bucko Bee" then
+        if b < 15 then return false, "bee_gate" end
+        if hasBuckoTranslator == false then return false, "need_translator" end
+        -- Pro End-Blue: once Tide Popper is owned & 250 Bucko Quests done, stop leaving Pine Tree for Bucko quests!
+        if sr and hasTidePopper == true and done >= 250 then
+            return false, "tide_popper_bucko_done"
+        end
+        return true, "ok"
+    end
+    if npcName == "Spirit Bear" then
+        if b < 35 then return false, "bee_gate" end
+        local capEarly = tonumber(Config.SpiritBearMaxBeforePivot) or 10
+        local capTotal = tonumber(Config.SpiritBearMaxTotal) or 20
+        -- P3: stop at #10 (Petal Belt #1). P4/P5: continue to #20 (Petal Wand #2), then stop (macro Blue skips Windy #30)!
+        if done >= capEarly and phase ~= "P4_BluePivot" and phase ~= "P5_EndBlue50" then
+            return false, "petal_belt_cap_reached"
+        end
+        if sr and done >= capTotal then
+            return false, "petal_wand_cap_20_reached"
+        end
+        return true, "ok"
+    end
+    if npcName == "Brown Bear" then
+        if sr and b >= 10 then
+            return false, "speedrun_skip_brown_bear"
+        end
+        return true, "ok"
+    end
+    if npcName == "Polar Bear" then
+        if b < 15 then return false, "bee_gate" end
+        -- Spirit Bear #9 ("Forcefully Friendly") explicitly requires completing 1 Polar Bear Quest -> temporarily allow!
+        if forcePool == "Polar Bear" then
+            return true, "spirit_quest_override"
+        end
+        if sr and b < 30 then
+            return false, "speedrun_defer_polar_until_30bees"
+        end
+        if sr and done >= 200 then
+            return false, "polar_power_cap_200"
+        end
+        return true, "ok"
+    end
+    if npcName == "Robo Bear" then
+        if sr then return false, "speedrun_skip_robo" end
+        return b >= 30, "ok"
+    end
+    return true, "ok"
 end
 
 -- Pure completion check handling BOTH story quests AND Hidden=true repeatable pool quests!
@@ -5343,17 +6714,23 @@ function Quests.IsQuestReadyToComplete(qm, qName, qData, st)
     return false
 end
 
--- 2. Quest Turn-in / Accept / Translator Routing (fast 18s check when quests active!)
+-- 2. Quest Turn-in / Accept / Translator Routing (fast 22s cached check; server Totals sync every 45s!)
 function Quests.TickQuestTalkAndTurnIn(preemptPriority)
     if not Config.AutoQuests then return false end
     local now = clock()
-    local interval = (Quests.ActiveQuestCount > 0) and 18 or 45
+    local interval = (Quests.ActiveQuestCount > 0) and 22 or 45
     if (now - Quests.LastTalkAt) < interval then return false end
     Quests.LastTalkAt = now
 
     local qm = Cache.GetMod("Quests")
-    Cache.MarkDirty("Totals")
-    local st = Cache.GetStats(true)
+    local st
+    if (now - Quests.LastTotalsSyncAt) >= 45 then
+        Quests.LastTotalsSyncAt = now
+        Cache.MarkDirty("Totals")
+        st = Cache.GetStats(true)
+    else
+        st = Cache.GetStats(false)
+    end
     if type(qm) ~= "table" or not st then return false end
 
     local bees = Cache.GetBeeCount()
@@ -5378,7 +6755,11 @@ function Quests.TickQuestTalkAndTurnIn(preemptPriority)
                     end
                     if okG and type(qd) == "table" then qData = qd end
                 end
-                if now >= (Quests.CompleteRetryAt[qName] or 0) and Quests.IsQuestReadyToComplete(qm, qName, qData, st) then
+                -- Permanently quarantine deprecated 2018 "Brown Bear" pool without traveling or warning spam!
+                if qData and qData.Pool == "Brown Bear" then
+                    Quests.CompleteFailStreak[qName] = 1
+                    Quests.CompleteRetryAt[qName] = clock() + 86400
+                elseif now >= (Quests.CompleteRetryAt[qName] or 0) and Quests.IsQuestReadyToComplete(qm, qName, qData, st) then
                     local rawNpc = (qData and (qData.NPC or qData.Pool)) or nil
                     local npcName = ResolveNpcNameFromPool(rawNpc)
                     if npcName and Cache.NPCs[npcName] and Cache.NPCs[npcName].pos then
@@ -5398,6 +6779,10 @@ function Quests.TickQuestTalkAndTurnIn(preemptPriority)
                         if not IsQuestInActiveList(stAfter, qName) then
                             Quests.CompleteFailStreak[qName] = 0
                             Quests.CompleteRetryAt[qName] = nil
+                            -- Immediately accept next quest from the same NPC in this exact visit (zero double-flight!)
+                            if npcName then
+                                Quests.AcceptRetryAt[npcName] = 0
+                            end
                             BSS.Stats.QuestsCompleted = BSS.Stats.QuestsCompleted + 1
                             Cache.MarkDirty()
                             didAction = true
@@ -5417,13 +6802,13 @@ function Quests.TickQuestTalkAndTurnIn(preemptPriority)
         end
     end
 
-    -- Give Translators in exact priority: #1 Bucko Bee -> #2 Riley Bee -> #3 Stick Bug
+    -- Give Translators in exact End-Blue Pro order: #1 Bucko Bee (250 Tide Popper) -> #2 Stick Bug (unblocks Science Bear final quest!) -> #3 Riley Bee
     if Cache.GetEggCount("Translator") > 0 and bees >= 15 then
         local npcState = type(st.NPCs) == "table" and st.NPCs or {}
         local tOrder = {
             tostring(Config.Translator1Target or "Bucko Bee"),
-            tostring(Config.Translator2Target or "Riley Bee"),
-            "Stick Bug",
+            tostring(Config.Translator2Target or "Stick Bug"),
+            "Riley Bee",
         }
         for ti = 1, #tOrder do
             local targetNpc = tOrder[ti]
@@ -5439,26 +6824,32 @@ function Quests.TickQuestTalkAndTurnIn(preemptPriority)
         end
     end
 
-    -- Accept next available quest from each accessible mandatory NPC
+    -- Accept next available quest from each End-Blue essential NPC (enforces stop caps & Translator gates!)
+    local compTbl = type(qState) == "table" and qState.Completed or nil
+    local npcStateAcc = type(st.NPCs) == "table" and st.NPCs or nil
+    local hasBuckoTrans = nil
+    if npcStateAcc ~= nil then
+        hasBuckoTrans = type(npcStateAcc["Bucko Bee"]) == "table" and npcStateAcc["Bucko Bee"].Translator == true
+    end
+    local hasDapperAcc = Cache.HasDapperShopAccess()
+    local focusSr = Config.FocusBlueSpeedrun ~= false
+    local curPhase = BSS.Stats.Phase
+    local hasTideAcc = Cache.HasItem("Collector", "Tide Popper")
     for i = 1, #QUEST_NPCS do
         local spec = QUEST_NPCS[i]
         if bees >= spec.gate then
-            local skipNpc = false
-            -- Guard Dapper Shop Gate (Hiking Boots + Propeller Hat or superior)
-            if spec.npc == "Dapper Bear" and not Cache.HasDapperShopAccess() then
-                skipNpc = true
+            local doneCnt = 0
+            if spec.npc == "Spirit Bear" then
+                doneCnt = CountCompletedByNPC(qm, compTbl, "Spirit Bear", "Spirit")
+            elseif spec.npc == "Dapper Bear" then
+                doneCnt = CountCompletedByNPC(qm, compTbl, "Dapper Bear", "DBQuest")
+            elseif spec.npc == "Polar Bear" then
+                doneCnt = CountCompletedByNPC(qm, compTbl, "Polar Bear", "Polar Bear")
+            elseif spec.npc == "Bucko Bee" then
+                doneCnt = CountCompletedByNPC(qm, compTbl, "Bucko Bee", "Bucko")
             end
-            -- Pause Spirit Bear after Quest 10 (Petal Belt) until Blue Hive ready
-            if not skipNpc and spec.npc == "Spirit Bear" then
-                local comp = type(qState) == "table" and qState.Completed or nil
-                local spiritDone = CountCompletedByPrefix(comp, "Spirit")
-                local cap = tonumber(Config.SpiritBearMaxBeforePivot) or 10
-                if spiritDone >= cap and BSS.Stats.Phase ~= "P5_EndBlue50" then
-                    skipNpc = true
-                end
-            end
-
-            if not skipNpc and now >= (Quests.AcceptRetryAt[spec.npc] or 0) then
+            local allowNpc = Quests.ShouldAcceptQuestNPC(spec.npc, bees, curPhase, focusSr, hasDapperAcc, doneCnt, hasBuckoTrans, hasTideAcc, Quests.QuestNeedsNPCPool)
+            if allowNpc and now >= (Quests.AcceptRetryAt[spec.npc] or 0) then
                 if spec.pool then
                     local poolName = spec.poolName or spec.npc
                     if type(qm.GetPoolState) == "function" then
@@ -5510,20 +6901,132 @@ end
 -- 3. Multi-Quest Field Overlap Scorer + Special Task Extractor
 local function ResetQuestHints()
     Quests.QuestNeedsWindShrine = nil
+    table.clear(Quests.QuestNeedsWindShrines)
     Quests.QuestNeedsCraft = nil
+    Quests.QuestNeedsCraftAmount = 1
     Quests.QuestNeedsBeeLevel = 0
     Quests.QuestNeedsNectar = nil
     Quests.QuestNeedsAntChallenge = false
+    Quests.QuestNeedsMemoryMatch = false
     Quests.QuestNeedsGooField = nil
+    Quests.QuestNeedsGooColor = nil
     Quests.QuestNeedsPuffshrooms = false
     Quests.QuestNeedsShareBeans = false
     Quests.QuestNeedsEquipBeequip = false
     Quests.QuestNeedsFeedItem = nil
+    Quests.QuestNeedsUseActiveItem = nil
     Quests.QuestNeedsRoyalJelly = false
     Quests.QuestNeedsMonsterType = nil
     Quests.QuestNeedsToy = nil
+    table.clear(Quests.QuestNeedsToys)
+    Quests.QuestNeedsNPCPool = nil
     Quests.QuestNeedsFlames = false
+    Quests.QuestNeedsSprouts = false
+    Quests.QuestNeedsSparkles = false
+    Quests.QuestNeedsLeaves = false
+    Quests.QuestNeedsWildWindy = false
+    table.clear(Quests.QuestNeededTokenTags)
+    Quests.QuestNeedsPlanterTokens = false
+    table.clear(Quests.QuestNeedsPlanterFields)
+    Quests.QuestFocusName = ""
+    Quests.QuestFocusPct = 0
     table.clear(Quests.QuestMonsterSet)
+    table.clear(Quests.QuestMonsterPriority)
+end
+
+-- Pure Phase-Aware Pro End-Blue Quest Priority Classifier (unit-testable!):
+-- Dynamically shifts NPC priorities like a human pro across P0/P1 (0->25), P2 (25->35), P3 (35->45 pre-SSA), and P4/P5 (End-Blue)!
+-- Returns (weight, suppressSideHints, skipOverlap, tierTag)
+function Quests.EvaluateQuestPriority(qName, qData, bees, focusSpeedrun, phase)
+    local sr = focusSpeedrun ~= false
+    local b = tonumber(bees) or 0
+    local ph = phase or BSS.Stats.Phase
+    if type(qData) ~= "table" then return 0, true, true, "none" end
+    if qData.Pool == "Brown Bear" then
+        return 0.0, true, true, "legacy"
+    end
+    if qData.NPC == "Robo Bear" or IsDriveSideQuest(qName) then
+        return sr and 0.0 or 0.60, sr, sr, "skip_drive"
+    end
+    local npc = qData.NPC
+    if npc == "Spirit Bear" then
+        local spW = (ph == "P3_PreSSA45") and 2.60 or 2.50
+        return sr and spW or 1.65, false, false, "S+_Spirit"
+    elseif npc == "Bucko Bee" then
+        if sr and ph == "P5_EndBlue50" and Cache.HasItem("Collector", "Tide Popper") then
+            return 0.15, true, false, "C_BuckoDone"
+        end
+        local bkW = (ph == "P4_BluePivot" or ph == "P5_EndBlue50") and 2.55 or 2.42
+        return sr and bkW or 1.45, false, false, "S+_Bucko"
+    elseif npc == "Science Bear" then
+        local sciW = (b >= 25 and b < 35) and 2.36 or ((b < 25) and 2.30 or 2.35)
+        return sr and sciW or 1.60, false, false, "S_Science"
+    elseif npc == "Dapper Bear" then
+        local dapW = (b >= 25 and b < 35) and 2.25 or 2.15
+        return sr and dapW or 1.60, false, false, "S_Dapper"
+    elseif npc == "Mother Bear" then
+        local momW = (b < 25) and 2.35 or 2.20
+        return sr and momW or 1.50, false, false, "S_Mother"
+    elseif npc == "Onett" then
+        local onW = (b >= 35) and 2.30 or 2.15
+        return sr and onW or 1.45, false, false, "S_Onett"
+    elseif npc == "Black Bear" then
+        -- Black Bear story quests (up to Mythic Egg!) stay Tier S (highest early 0->25 Egg injector); post-Mythic repeatables dropped!
+        if sr and qData.Pool == "Black Bear" then
+            return 0.05, true, false, "C_BlackRepeat"
+        end
+        local blkW = (b < 25) and 2.40 or 2.10
+        return sr and blkW or 1.45, false, false, "S_Black"
+    elseif npc == "Panda Bear" then
+        local panW = (b >= 35) and 1.60 or ((b >= 25) and 1.55 or 1.40)
+        return sr and panW or 1.40, false, false, "A_Panda"
+    elseif npc == "Polar Bear" then
+        -- Spirit Bear #9 ("Forcefully Friendly") requires completing 1 Polar Bear quest -> boost to Tier S+ immediately!
+        if Quests.QuestNeedsNPCPool == "Polar Bear" then
+            return 2.45, false, false, "S+_PolarForSpirit"
+        end
+        if sr and b < 30 then
+            return 0.15, true, false, "B_PolarPassive"
+        end
+        -- Pro 30..45 Midgame Ramp: push first 30 Polar Power (+150% Bee Energy!) faster so bees never sleep mid-farm or mid-Crab!
+        local polarDone = Quests.CountCompletedForNPC("Polar Bear")
+        local polW = (polarDone < 30) and 1.15 or 0.75
+        return sr and polW or 1.10, false, false, "B_Polar"
+    elseif npc == "Brown Bear" then
+        return sr and 0.05 or 0.90, sr, false, "C_Brown"
+    end
+    return 1.0, false, false, "Other"
+end
+
+-- Pure Smart Task-ETA & Urgency Multiplier (unit-testable!):
+-- Prioritizes Quick-Finish tasks (<= 1.25 bag capacity remaining!), Almost-Done tasks (>= 72%), and multi-task Final-Task finishers!
+-- Respects active Blue Field Boosts by dampening long Red off-color grinds (> 3 bags remaining).
+function Quests.ComputeTaskUrgency(progRow, bagCapacity, unfinishedCount, isRedField, hasBlueBoostActive, totalTasks)
+    local mult = 1.0
+    local pct = (type(progRow) == "table" and tonumber(progRow[1])) or 0
+    local cur = (type(progRow) == "table" and tonumber(progRow[2])) or nil
+    local goal = (type(progRow) == "table" and tonumber(progRow[3])) or nil
+    local cap = mmax(10000, tonumber(bagCapacity) or 250000)
+    local tot = tonumber(totalTasks) or 2
+
+    if tot >= 2 and unfinishedCount == 1 then
+        mult = mult * 1.65
+    end
+    if pct >= 0.72 then
+        mult = mult * 1.40
+    elseif pct >= 0.45 then
+        mult = mult * 1.12
+    end
+    if cur ~= nil and goal ~= nil and goal > 0 then
+        local rem = mmax(0, goal - cur)
+        local bags = rem / cap
+        if bags <= 1.25 then
+            mult = mult * 1.55
+        elseif isRedField and hasBlueBoostActive and bags > 3.0 then
+            mult = mult * 0.65
+        end
+    end
+    return mmin(3.40, mult)
 end
 
 local FEED_ITEMS_SET = {
@@ -5531,42 +7034,152 @@ local FEED_ITEMS_SET = {
     SunflowerSeed = true, Bitterberry = true, Neonberry = true, MoonCharm = true,
 }
 
+-- Active field-usable consumables required by Spirit Bear / Dapper Bear story quests (ONLY triggered when quest asks!)
+local QUEST_ACTIVE_USE_ITEMS = {
+    FieldDice = "Field Dice",
+    MagicBean = "Magic Bean",
+    CloudVial = "Cloud Vial",
+    SmoothDice = "Smooth Dice",
+    TropicalDrink = "Tropical Drink",
+    BlueExtract = "Blue Extract",
+    RedExtract = "Red Extract",
+}
+
+local BADGE_SET_TO_FIELD = {
+    Sunflower = "Sunflower Field",
+    Dandelion = "Dandelion Field",
+    Mushroom = "Mushroom Field",
+    ["Blue Flower"] = "Blue Flower Field",
+    Clover = "Clover Field",
+    Strawberry = "Strawberry Field",
+    Spider = "Spider Field",
+    Bamboo = "Bamboo Field",
+    Pineapple = "Pineapple Patch",
+    Stump = "Stump Field",
+    Cactus = "Cactus Field",
+    Pumpkin = "Pumpkin Patch",
+    ["Pine Tree"] = "Pine Tree Forest",
+    Rose = "Rose Field",
+    ["Mountain Top"] = "Mountain Top Field",
+    Pepper = "Pepper Patch",
+    Coconut = "Coconut Field",
+}
+
+local COLOR_GOO_FIELDS = {
+    White = { "Coconut Field", "Pineapple Patch", "Pumpkin Patch", "Spider Field", "Dandelion Field" },
+    Blue = { "Pine Tree Forest", "Bamboo Field", "Blue Flower Field" },
+    Red = { "Pepper Patch", "Rose Field", "Strawberry Field", "Mushroom Field" },
+}
+
 local TOKEN_FRUIT_FIELDS = {
     Blueberry = { "Pine Tree Forest", "Bamboo Field", "Blue Flower Field" },
     Strawberry = { "Rose Field", "Strawberry Field" },
     Pineapple = { "Pineapple Patch" },
     SunflowerSeed = { "Sunflower Field" },
+    ["Sunflower Seed"] = { "Sunflower Field" },
 }
 
-local function ApplyTaskToScores(taskDef, prog, weight, scores, bees, progRow)
+-- Pure live BSS Planter Token quest parser (unit-testable!):
+-- Handles generic Tag="Planter" AND field-specific Tag="Planter In Mushroom Field" / DisplayAsFrom="Planters in the Spider Field"!
+function Quests.ExtractPlanterQuestField(tag, displayAsFrom)
+    local t = type(tag) == "string" and tag or ""
+    local d = type(displayAsFrom) == "string" and displayAsFrom or ""
+    local fTag = string.match(t, "^Planter In (.+)$")
+    if fTag and fTag ~= "" then
+        return true, fTag
+    end
+    local fDisp = string.match(d, "Planters in the (.+)$") or string.match(d, "Planters in (.+)$")
+    if fDisp and fDisp ~= "" then
+        return true, fDisp
+    end
+    if t == "Planter" or string.sub(t, 1, 7) == "Planter" or string.find(d, "Planter", 1, true) ~= nil then
+        return true, nil
+    end
+    return false, nil
+end
+
+local function ApplyTaskToScores(taskDef, prog, weight, scores, bees, progRow, suppressSideHints, bagCap, unfinishedCount, hasBlueBoostActive, totalTasks)
     if type(taskDef) ~= "table" then return end
     if type(prog) == "number" and prog >= 1 then return end
     local tType = tostring(taskDef.Type or "")
 
-    -- Specific Field Pollen / Goo / Bubbles / Tokens
+    -- Specific Field Pollen / Goo / Bubbles / Tokens (ETA & Quick-Finish aware!)
     if type(taskDef.Zone) == "string" and scores[taskDef.Zone] ~= nil then
-        scores[taskDef.Zone] = scores[taskDef.Zone] + 180 * weight
-        if string.find(tType, "Goo", 1, true) then
+        local fDef = Cache.Fields[taskDef.Zone]
+        local isRed = fDef ~= nil and fDef.color == "Red"
+        local isBlue = fDef ~= nil and fDef.color == "Blue"
+        local urg = Quests.ComputeTaskUrgency(progRow, bagCap, unfinishedCount, isRed, hasBlueBoostActive, totalTasks)
+        local blueSyn = (isBlue and Config.FocusBlueSpeedrun ~= false) and 45 or 0
+        scores[taskDef.Zone] = scores[taskDef.Zone] + (180 * weight * urg) + blueSyn
+        if not suppressSideHints and string.find(tType, "Goo", 1, true) then
             Quests.QuestNeedsGooField = taskDef.Zone
         end
         return
     end
 
-    -- Color Pollen (Blue / Red / White)
+    -- Color Pollen / Color Goo (Blue / Red / White — fixes Star Journey 1-5, Chemical Analysis & Spirit Bear Color Goo quests!)
     if type(taskDef.Color) == "string" then
         local wantCol = taskDef.Color
+        local isRed = wantCol == "Red"
+        local urg = Quests.ComputeTaskUrgency(progRow, bagCap, unfinishedCount, isRed, hasBlueBoostActive, totalTasks)
         for fn, sc in pairs(scores) do
             local fDef = Cache.Fields[fn]
             if fDef and (fDef.color == wantCol or fDef.color == "Mixed") then
-                scores[fn] = sc + (fDef.color == wantCol and 95 or 45) * weight
+                scores[fn] = sc + (fDef.color == wantCol and 95 or 45) * weight * urg
+            end
+        end
+        if not suppressSideHints and string.find(tType, "Goo", 1, true) then
+            Quests.QuestNeedsGooColor = wantCol
+            local gList = COLOR_GOO_FIELDS[wantCol]
+            if gList then
+                for gi = 1, #gList do
+                    local gf = gList[gi]
+                    if scores[gf] ~= nil then
+                        Quests.QuestNeedsGooField = gf
+                        break
+                    end
+                end
             end
         end
         return
     end
 
-    -- Collect Tokens (fruit/token type -> exact matching fields like a pro player!)
+    -- Collect Tokens (Planter Tokens -> exact field-specific Planter routing; Sprouts/Sparkles/Leaves/Windy -> dedicated hunters;
+    -- Ability/Boost/Haste/Focus/Bomb/Mark/Link/Honey -> live +480 Farm token magnet!)
     if string.find(tType, "Token", 1, true) then
-        local tokKey = tostring(taskDef.Item or taskDef.Token or taskDef.TypeName or "")
+        local isPlanterTok, planterField = Quests.ExtractPlanterQuestField(taskDef.Tag, taskDef.DisplayAsFrom)
+        if isPlanterTok then
+            if not suppressSideHints then
+                Quests.QuestNeedsPlanterTokens = true
+                if planterField then
+                    Quests.QuestNeedsPlanterFields[planterField] = true
+                end
+            end
+            return
+        end
+        local tokKey = tostring(taskDef.Item or taskDef.Token or taskDef.TypeName or taskDef.Tag or "")
+        if not suppressSideHints and tokKey ~= "" then
+            Quests.QuestNeededTokenTags[tokKey] = true
+            if tokKey == "Sprout" then
+                Quests.QuestNeedsSprouts = true
+            elseif tokKey == "Sparkles" then
+                Quests.QuestNeedsSparkles = true
+                local spFields = { "Pine Tree Forest", "Pineapple Patch", "Blue Flower Field", "Sunflower Field", "Dandelion Field" }
+                for fi = 1, #spFields do
+                    local fn = spFields[fi]
+                    if scores[fn] ~= nil then scores[fn] = scores[fn] + (90 * weight) end
+                end
+            elseif tokKey == "Leaves" then
+                Quests.QuestNeedsLeaves = true
+                local lfFields = { "Pine Tree Forest", "Bamboo Field", "Spider Field", "Strawberry Field", "Clover Field", "Dandelion Field" }
+                for fi = 1, #lfFields do
+                    local fn = lfFields[fi]
+                    if scores[fn] ~= nil then scores[fn] = scores[fn] + (90 * weight) end
+                end
+            elseif tokKey == "Windy Bee" then
+                Quests.QuestNeedsWildWindy = true
+            end
+        end
         local fList = TOKEN_FRUIT_FIELDS[tokKey]
         if fList then
             for fi = 1, #fList do
@@ -5589,16 +7202,51 @@ local function ApplyTaskToScores(taskDef, prog, weight, scores, bees, progRow)
         return
     end
 
-    -- Special Quest Handlers (matches exact live BSS task Type names including spaces!)
+    if suppressSideHints then
+        return
+    end
+
+    -- Special Quest Handlers (100% live-verified BSS 2026 Task.Type schema!)
     if string.find(tType, "Donate", 1, true) or string.find(tType, "Shrine", 1, true) then
-        Quests.QuestNeedsWindShrine = {
-            item = tostring(taskDef.Egg or taskDef.Item or "CloudVial"),
+        local dSpec = {
+            item = tostring(taskDef.Item or taskDef.Egg or "CloudVial"),
             amount = tonumber(taskDef.Amount) or 1,
         }
+        Quests.QuestNeedsWindShrines[#Quests.QuestNeedsWindShrines + 1] = dSpec
+        if not Quests.QuestNeedsWindShrine then
+            Quests.QuestNeedsWindShrine = dSpec
+        end
     elseif string.find(tType, "Craft", 1, true) then
-        Quests.QuestNeedsCraft = tostring(taskDef.Recipe or taskDef.Item or "BlueExtract")
+        local remC = tonumber(taskDef.Amount) or 1
+        if type(progRow) == "table" and type(progRow[2]) == "number" and type(progRow[3]) == "number" then
+            remC = mmax(1, math.ceil(progRow[3] - progRow[2]))
+        end
+        Quests.QuestNeedsCraft = tostring(taskDef.Recipe or taskDef.Item or "ANY")
+        Quests.QuestNeedsCraftAmount = mmax(Quests.QuestNeedsCraftAmount or 1, remC)
+    elseif tType == "Match Pairs" then
+        Quests.QuestNeedsMemoryMatch = true
+    elseif tType == "Collect Items" and type(taskDef.Item) == "string" then
+        local fListI = TOKEN_FRUIT_FIELDS[taskDef.Item]
+        if fListI then
+            for fi = 1, #fListI do
+                local fn = fListI[fi]
+                if scores[fn] ~= nil then
+                    scores[fn] = scores[fn] + (fi == 1 and 165 or 125) * weight
+                end
+            end
+        elseif taskDef.Item == "SoftWax" or taskDef.Item == "HardWax" or taskDef.Item == "Neonberry" then
+            Quests.QuestNeedsPlanterTokens = true
+        end
+    elseif tType == "Earn Badges" then
+        local bField = type(taskDef.Set) == "string" and BADGE_SET_TO_FIELD[taskDef.Set] or nil
+        if bField and scores[bField] ~= nil then
+            scores[bField] = scores[bField] + (210 * weight)
+        end
     elseif string.find(tType, "Toy", 1, true) and type(taskDef.Toy) == "string" and taskDef.Toy ~= "" then
         Quests.QuestNeedsToy = taskDef.Toy
+        Quests.QuestNeedsToys[taskDef.Toy] = true
+    elseif tType == "Complete Quests" and type(taskDef.Pool) == "string" and taskDef.Pool ~= "" then
+        Quests.QuestNeedsNPCPool = taskDef.Pool
     elseif string.find(tType, "BeeLevel", 1, true) or string.find(tType, "HaveBees", 1, true) or string.find(tType, "Have Bees", 1, true) then
         local lv = tonumber(taskDef.Level) or 0
         if lv > Quests.QuestNeedsBeeLevel then Quests.QuestNeedsBeeLevel = lv end
@@ -5613,13 +7261,27 @@ local function ApplyTaskToScores(taskDef, prog, weight, scores, bees, progRow)
             item = taskDef.Item,
             amount = rem,
         }
+    elseif tType == "Use Items" and type(taskDef.Item) == "string" and QUEST_ACTIVE_USE_ITEMS[taskDef.Item] then
+        local remU = tonumber(taskDef.Amount) or 1
+        if type(progRow) == "table" and type(progRow[2]) == "number" and type(progRow[3]) == "number" then
+            remU = mmax(1, math.ceil(progRow[3] - progRow[2]))
+        end
+        if not Quests.QuestNeedsUseActiveItem then
+            Quests.QuestNeedsUseActiveItem = {
+                eggKey = taskDef.Item,
+                activeName = QUEST_ACTIVE_USE_ITEMS[taskDef.Item],
+                amount = remU,
+            }
+        end
     elseif tType == "Defeat Monsters" and type(taskDef.MonsterType) == "string" then
         local mType = tostring(taskDef.MonsterType)
         if string.find(mType, "Ant", 1, true) then
             if bees >= 20 then Quests.QuestNeedsAntChallenge = true end
         else
+            local lastBonus = (unfinishedCount == 1) and 1.65 or 1.0
             Quests.QuestMonsterSet[mType] = true
-            if not Quests.QuestNeedsMonsterType then
+            Quests.QuestMonsterPriority[mType] = (Quests.QuestMonsterPriority[mType] or 0) + (weight * lastBonus)
+            if not Quests.QuestNeedsMonsterType or (Quests.QuestMonsterPriority[mType] > (Quests.QuestMonsterPriority[Quests.QuestNeedsMonsterType] or 0)) then
                 Quests.QuestNeedsMonsterType = mType
             end
         end
@@ -5639,7 +7301,8 @@ local function ApplyTaskToScores(taskDef, prog, weight, scores, bees, progRow)
             end
         end
     elseif string.find(tType, "Nectar", 1, true) then
-        Quests.QuestNeedsNectar = tostring(taskDef.Nectar or "Comforting")
+        -- Live BSS uses taskDef.NectarType (e.g. DBQuest2: NectarType="Motivating"), mock/legacy may use taskDef.Nectar
+        Quests.QuestNeedsNectar = tostring(taskDef.NectarType or taskDef.Nectar or "Comforting")
     elseif string.find(tType, "Ant", 1, true) then
         if bees >= 20 then Quests.QuestNeedsAntChallenge = true end
     elseif string.find(tType, "Puffshroom", 1, true) then
@@ -5675,10 +7338,12 @@ function Quests.ScoreBestField(overrideBees)
         local fn = list[i]
         if Nav.CanAccessField(fn, bees) then
             local fDef = Cache.Fields[fn]
-            -- Base End-Blue speedrun preference (Pine Tree > Bamboo > Mountain Top > Blue Flower > Pumpkin)
+            -- Base End-Blue speedrun preference (Phase-aware: P4/P5 locks tightly into Pine Tree Forest!)
             local speedrun = Config.FocusBlueSpeedrun ~= false
+            local phaseProf = (BSS.Farm and type(BSS.Farm.GetPhaseProfile) == "function") and BSS.Farm.GetPhaseProfile(BSS.Stats.Phase) or nil
+            local pineBase = (speedrun and phaseProf and phaseProf.pineBase) or (speedrun and 195 or 95)
             local base = 10
-            if fn == "Pine Tree Forest" then base = speedrun and 195 or 95
+            if fn == "Pine Tree Forest" then base = pineBase
             elseif fn == "Bamboo Field" then base = speedrun and 130 or 60
             elseif fn == "Mountain Top Field" then base = speedrun and 125 or 36
             elseif fn == "Blue Flower Field" then base = speedrun and 95 or 42
@@ -5690,14 +7355,32 @@ function Quests.ScoreBestField(overrideBees)
             -- Never default-farm Stump Field early unless Stump Snail disabled/quest demands
             if fn == "Stump Field" then base = 1 end
 
-            -- Active Field Booster / Mini-Boost / Winds Buff synergy (+420 -> farm boosted fields like a pro!)
+            -- Active Field Booster / Mini-Boost / Winds Buff synergy:
+            -- In Blue Speedrun (>=15 bees): +420 for Blue fields, +320 for high-tier White/Mixed, capped +80 for Red & 0-bee non-Blue fields (never abandon Pine Tree for Clover!)
             local boostRem = Cache.GetFieldBoostRemaining and Cache.GetFieldBoostRemaining(fn) or Cache.GetBuffRemaining(fn .. " Boost")
             if boostRem > 15 then
-                base = base + 420
+                if speedrun and bees >= 15 then
+                    if fDef and fDef.color == "Blue" then
+                        base = base + 420
+                    elseif fDef and (fDef.color == "Red" or fDef.gate == 0) then
+                        base = base + 80
+                    else
+                        base = base + 320
+                    end
+                elseif speedrun and fDef and fDef.color == "Red" then
+                    base = base + 80
+                else
+                    base = base + 420
+                end
             end
             scores[fn] = base
         end
     end
+
+    local bagCap = Cache.GetCapacity()
+    local hasBlueBoostActive = (Cache.GetFieldBoostRemaining("Pine Tree Forest") > 60)
+        or (Cache.GetFieldBoostRemaining("Bamboo Field") > 60)
+    local bestFocusScore = -1
 
     -- Accumulate active quest overlap weights + multi-quest overlap synergy bonus!
     local qm = Cache.GetMod("Quests")
@@ -5709,6 +7392,7 @@ function Quests.ScoreBestField(overrideBees)
     if type(qm) == "table" and st and type(st.Quests) == "table" and type(st.Quests.Active) == "table" then
         local act = st.Quests.Active
         activeCnt = #act
+        local sr = Config.FocusBlueSpeedrun ~= false
         for i = 1, activeCnt do
             local entry = act[i]
             local qName = type(entry) == "table" and entry.Name or entry
@@ -5728,48 +7412,51 @@ function Quests.ScoreBestField(overrideBees)
                     end
                 end
                 if okG and type(qData) == "table" and type(qData.Tasks) == "table" then
-                    local weight = 1.0
-                    local sr = Config.FocusBlueSpeedrun ~= false
-                    if qData.NPC == "Spirit Bear" then
-                        weight = sr and 1.85 or 1.55
-                    elseif qData.NPC == "Science Bear" or qData.NPC == "Dapper Bear" then
-                        weight = sr and 1.70 or 1.55
-                    elseif qData.NPC == "Black Bear" or qData.NPC == "Mother Bear" then
-                        weight = sr and 1.65 or 1.40
-                    elseif qData.NPC == "Onett" or qData.NPC == "Bucko Bee" then
-                        weight = sr and 1.50 or 1.35
-                    elseif qData.NPC == "Panda Bear" then
-                        weight = sr and 1.15 or 1.40
-                    elseif qData.NPC == "Brown Bear" then
-                        -- Low priority in End-Blue Speedrun so Brown Bear never drags us into dangerous Red Rose Field!
-                        weight = sr and 0.25 or 0.90
-                    elseif qData.NPC == "Polar Bear" then
-                        weight = sr and 0.35 or 1.10
-                    end
-                    -- Human-like Quest Finisher Multiplier: prioritize finishing quests at >=65% / >=85% to cash in rewards fast!
+                    local weight, suppressHints, skipOverlap = Quests.EvaluateQuestPriority(qName, qData, bees, sr)
                     local nTasks = #qData.Tasks
+                    local avgPct = 0
+                    local unfinishedCount = 0
                     if nTasks > 0 and okP and type(progList) == "table" then
                         local pSum = 0
                         for ti = 1, nTasks do
                             local pRow = type(progList[ti]) == "table" and progList[ti] or nil
-                            pSum = pSum + mmin(1, mmax(0, tonumber(pRow and pRow[1]) or 0))
+                            local pVal = mmin(1, mmax(0, tonumber(pRow and pRow[1]) or 0))
+                            pSum = pSum + pVal
+                            if pVal < 1 then
+                                unfinishedCount = unfinishedCount + 1
+                            end
                         end
-                        local avgPct = pSum / nTasks
-                        if avgPct >= 0.85 then
-                            weight = weight * 2.20
-                        elseif avgPct >= 0.65 then
-                            weight = weight * 1.55
+                        avgPct = pSum / nTasks
+                        -- Human-like Quest Finisher Multiplier (core quests only; never boost low-prio/Speedrun-suppressed quests!)
+                        if weight >= 0.50 then
+                            if avgPct >= 0.85 then
+                                weight = weight * 2.20
+                            elseif avgPct >= 0.65 then
+                                weight = weight * 1.55
+                            end
                         end
+                    else
+                        unfinishedCount = nTasks
                     end
-                    for fn, sc in pairs(scores) do beforeSnap[fn] = sc end
-                    for ti = 1, nTasks do
-                        local pRow = (okP and type(progList) == "table" and type(progList[ti]) == "table") and progList[ti] or nil
-                        local pVal = pRow and pRow[1] or 0
-                        ApplyTaskToScores(qData.Tasks[ti], pVal, weight, scores, bees, pRow)
-                    end
-                    for fn, sc in pairs(scores) do
-                        if sc > (beforeSnap[fn] or 0) then
-                            overlapCount[fn] = (overlapCount[fn] or 0) + 1
+                    if weight > 0 then
+                        local fScore = weight * (1.0 + avgPct)
+                        if not suppressHints and unfinishedCount > 0 and fScore > bestFocusScore then
+                            bestFocusScore = fScore
+                            Quests.QuestFocusName = tostring(qData.NPC or "") .. ":" .. qName
+                            Quests.QuestFocusPct = math.floor(avgPct * 100 + 0.5)
+                        end
+                        for fn, sc in pairs(scores) do beforeSnap[fn] = sc end
+                        for ti = 1, nTasks do
+                            local pRow = (okP and type(progList) == "table" and type(progList[ti]) == "table") and progList[ti] or nil
+                            local pVal = pRow and pRow[1] or 0
+                            ApplyTaskToScores(qData.Tasks[ti], pVal, weight, scores, bees, pRow, suppressHints, bagCap, unfinishedCount, hasBlueBoostActive, nTasks)
+                        end
+                        if not skipOverlap then
+                            for fn, sc in pairs(scores) do
+                                if sc > (beforeSnap[fn] or 0) then
+                                    overlapCount[fn] = (overlapCount[fn] or 0) + 1
+                                end
+                            end
                         end
                     end
                 end
@@ -5778,18 +7465,29 @@ function Quests.ScoreBestField(overrideBees)
     end
     for fn, cnt in pairs(overlapCount) do
         if cnt >= 2 and scores[fn] then
-            scores[fn] = scores[fn] + (cnt - 1) * 320
+            scores[fn] = scores[fn] + (cnt - 1) * 420
         end
     end
     Quests.ActiveQuestCount = activeCnt
+
+    -- Midgame Raw-Fruit Deficit Bias: if an immediate unowned gear item (e.g. Mondo Belt Bag 150 SunflowerSeed / Beekeeper's Boots 5 Oil)
+    -- is missing a raw fruit or fruit-backed craftable, add a modest +115 gather bias to its native field!
+    local defField, defBonus = Quests.ComputeGearFruitDeficitField(bees, Cache.GetHoney(), Cache.HasItem, Cache.GetEggCount)
+    if defField and defBonus and scores[defField] ~= nil then
+        scores[defField] = scores[defField] + defBonus
+    end
 
     local bestField = "Sunflower Field"
     local bestScore = -1e9
     local hazMap = BSS.Farm and BSS.Farm.FieldHazardBackoffUntil or nil
     local nowSc = clock()
+    local mondoBlocksMT = (BSS.Mobs and type(BSS.Mobs.IsMondoBlockingMountainTop) == "function") and BSS.Mobs.IsMondoBlockingMountainTop() or false
     for fn, sc in pairs(scores) do
         local effSc = sc
         if hazMap and hazMap[fn] and nowSc < hazMap[fn] then
+            effSc = effSc - 2500
+        end
+        if fn == "Mountain Top Field" and mondoBlocksMT then
             effSc = effSc - 2500
         end
         if effSc > bestScore then
@@ -5823,12 +7521,38 @@ function Quests.FindShareJellyBeanTarget(playersList, overrideBees)
     return nil, nil
 end
 
--- Execute Special Quest Actions (Wind Shrine donation, Gumdrops Goo, Jelly Bean share)
+-- Pure Safe Wind Shrine Donation Picker (unit-testable!):
+-- Supports multi-donation Spirit Bear quests (#9/#10/#16/#18/#19) and NEVER donates Diamond or Star Eggs!
+function Quests.PickSafeWindShrineDonation(list, getEggFn)
+    if type(list) ~= "table" then return nil end
+    for i = 1, #list do
+        local spec = list[i]
+        if type(spec) == "table" and type(spec.item) == "string" and spec.item ~= "Diamond" and spec.item ~= "Star" then
+            local req = tonumber(spec.amount) or 1
+            if (tonumber(getEggFn(spec.item)) or 0) >= req then
+                return spec
+            end
+        end
+    end
+    return nil
+end
+
+-- Pure Quest Active-Item Use Guard (unit-testable!):
+-- Allows Field Dice / Magic Bean / Cloud Vial / Extract ONLY when an active core quest explicitly requires it & player is inside an accessible field!
+function Quests.ShouldUseQuestActiveItem(spec, haveCount, inFarmField, bagPct)
+    if type(spec) ~= "table" or type(spec.activeName) ~= "string" then return false end
+    if not inFarmField then return false end
+    if (tonumber(bagPct) or 0) >= 0.88 then return false end
+    return (tonumber(haveCount) or 0) >= 1
+end
+
+-- Execute Special Quest Actions (Wind Shrine donation, Gumdrops Goo, Jelly Bean share, Quest FieldDice/MagicBean/CloudVial!)
 function Quests.ExecuteSpecialHandlers(preemptPriority)
-    -- 1. Quest Wind Shrine Donation (Quest Override allows using minimum required item safely)
-    if Config.AutoQuestWindShrine and Quests.QuestNeedsWindShrine and Cache.GetBeeCount() >= 35 then
-        local spec = Quests.QuestNeedsWindShrine
-        if Cache.GetEggCount(spec.item) >= spec.amount then
+    -- 1. Quest Wind Shrine Donation (supports multiple donation tasks per quest; NEVER donates Diamond/Star eggs!)
+    if Config.AutoQuestWindShrine and Cache.GetBeeCount() >= 35 then
+        local dList = #Quests.QuestNeedsWindShrines > 0 and Quests.QuestNeedsWindShrines or (Quests.QuestNeedsWindShrine and { Quests.QuestNeedsWindShrine } or nil)
+        local spec = dList and Quests.PickSafeWindShrineDonation(dList, Cache.GetEggCount) or nil
+        if spec then
             local shrine = Cache.Toys["Wind Shrine"]
             if shrine and shrine.pos then
                 Nav.TravelTo(shrine.pos + Vector3.new(0, 3, 0), 18, preemptPriority)
@@ -5842,7 +7566,7 @@ function Quests.ExecuteSpecialHandlers(preemptPriority)
         end
     end
 
-    -- 2. Quest Share Jelly Beans (Spirit Bear #5 & #10)
+    -- 2. Quest Share Jelly Beans (Spirit Bear #5, #10, #12, #15, #20)
     if Quests.QuestNeedsShareBeans and Cache.GetEggCount("JellyBeans") > 0 then
         local playersSvc = Svc.Players
         local plist = (playersSvc and type(playersSvc.GetPlayers) == "function") and playersSvc:GetPlayers() or nil
@@ -5863,8 +7587,25 @@ function Quests.ExecuteSpecialHandlers(preemptPriority)
         end
     end
 
-    -- 3. Quest Goo collection (Gumdrops trigger when inside Goo quest field, respecting upcoming gear Gumdrops reserve!)
-    if Config.AutoQuestGoo and Quests.QuestNeedsGooField then
+    -- 3. Quest Active Consumable Use (Spirit Bear #6/#9/#12/#14/#17/#18 & DBQuest6/8: Field Dice, Magic Bean, Cloud Vial!)
+    if Quests.QuestNeedsUseActiveItem and (clock() - Quests.LastQuestActiveItemAt) >= 8.0 then
+        local uSpec = Quests.QuestNeedsUseActiveItem
+        local _, _, hrpU = Nav.GetCharParts()
+        local curF = hrpU and Nav.FindFieldAtPosition(hrpU.Position) or nil
+        local bagPctU = (BSS.Farm and type(BSS.Farm.GetBagPct) == "function") and BSS.Farm.GetBagPct() or 0
+        if Quests.ShouldUseQuestActiveItem(uSpec, Cache.GetEggCount(uSpec.eggKey), curF ~= nil, bagPctU) then
+            Quests.LastQuestActiveItemAt = clock()
+            local okU = Net.Call1("PlayerActivesCommand", { Name = uSpec.activeName }, 3.0)
+            if okU then
+                Cache.MarkDirty("Eggs")
+                BSS.Log("INFO", "Quest used active item: " .. uSpec.activeName .. " in " .. tostring(curF))
+                return true
+            end
+        end
+    end
+
+    -- 4. Quest Goo collection (supports BOTH Field-specific AND Color-specific White/Blue/Red Goo quests!)
+    if Config.AutoQuestGoo and (Quests.QuestNeedsGooField or Quests.QuestNeedsGooColor) then
         local gumHave = Cache.GetEggCount("Gumdrops")
         local gumKeep = 5
         if BSS.Hive and type(BSS.Hive.ComputeMaterialReserves) == "function" then
@@ -5874,8 +7615,20 @@ function Quests.ExecuteSpecialHandlers(preemptPriority)
         end
         if gumHave > (gumKeep + 2) then
             local _, _, hrp = Nav.GetCharParts()
-            if hrp and Nav.IsPointInField(hrp.Position, Quests.QuestNeedsGooField, 0) then
-                Net.Call1("PlayerActivesCommand", { Name = "Gumdrops" }, 4.5)
+            if hrp then
+                local inMatch = false
+                if Quests.QuestNeedsGooField and Nav.IsPointInField(hrp.Position, Quests.QuestNeedsGooField, 0) then
+                    inMatch = true
+                elseif Quests.QuestNeedsGooColor then
+                    local cf = Nav.FindFieldAtPosition(hrp.Position)
+                    local fDef = cf and Cache.Fields[cf] or nil
+                    if fDef and (fDef.color == Quests.QuestNeedsGooColor or fDef.color == "Mixed") then
+                        inMatch = true
+                    end
+                end
+                if inMatch then
+                    Net.Call1("PlayerActivesCommand", { Name = "Gumdrops" }, 4.5)
+                end
             end
         end
     end
@@ -6036,6 +7789,7 @@ local function CheckInBSSClubGroup()
     Quests.InBSSGroup = false
     return false
 end
+Quests.CheckInBSSClubGroup = CheckInBSSClubGroup
 
 local function GetToyRequirements(toyName)
     local cached = Quests.ToyReqsCache[toyName]
@@ -6092,6 +7846,29 @@ function Quests.IsToyReady(toyName, cdSec, isPlaytime)
     return (curT - last) >= cdSec
 end
 
+-- Pure End-Blue Speedrun toy filter (unit-testable!): trims Red/low-ROI detours while preserving Blue & Ticket multipliers
+function Quests.ShouldUseToyInSpeedrun(toyName, bees, getEggFn, focusSpeedrun)
+    if focusSpeedrun == false then return true, "normal_mode" end
+    local b = tonumber(bees) or 0
+    if toyName == "Red Field Booster" then
+        return false, "speedrun_skip_red_booster"
+    end
+    if toyName == "Free Robo Pass Dispenser" then
+        return false, "speedrun_skip_robo"
+    end
+    if toyName == "Honey Dispenser" and b >= 15 then
+        return false, "speedrun_skip_low_honey"
+    end
+    local eggFn = type(getEggFn) == "function" and getEggFn or Cache.GetEggCount
+    if toyName == "Strawberry Dispenser" and b >= 15 and (tonumber(eggFn("Strawberry")) or 0) >= 150 then
+        return false, "speedrun_skip_strawberry"
+    end
+    if toyName == "Free Ant Pass Dispenser" and (tonumber(eggFn("AntPass")) or 0) >= 2 then
+        return false, "speedrun_have_ant_pass"
+    end
+    return true, "ok"
+end
+
 function Quests.TickToys(preemptPriority)
     if not Config.AutoToys then return false end
     local now = clock()
@@ -6100,19 +7877,24 @@ function Quests.TickToys(preemptPriority)
 
     local bees = Cache.GetBeeCount()
     local stCur = Cache.GetStats(false)
+    local focusSr = Config.FocusBlueSpeedrun ~= false
 
-    -- Priority 0: Quest-requested Toy (STRICTLY only if eligible + accessible!)
-    local qToy = Quests.QuestNeedsToy
-    if type(qToy) == "string" and qToy ~= "" and now >= (Quests.ToyRetryAt[qToy] or 0) then
-        local qRec = Cache.Toys[qToy]
-        if qRec and qRec.pos and Nav.CanAccessPoint(qRec.pos, bees) and Quests.IsToyEligible(qToy, bees, stCur) then
-            local okQT = Nav.TravelTo(qRec.pos + Vector3.new(0, 3, 0), 16, preemptPriority)
-            if okQT then
-                Net.Call1("ToyEvent", qToy, 1.0)
-                Quests.ToyRetryAt[qToy] = clock() + 180
-                Cache.MarkDirty("ToyTimes")
-                BSS.Log("INFO", "Activated Quest Toy: " .. qToy)
-                return true
+    -- Priority 0: ALL Quest-requested Toys (supports multi-toy quests like Smart, Not Hard / Star Journey 2-3 Portals & Boosters / Spirit #13!)
+    for rawQToy, needed in pairs(Quests.QuestNeedsToys) do
+        local qToy = type(rawQToy) == "string" and rawQToy or ""
+        if needed and qToy ~= "" and now >= (Quests.ToyRetryAt[qToy] or 0) then
+            local qRec = Cache.Toys[qToy]
+            if qRec and qRec.pos and Nav.CanAccessPoint(qRec.pos, bees) and Quests.IsToyEligible(qToy, bees, stCur) then
+                local okQT = Nav.TravelTo(qRec.pos + Vector3.new(0, 3, 0), 16, preemptPriority)
+                if okQT then
+                    Net.Call1("ToyEvent", qToy, 1.0)
+                    -- Portals (Red/Blue Portal in Star Journey 2/3) have ~5s reuse; Boosters/Honeystorm use 180s backoff!
+                    local isPortal = string.find(qToy, "Portal", 1, true) ~= nil
+                    Quests.ToyRetryAt[qToy] = clock() + (isPortal and 12 or 180)
+                    Cache.MarkDirty("ToyTimes")
+                    BSS.Log("INFO", "Activated Quest Toy: " .. qToy)
+                    return true
+                end
             end
         end
     end
@@ -6120,7 +7902,8 @@ function Quests.TickToys(preemptPriority)
     for i = 1, #TOY_TARGETS do
         local t = TOY_TARGETS[i]
         local retryAt = Quests.ToyRetryAt[t.name] or 0
-        if now >= retryAt and Config[t.cfg] ~= false and bees >= t.gate and Quests.IsToyReady(t.name, t.cd, t.playtime) then
+        local allowSr = Quests.ShouldUseToyInSpeedrun(t.name, bees, Cache.GetEggCount, focusSr)
+        if allowSr and now >= retryAt and Config[t.cfg] ~= false and bees >= t.gate and Quests.IsToyReady(t.name, t.cd, t.playtime) then
             local rec = Cache.Toys[t.name]
             if rec and rec.pos and Nav.CanAccessPoint(rec.pos, bees) then
                 -- Hard pre-travel eligibility gate: NEVER walk/fly to a dispenser/booster the player does not qualify for!
@@ -6200,8 +7983,58 @@ end
 local MEMORY_GAMES = {
     { name = "Memory Match",         gate = 10, cd = 7200,  cost = 25000,    tiles = 12, pairs = 3 },
     { name = "Mega Memory Match",    gate = 15, cd = 14400, cost = 500000,   tiles = 16, pairs = 5 },
+    { name = "Night Memory Match",   gate = 30, cd = 28800, cost = 5000000,  tiles = 20, pairs = 5, nightOnly = true },
     { name = "Extreme Memory Match", gate = 35, cd = 28800, cost = 25000000, tiles = 20, pairs = 5 },
 }
+
+function Quests.IsNightTime()
+    local lit = Svc.Lighting
+    local ct = lit and tonumber(lit.ClockTime) or nil
+    if ct == nil then return false end
+    return ct >= 18 or ct < 6
+end
+
+-- Pure Midgame Raw-Fruit Deficit Field Finder (unit-testable!):
+-- Scans the next 3 immediate unowned GEAR_DAG items (affordable or <=25M) and returns the native field + modest bias (+115)
+-- whenever a gear item is specifically blocked on SunflowerSeed/Oil, Pineapple/Enzymes, or Blueberry/BlueExtract!
+function Quests.ComputeGearFruitDeficitField(bees, honey, hasItemFn, getEggFn)
+    if not BSS.Hive or type(BSS.Hive.GEAR_DAG) ~= "table" then return nil, 0 end
+    local b = tonumber(bees) or 0
+    if b < 10 or b >= 45 then return nil, 0 end
+    local h = tonumber(honey) or 0
+    local maxH = mmax(25000000, h * 2.5)
+    local gList = BSS.Hive.GEAR_DAG
+    local checked = 0
+    for i = 1, #gList do
+        local g = gList[i]
+        local skipG = (g.earlySkip == true and Config.FocusBlueSpeedrun ~= false)
+            or (g.speedrunSkip == true and Config.FocusBlueSpeedrun ~= false and Config.SkipHoneycombBelt ~= false)
+        if not skipG and b >= g.bees and not hasItemFn(g.cat, g.item) and type(g.mats) == "table" and g.honey <= maxH then
+            checked = checked + 1
+            local mats = g.mats
+            if type(mats.SunflowerSeed) == "number" and (tonumber(getEggFn("SunflowerSeed")) or 0) < mats.SunflowerSeed then
+                return "Sunflower Field", 115
+            end
+            if type(mats.Oil) == "number" and (tonumber(getEggFn("Oil")) or 0) < mats.Oil and (tonumber(getEggFn("SunflowerSeed")) or 0) < 50 then
+                return "Sunflower Field", 115
+            end
+            if type(mats.Pineapple) == "number" and (tonumber(getEggFn("Pineapple")) or 0) < mats.Pineapple and b >= 10 then
+                return "Pineapple Patch", 115
+            end
+            if type(mats.Enzymes) == "number" and (tonumber(getEggFn("Enzymes")) or 0) < mats.Enzymes and (tonumber(getEggFn("Pineapple")) or 0) < 50 and b >= 10 then
+                return "Pineapple Patch", 115
+            end
+            if type(mats.Blueberry) == "number" and (tonumber(getEggFn("Blueberry")) or 0) < mats.Blueberry then
+                return b >= 15 and "Pine Tree Forest" or "Bamboo Field", 115
+            end
+            if type(mats.BlueExtract) == "number" and (tonumber(getEggFn("BlueExtract")) or 0) < mats.BlueExtract and (tonumber(getEggFn("Blueberry")) or 0) < 50 then
+                return b >= 15 and "Pine Tree Forest" or "Bamboo Field", 115
+            end
+            if checked >= 3 then break end
+        end
+    end
+    return nil, 0
+end
 
 local MMRevealed = {}
 
@@ -6224,6 +8057,28 @@ local function WaitForRevealedTile(tileIdx, maxWaitSec)
     return MMRevealed[tileIdx]
 end
 
+-- Pure Early/Mid/End Memory Match ROI Gate (unit-testable!):
+-- Basic MM (25K) runs 10..34 bees (>=350K Honey); skips at 35+ bees UNLESS a Spirit/Science quest requires Match Pairs!
+-- Mega MM (500K) runs 15+ bees (>=3M); Night MM (5M, Night only) runs 30+ bees (>=20M); Extreme MM (25M) runs 35+ bees (>=100M).
+function Quests.ShouldPlayMemoryMatch(gameName, bees, honey, cost, focusSpeedrun, isNight, questNeedsMM)
+    local b = tonumber(bees) or 0
+    local h = tonumber(honey) or 0
+    local c = tonumber(cost) or 0
+    local sr = focusSpeedrun ~= false
+    local qMM = questNeedsMM == true
+    if gameName == "Memory Match" then
+        if sr and b >= 35 and not qMM then return false end
+        return b >= 10 and h >= (qMM and (c * 2) or mmax(350000, c * 8))
+    elseif gameName == "Mega Memory Match" then
+        return b >= 15 and h >= (qMM and (c * 2) or mmax(3000000, c * 6))
+    elseif gameName == "Night Memory Match" then
+        return isNight == true and b >= 30 and h >= (qMM and (c * 2) or mmax(20000000, c * 4))
+    elseif gameName == "Extreme Memory Match" then
+        return b >= 35 and h >= (qMM and (c * 2) or mmax(100000000, c * 4))
+    end
+    return h >= (c * 4)
+end
+
 function Quests.TickMemoryMatch(preemptPriority)
     if not Config.AutoMemoryMatch then return false end
     local now = clock()
@@ -6232,14 +8087,13 @@ function Quests.TickMemoryMatch(preemptPriority)
 
     local bees = Cache.GetBeeCount()
     local honey = Cache.GetHoney()
-    -- In FocusBlueSpeedrun mode, skip early Memory Match until Honey >= 2.5M so Honey Dipper / 25-Bee sprint isn't delayed!
-    if Config.FocusBlueSpeedrun ~= false and honey < 2500000 then
-        return false
-    end
+    local focusSr = Config.FocusBlueSpeedrun ~= false
+    local isNightNow = Quests.IsNightTime()
+    local qMM = Quests.QuestNeedsMemoryMatch == true
     for i = 1, #MEMORY_GAMES do
         local mg = MEMORY_GAMES[i]
         local retryAt = Quests.ToyRetryAt[mg.name] or 0
-        if now >= retryAt and bees >= mg.gate and honey >= (mg.cost * 4) and Quests.IsToyReady(mg.name, mg.cd, false) then
+        if now >= retryAt and bees >= mg.gate and Quests.ShouldPlayMemoryMatch(mg.name, bees, honey, mg.cost, focusSr, isNightNow, qMM) and Quests.IsToyReady(mg.name, mg.cd, false) then
             local rec = Cache.Toys[mg.name]
             if rec and rec.pos and Nav.CanAccessPoint(rec.pos, bees) then
                 local ok = Nav.TravelTo(rec.pos + Vector3.new(0, 3, 0), 16, preemptPriority)
@@ -6316,16 +8170,121 @@ local NECTAR_FIELDS = {
     Motivating = { "Spider Field", "Rose Field", "Mushroom Field", "Stump Field" },
     Satisfying = { "Pumpkin Patch", "Pineapple Patch", "Sunflower Field" },
     Refreshing = { "Blue Flower Field", "Strawberry Field", "Coconut Field" },
+    Invigorating = { "Pepper Patch", "Mountain Top Field", "Cactus Field", "Clover Field" },
 }
 
 local BLUE_NECTAR_ORDER = { "Comforting", "Motivating", "Satisfying", "Refreshing" }
 
-function Quests.SelectNextPlanterPlacement(ownedPlanters, activeFields, nectarSecs, bees, questNectar, fieldDegMap)
+-- Pro 2025/2026 Planter -> Field Affinity Table (maximizes Nectar + Wax + Blue Extract yields!)
+local PLANTER_FIELD_AFFINITY = {
+    ["Hydroponic Planter"] = { ["Pine Tree Forest"] = 1, ["Bamboo Field"] = 1, ["Blue Flower Field"] = 1 },
+    ["Blue Clay Planter"]  = { ["Pine Tree Forest"] = 1, ["Bamboo Field"] = 1, ["Blue Flower Field"] = 1 },
+    ["Red Clay Planter"]   = { ["Rose Field"] = 1, ["Strawberry Field"] = 1, ["Mushroom Field"] = 1, ["Pepper Patch"] = 1 },
+    ["Petal Planter"]      = { ["Pine Tree Forest"] = 1, ["Spider Field"] = 1, ["Pumpkin Patch"] = 1, ["Pineapple Patch"] = 1 },
+    ["Tacky Planter"]      = { ["Sunflower Field"] = 1, ["Dandelion Field"] = 1, ["Pineapple Patch"] = 1, ["Mushroom Field"] = 1 },
+    ["Pesticide Planter"]  = { ["Spider Field"] = 1, ["Bamboo Field"] = 1, ["Strawberry Field"] = 1, ["Pineapple Patch"] = 1 },
+    ["Candy Planter"]      = { ["Stump Field"] = 1, ["Coconut Field"] = 1, ["Strawberry Field"] = 1, ["Pineapple Patch"] = 1 },
+}
+
+local function PickBestPlanterForField(ownedPlanters, targetField)
+    -- Pass 1: highest-tier owned planter WITH field affinity bonus (e.g. Hydroponic/Blue Clay in Pine Tree, Red Clay in Rose!)
+    for i = 1, #PLANTER_TIER do
+        local pName = PLANTER_TIER[i]
+        local aff = PLANTER_FIELD_AFFINITY[pName]
+        if ownedPlanters[pName] and aff and aff[targetField] then
+            return pName
+        end
+    end
+    -- Pass 2: highest-tier owned planter available
+    for i = 1, #PLANTER_TIER do
+        local pName = PLANTER_TIER[i]
+        if ownedPlanters[pName] then
+            return pName
+        end
+    end
+    return nil
+end
+
+-- Pro 2025/2026 Guaranteed Planter Bonus Drops (100% growth -> free Glue, Swirled Wax & Caustic Wax!):
+--  - Candy Planter @ Stump Field (3x -> +10 Glue, 7d CD)
+--  - Red Clay Planter @ Pine Tree Forest (1x Swirled Wax + Comforting Nectar, 7d CD)
+--  - Plastic Planter @ Rose Field (1x Caustic Wax, 30d CD)
+--  - Blue Clay Planter @ Spider Field (1x Swirled Wax + Motivating Nectar, 30d CD)
+--  - Plastic Planter @ Coconut Field (1x Swirled Wax, 30d CD, 35+ bees)
+local PLANTER_BONUS_COMBOS = {
+    { planter = "Candy Planter",     field = "Stump Field",      bees = 10, cd = 0,       needComf = 14400 },
+    { planter = "Red Clay Planter",  field = "Pine Tree Forest", bees = 15, cd = 604800,  needComf = 0     },
+    { planter = "Plastic Planter",   field = "Rose Field",       bees = 15, cd = 2592000, needComf = 14400 },
+    { planter = "Blue Clay Planter", field = "Spider Field",     bees = 10, cd = 2592000, needComf = 14400 },
+    { planter = "Plastic Planter",   field = "Coconut Field",    bees = 35, cd = 2592000, needComf = 14400 },
+}
+
+local function IsBonusCombo(planterName, fieldName)
+    for i = 1, #PLANTER_BONUS_COMBOS do
+        local c = PLANTER_BONUS_COMBOS[i]
+        if c.planter == planterName and c.field == fieldName then
+            return true
+        end
+    end
+    return false
+end
+
+function Quests.PickPlanterBonusDrop(ownedPlanters, activeFields, nectarSecs, bees, lastMap, nowSec)
+    if not Config.PlanterBonusDropMode then return nil, nil end
+    local comf = tonumber(nectarSecs and nectarSecs.Comforting) or 0
+    local lm = type(lastMap) == "table" and lastMap or Quests.PlanterBonusLastAt
+    local nowT = tonumber(nowSec) or Cache.GetOsTime()
+    for i = 1, #PLANTER_BONUS_COMBOS do
+        local c = PLANTER_BONUS_COMBOS[i]
+        if bees >= c.bees and ownedPlanters[c.planter] and not activeFields[c.field] and comf >= c.needComf and Nav.CanAccessField(c.field, bees) then
+            local bKey = c.planter .. "|" .. c.field
+            local prev = tonumber(lm[bKey]) or 0
+            if c.cd <= 0 or prev <= 0 or (nowT - prev) >= c.cd then
+                return c.planter, c.field
+            end
+        end
+    end
+    return nil, nil
+end
+
+function Quests.SelectNextPlanterPlacement(ownedPlanters, activeFields, nectarSecs, bees, questNectar, fieldDegMap, questPlanterFields)
     -- 0. Quest Puffshrooms priority: Ticket Planter (100% Puffshroom spawn)
     if Quests.QuestNeedsPuffshrooms and ownedPlanters["Ticket Planter"] then
         local pref = (Nav.CanAccessField("Pine Tree Forest", bees) and not activeFields["Pine Tree Forest"]) and "Pine Tree Forest" or "Sunflower Field"
         if Nav.CanAccessField(pref, bees) and not activeFields[pref] then
             return "Ticket Planter", pref, true
+        end
+    end
+
+    -- 0b. Exact Field-Specific Planter Quest priority (e.g. DBQuest2 "Planter In Spider Field" / "Planter In Mushroom Field")!
+    -- Prefers a quest planter field that ALSO produces questNectar (e.g. Spider Field = Motivating + Planter In Spider Field!).
+    if type(questPlanterFields) == "table" and next(questPlanterFields) ~= nil then
+        local bestQuestField = nil
+        local nectarList = questNectar and NECTAR_FIELDS[questNectar] or nil
+        if nectarList then
+            for i = 1, #nectarList do
+                local fn = nectarList[i]
+                if questPlanterFields[fn] and Nav.CanAccessField(fn, bees) and not activeFields[fn] then
+                    bestQuestField = fn
+                    break
+                end
+            end
+        end
+        if not bestQuestField then
+            for fn, needed in pairs(questPlanterFields) do
+                if needed and Nav.CanAccessField(fn, bees) and not activeFields[fn] then
+                    bestQuestField = fn
+                    break
+                end
+            end
+        end
+        if bestQuestField then
+            for i = 1, #PLANTER_TIER do
+                local pName = PLANTER_TIER[i]
+                if ownedPlanters[pName] then
+                    return pName, bestQuestField, false
+                end
+            end
         end
     end
 
@@ -6337,8 +8296,14 @@ function Quests.SelectNextPlanterPlacement(ownedPlanters, activeFields, nectarSe
         for i = 1, #BLUE_NECTAR_ORDER do
             local nName = BLUE_NECTAR_ORDER[i]
             local sec = tonumber(nectarSecs[nName]) or 0
-            -- Comforting gets priority weight (-7200s virtual offset)
-            local eff = nName == "Comforting" and (sec - 7200) or sec
+            -- Phase-aware Comforting priority bias (-7200s early -> -10800s in P4/P5 Blue Pivot!)
+            local phaseProfN = (BSS.Farm and type(BSS.Farm.GetPhaseProfile) == "function") and BSS.Farm.GetPhaseProfile(BSS.Stats.Phase) or nil
+            local cBias = (phaseProfN and phaseProfN.comfortingBiasSec) or 7200
+            local eff = nName == "Comforting" and (sec - cBias) or sec
+            -- P3_PreSSA45 Coconut Canister Vial Ramp: boost Refreshing Nectar until 2 Refreshing Vials are condensed!
+            if nName == "Refreshing" and bees >= 35 and not Cache.HasItem("Accessory", "Coconut Canister") and Cache.GetEggCount("RefreshingVial") < 2 then
+                eff = eff - 9000
+            end
             if eff < lowestSec then
                 lowestSec = eff
                 wantNectar = nName
@@ -6346,10 +8311,11 @@ function Quests.SelectNextPlanterPlacement(ownedPlanters, activeFields, nectarSe
         end
     end
 
-    -- 2. Guaranteed Bonus Drop check: Candy Planter in Stump Field (+10 Glue every 3x)
-    if Config.PlanterBonusDropMode and ownedPlanters["Candy Planter"] and bees >= 10 and not activeFields["Stump Field"] then
-        if (tonumber(nectarSecs.Comforting) or 0) >= 14400 then
-            return "Candy Planter", "Stump Field", true
+    -- 2. Guaranteed Bonus Drop check (never overrides an active quest Nectar requirement!)
+    if not questNectar then
+        local bonusP, bonusF = Quests.PickPlanterBonusDrop(ownedPlanters, activeFields, nectarSecs, bees, Quests.PlanterBonusLastAt, Cache.GetOsTime())
+        if bonusP and bonusF then
+            return bonusP, bonusF, true
         end
     end
 
@@ -6379,19 +8345,26 @@ function Quests.SelectNextPlanterPlacement(ownedPlanters, activeFields, nectarSe
     end
     if not targetField then return nil, nil, false end
 
-    -- 4. Pick best owned planter available
-    for i = 1, #PLANTER_TIER do
-        local pName = PLANTER_TIER[i]
-        if ownedPlanters[pName] then
-            return pName, targetField, false
-        end
+    -- 4. Pick best owned planter for targetField (field-affinity bonus first, then highest tier!)
+    local bestP = PickBestPlanterForField(ownedPlanters, targetField)
+    if bestP then
+        return bestP, targetField, false
     end
     return nil, nil, false
 end
 
-function Quests.ShouldHarvestPlanter(growthPct, isSmoking, isBonusSlot, minBlueNectarSec)
+function Quests.ShouldHarvestPlanter(growthPct, isSmoking, isBonusSlot, minBlueNectarSec, isFastPlanter, isQuestPlanterField, hasPendingQuestPlanterField)
     if isSmoking and Quests.QuestNeedsPuffshrooms then return true end
     if growthPct >= 1.0 then return true end
+    -- Fast finish for Dapper Bear "Collect Tokens from Planters" (in required quest field at >=25%, or rotate non-quest Paper Planter at >=20%!)
+    if not isBonusSlot and isFastPlanter == true then
+        if Quests.QuestNeedsPlanterTokens and (isQuestPlanterField == true or not hasPendingQuestPlanterField) and growthPct >= 0.25 then
+            return true
+        end
+        if hasPendingQuestPlanterField == true and isQuestPlanterField ~= true and growthPct >= 0.20 then
+            return true
+        end
+    end
     local partialThr = tonumber(Config.PlanterPartialHarvestNectarSec) or 21600
     if not isBonusSlot and minBlueNectarSec < partialThr and growthPct >= 0.45 then
         return true
@@ -6401,16 +8374,39 @@ end
 
 local rawGetUpvalue = type(getupvalue) == "function" and getupvalue or (type(debug) == "table" and rawget(debug, "getupvalue") or nil)
 
+-- Normalize live LocalPlanters Type ("Plastic" -> "Plastic Planter", "Blue Clay" -> "Blue Clay Planter")
+function Quests.NormalizePlanterDisplayName(rawType, potModel)
+    if potModel ~= nil and type(potModel) ~= "string" then
+        local okN, nm = pcall(tostring, potModel)
+        if okN and type(nm) == "string" and string.find(nm, "Planter", 1, true) then
+            return nm
+        end
+    end
+    local s = tostring(rawType or "")
+    if s == "" then return "" end
+    if string.find(s, "Planter", 1, true) then return s end
+    if s == "Plenty" then return "The Planter Of Plenty" end
+    return s .. " Planter"
+end
+
+-- Extract table from either executor getupvalue(fn,1)->(val) OR Lua debug.getupvalue(fn,1)->(name,val)!
+function Quests.ExtractUpvalueTable(r1, r2)
+    if type(r1) == "table" then return r1 end
+    if type(r2) == "table" then return r2 end
+    return nil
+end
+
 local function CollectActivePlanters(lpMod)
     local out = {}
     if type(lpMod) ~= "table" then return out end
-    -- Live BSS stores active own planters in LocalPlanters.CheckForNearbyHarvestablePlanters upvalue #1 (u29)
+    -- Live BSS stores active planters in LocalPlanters.CheckForNearbyHarvestablePlanters upvalue #1; filter IsMine == true!
     if rawGetUpvalue and type(lpMod.CheckForNearbyHarvestablePlanters) == "function" then
-        local okU, _, upTbl = pcall(rawGetUpvalue, lpMod.CheckForNearbyHarvestablePlanters, 1)
-        if okU and type(upTbl) == "table" then
+        local okU, r1, r2 = pcall(rawGetUpvalue, lpMod.CheckForNearbyHarvestablePlanters, 1)
+        local upTbl = okU and Quests.ExtractUpvalueTable(r1, r2) or nil
+        if type(upTbl) == "table" then
             for i = 1, #upTbl do
                 local v = upTbl[i]
-                if type(v) == "table" and v.Active ~= false and v.ActorID ~= nil then
+                if type(v) == "table" and v.Active ~= false and v.ActorID ~= nil and v.IsMine ~= false then
                     out[#out + 1] = v
                 end
             end
@@ -6424,6 +8420,20 @@ local function CollectActivePlanters(lpMod)
         end
     end
     return out
+end
+
+function Quests.GetActivePlanterSnapshot()
+    local lpMod = Cache.GetMod("LocalPlanters")
+    local list = CollectActivePlanters(lpMod)
+    local byName = {}
+    for i = 1, #list do
+        local v = list[i]
+        local pName = Quests.NormalizePlanterDisplayName(v.Type, v.PotModel)
+        if pName ~= "" then
+            byName[pName] = true
+        end
+    end
+    return #list, byName
 end
 
 function Quests.TickPlantersAndNectars(preemptPriority)
@@ -6444,33 +8454,68 @@ function Quests.TickPlantersAndNectars(preemptPriority)
     -- 1. Inspect LocalPlanters for active planters to harvest
     local lpMod = Cache.GetMod("LocalPlanters")
     local activeList = CollectActivePlanters(lpMod)
-    local activeCount = 0
+    local activeCount = #activeList
+    Quests.ActivePlanterCount = activeCount
     local activeFields = {}
     local activeTypes = {}
     local fieldDegMap = {}
-    for i = 1, #activeList do
+    local qPlanterFields = Quests.QuestNeedsPlanterFields
+    local hasPendingQField = false
+    for qFn, qNeed in pairs(qPlanterFields) do
+        if qNeed and Nav.CanAccessField(qFn, bees) then
+            local alreadyPlantedThere = false
+            for ai = 1, activeCount do
+                local av = activeList[ai]
+                local afn = type(av.Field) == "string" and av.Field or (av.Pos and Nav.FindFieldAtPosition(av.Pos) or "")
+                if afn == qFn then
+                    alreadyPlantedThere = true
+                    break
+                end
+            end
+            if not alreadyPlantedThere then
+                hasPendingQField = true
+                break
+            end
+        end
+    end
+    for i = 1, activeCount do
         local v = activeList[i]
-        activeCount = activeCount + 1
         local fName = type(v.Field) == "string" and v.Field or (v.Pos and Nav.FindFieldAtPosition(v.Pos) or "")
-        local pType = tostring(v.Type or "")
+        local pType = Quests.NormalizePlanterDisplayName(v.Type, v.PotModel)
         local growth = tonumber(v.GrowthPercent) or 0
         local smoking = v.Puffshroom == true
-        local isBonus = (pType == "Candy Planter" and fName == "Stump Field")
+        local isBonus = IsBonusCombo(pType, fName)
         if fName ~= "" then
             activeFields[fName] = true
             fieldDegMap[fName] = tonumber(v.FieldDeg) or 0
         end
-        activeTypes[pType] = true
+        if pType ~= "" then
+            activeTypes[pType] = true
+        end
 
-        if Quests.ShouldHarvestPlanter(growth, smoking, isBonus, minNectar) then
-            if fName ~= "" and Nav.CanAccessField(fName) then
+        local isQPlanterField = (fName ~= "" and qPlanterFields[fName] == true)
+        if Quests.ShouldHarvestPlanter(growth, smoking, isBonus, minNectar, pType == "Paper Planter", isQPlanterField, hasPendingQField) then
+            local lootPos = (typeof(v.Pos) == "Vector3" and v.Pos) or (fName ~= "" and Nav.GetFieldCenter(fName)) or nil
+            if typeof(v.Pos) == "Vector3" and Nav.CanAccessPoint(v.Pos, bees) then
+                Nav.TravelTo(v.Pos + Vector3.new(0, 3, 0), 16, preemptPriority)
+            elseif fName ~= "" and Nav.CanAccessField(fName) then
                 Nav.TravelToField(fName, preemptPriority)
             end
             local okH = Net.Call1("PlanterModelCollect", v.ActorID, 1.0)
             if okH then
                 BSS.Stats.PlantersHarvested = BSS.Stats.PlantersHarvested + 1
+                if isBonus and growth >= 1.0 then
+                    Quests.PlanterBonusLastAt[pType .. "|" .. fName] = Cache.GetOsTime()
+                end
                 Cache.MarkDirty()
-                twait(0.6)
+                BSS.Log("INFO", "Harvested " .. pType .. " in " .. (fName ~= "" and fName or "field") .. " (" .. tostring(math.floor(growth * 100)) .. "%)")
+                twait(0.85)
+                -- Scoop ALL dropped Planter tokens (Nectar, Wax, Extracts, Magic Beans, DBQuest1 Planter Tokens!)
+                if lootPos and BSS.Mobs and type(BSS.Mobs.CollectLootInRadius) == "function" then
+                    BSS.Mobs.CollectLootInRadius(lootPos, 48, 6.0, preemptPriority)
+                end
+                -- Replant quickly on next upkeep pass instead of waiting a full 40s!
+                Quests.LastPlanterAt = clock() - 36
                 return true
             end
         end
@@ -6484,19 +8529,51 @@ function Quests.TickPlantersAndNectars(preemptPriority)
         end
         for i = 1, #PLANTER_TIER do
             local pName = PLANTER_TIER[i]
-            local key = string.gsub(pName, " ", "")
-            if not activeTypes[pName] and (Cache.GetEggCount(key) > 0 or Cache.GetEggCount(pName) > 0) then
+            local exactKey = Cache.ResolvePlanterEggKey(pName)
+            local compactKey = string.gsub(pName, " ", "")
+            if not activeTypes[pName] and (Cache.GetEggCount(exactKey) > 0 or Cache.GetEggCount(compactKey) > 0 or Cache.GetEggCount(pName) > 0) then
                 owned[pName] = true
             end
         end
-        local pName, targetField = Quests.SelectNextPlanterPlacement(owned, activeFields, nectarSecs, bees, Quests.QuestNeedsNectar, fieldDegMap)
+        local pName, targetField = Quests.SelectNextPlanterPlacement(owned, activeFields, nectarSecs, bees, Quests.QuestNeedsNectar, fieldDegMap, qPlanterFields)
         if pName and targetField then
             local okT = Nav.TravelToField(targetField, preemptPriority)
             if okT then
+                -- CRITICAL SERVER-SYNC FIX: wait grounded & walk 3 studs inside targetField so Roblox replicates targetField to server
+                -- BEFORE calling PlayerActivesCommand (prevents server planting in the previous field like Pineapple/Clover!)
+                local _, humP, hrpP = Nav.GetCharParts()
+                if not hrpP or not Nav.IsPointInField(hrpP.Position, targetField, 4) then
+                    Quests.LastPlanterAt = clock() - 25
+                    return false
+                end
+                if humP then
+                    local fcP = Nav.GetFieldCenter(targetField)
+                    if fcP then
+                        Nav.EnsureUpright()
+                        humP:MoveTo(Nav.ClampToField(fcP + Vector3.new(3, 0, 2), targetField, 6))
+                    end
+                end
+                twait(0.45)
+                local exactKeyP = Cache.ResolvePlanterEggKey(pName)
+                local beforeInv = Cache.GetEggCount(exactKeyP)
                 Net.Call1("PlayerActivesCommand", { Name = pName }, 1.0)
-                Cache.MarkDirty()
-                BSS.Log("INFO", "Planted " .. pName .. " in " .. targetField)
-                return true
+                twait(0.65)
+                Cache.MarkDirty("Eggs")
+                Cache.GetStats(true)
+                local afterList = CollectActivePlanters(lpMod)
+                local afterInv = Cache.GetEggCount(exactKeyP)
+                Quests.ActivePlanterCount = #afterList
+                if #afterList > activeCount or afterInv < beforeInv then
+                    BSS.Log("INFO", "Planted " .. pName .. " in " .. targetField)
+                    -- If another planter slot is still free, allow fast follow-up planting on next upkeep pass!
+                    if #afterList < 3 then
+                        Quests.LastPlanterAt = clock() - 30
+                    end
+                    return true
+                end
+                -- Server did not register plant yet (e.g. edge/cooldown): back off cleanly instead of double-logging!
+                Quests.LastPlanterAt = clock() - 22
+                return false
             end
         end
     end
@@ -6553,21 +8630,54 @@ local BLENDER_RECIPES = {
     PurplePotion  = { time = 300, ings = { { "Neonberry", 3 }, { "RedExtract", 3 }, { "BlueExtract", 3 }, { "Glue", 3 } } },
     SwirledWax    = { time = 300, ings = { { "HardWax", 3 }, { "SoftWax", 9 }, { "PurplePotion", 6 }, { "RoyalJelly", 3333 } } },
     CausticWax    = { time = 300, ings = { { "HardWax", 5 }, { "Enzymes", 5 }, { "Neonberry", 25 }, { "RoyalJelly", 5252 } } },
+    SuperSmoothie = { time = 300, ings = { { "Neonberry", 3 }, { "StarJelly", 3 }, { "PurplePotion", 3 }, { "TropicalDrink", 6 } } },
     Gumdrops      = { time = 300, ings = { { "Blueberry", 3 }, { "Strawberry", 3 }, { "Pineapple", 3 } } },
     MoonCharm     = { time = 300, ings = { { "Pineapple", 5 }, { "Gumdrops", 5 }, { "RoyalJelly", 1 } } },
     StarJelly     = { time = 300, ings = { { "RoyalJelly", 100 }, { "Glitter", 3 } } },
 }
 Quests.BLENDER_RECIPES = BLENDER_RECIPES
 
-local END_BLUE_STOCKPILE = {
-    { recipe = "BlueExtract",   target = 260, extraRaw = 120, minRJ = 60 },
-    { recipe = "Oil",           target = 160, extraRaw = 120, minRJ = 60 },
-    { recipe = "Enzymes",       target = 160, extraRaw = 120, minRJ = 60 },
-    { recipe = "Glue",          target = 120, extraRaw = 80,  minRJ = 60 },
-    { recipe = "Glitter",       target = 110, extraRaw = 100, minRJ = 0  },
-    { recipe = "RedExtract",    target = 100, extraRaw = 150, minRJ = 80 },
-    { recipe = "TropicalDrink", target = 60,  extraRaw = 20,  minRJ = 0  },
+local PHASE_STOCKPILES = {
+    early = {
+        { recipe = "BlueExtract",   target = 60,   extraRaw = 80,  minRJ = 25 },
+        { recipe = "Enzymes",       target = 60,   extraRaw = 80,  minRJ = 25 },
+        { recipe = "Oil",           target = 60,   extraRaw = 80,  minRJ = 25 },
+        { recipe = "Glue",          target = 55,   extraRaw = 60,  minRJ = 25 },
+        { recipe = "Glitter",       target = 25,   extraRaw = 50,  minRJ = 0  },
+        { recipe = "RedExtract",    target = 20,   extraRaw = 120, minRJ = 40 },
+    },
+    mid = {
+        { recipe = "BlueExtract",   target = 260,  extraRaw = 120, minRJ = 50 },
+        { recipe = "Oil",           target = 160,  extraRaw = 120, minRJ = 50 },
+        { recipe = "Enzymes",       target = 160,  extraRaw = 120, minRJ = 50 },
+        { recipe = "Glue",          target = 120,  extraRaw = 80,  minRJ = 50 },
+        { recipe = "Glitter",       target = 110,  extraRaw = 100, minRJ = 0  },
+        { recipe = "TropicalDrink", target = 150,  extraRaw = 20,  minRJ = 0  },
+        { recipe = "RedExtract",    target = 150,  extraRaw = 150, minRJ = 70 },
+    },
+    endgame = {
+        { recipe = "BlueExtract",   target = 1500, extraRaw = 150, minRJ = 80   },
+        { recipe = "Glue",          target = 500,  extraRaw = 100, minRJ = 80   },
+        { recipe = "Glitter",       target = 250,  extraRaw = 100, minRJ = 0    },
+        { recipe = "TropicalDrink", target = 150,  extraRaw = 20,  minRJ = 0    },
+        { recipe = "SoftWax",       target = 500,  extraRaw = 50,  minRJ = 80   },
+        { recipe = "HardWax",       target = 60,   extraRaw = 30,  minRJ = 120  },
+        { recipe = "RedExtract",    target = 250,  extraRaw = 150, minRJ = 100  },
+        { recipe = "PurplePotion",  target = 50,   extraRaw = 20,  minRJ = 0    },
+        { recipe = "CausticWax",    target = 25,   extraRaw = 10,  minRJ = 6000 },
+        { recipe = "SuperSmoothie", target = 50,   extraRaw = 5,   minRJ = 0    },
+        { recipe = "SwirledWax",    target = 75,   extraRaw = 10,  minRJ = 4000 },
+    },
 }
+
+function Quests.GetPhaseBlenderStockpile(phase, bees)
+    if phase == "P4_BluePivot" or phase == "P5_EndBlue50" then
+        return PHASE_STOCKPILES.endgame
+    elseif phase == "P3_PreSSA45" or (tonumber(bees) or 0) >= 35 then
+        return PHASE_STOCKPILES.mid
+    end
+    return PHASE_STOCKPILES.early
+end
 
 -- Pure verified Blender completion evaluator (matches live BlenderGui elapsed >= Count * Time + 5s safety margin!)
 function Quests.IsBlenderOrderComplete(bs, playtimeNow, recipeTime)
@@ -6595,7 +8705,8 @@ local function ComputeMaxCraftBatch(recipeName, getEggFn, reserves, ignoreReserv
         if not ignoreReserves then
             keep = (type(reserves) == "table" and tonumber(reserves[key])) or 0
             if key == "RoyalJelly" then
-                keep = mmax(keep, tonumber(minRJFloor) or 10)
+                local rjFloor = tonumber(minRJFloor) or 10
+                keep = (rjFloor <= 10) and rjFloor or mmax(keep, rjFloor)
             elseif key == "MagicBean" then
                 keep = mmax(keep, 5)
             elseif type(extraRawFloor) == "number" and extraRawFloor > 0 then
@@ -6610,17 +8721,43 @@ local function ComputeMaxCraftBatch(recipeName, getEggFn, reserves, ignoreReserv
     return mmax(0, maxB)
 end
 
--- Pure Pro-Human Auto-Craft Decision Brain (unit-testable!):
--- Priority 1: Active Quest Craft -> Priority 2: Missing mats for next GEAR_DAG/PLANTER_DAG -> Priority 3: End-Blue 24/7 stockpile!
-function Quests.ComputeNextCraftOrder(getEggFn, reserves, missingCrafted, questCraft, bees)
+-- Pure Pro-Human Phase-Aware Auto-Craft Decision Brain (unit-testable!):
+-- Priority 1: Active Quest Craft (supports generic "ANY" -> crafts needed gear mat first, else ZERO-RJ Gumdrops in batch!)
+-- Priority 2: Missing mats for next GEAR_DAG/PLANTER_DAG -> Priority 3: Phase-tuned End-Blue 24/7 stockpile!
+function Quests.ComputeNextCraftOrder(getEggFn, reserves, missingCrafted, questCraft, bees, phase, questCraftAmount)
     local b = tonumber(bees) or 0
     if b < 15 then return nil, 0, nil end
+    local qAmt = mmax(1, mmin(15, tonumber(questCraftAmount) or 1))
 
-    -- Priority 1: Active Quest requires crafting a specific item
-    if type(questCraft) == "string" and BLENDER_RECIPES[questCraft] then
-        local batch = ComputeMaxCraftBatch(questCraft, getEggFn, reserves, true, 0, 0, 1)
-        if batch >= 1 then
-            return questCraft, 1, "Quest"
+    -- Priority 1: Active Quest requires crafting ingredients with the Blender
+    if type(questCraft) == "string" then
+        if questCraft == "ANY" then
+            -- Pro Human Trick: if an upcoming gear mat is affordable right now, craft it for double value; else craft ZERO-RJ Gumdrops!
+            if type(missingCrafted) == "table" then
+                for i = 1, #missingCrafted do
+                    local m = missingCrafted[i]
+                    if type(m) == "table" and type(m.mat) == "string" and BLENDER_RECIPES[m.mat] then
+                        local have = tonumber(getEggFn(m.mat)) or 0
+                        local deficit = (tonumber(m.need) or 0) - have
+                        if deficit >= 1 then
+                            local gearRjFloor = (b < 35) and 5 or 8
+                            local batchG = ComputeMaxCraftBatch(m.mat, getEggFn, reserves, false, 0, gearRjFloor, mmin(qAmt, deficit))
+                            if batchG >= 1 then
+                                return m.mat, batchG, "Quest+Gear"
+                            end
+                        end
+                    end
+                end
+            end
+            local batchGum = ComputeMaxCraftBatch("Gumdrops", getEggFn, reserves, true, 0, 0, qAmt)
+            if batchGum >= 1 then
+                return "Gumdrops", batchGum, "Quest(ZeroRJ)"
+            end
+        elseif BLENDER_RECIPES[questCraft] then
+            local batch = ComputeMaxCraftBatch(questCraft, getEggFn, reserves, true, 0, 0, qAmt)
+            if batch >= 1 then
+                return questCraft, batch, "Quest"
+            end
         end
     end
 
@@ -6632,8 +8769,9 @@ function Quests.ComputeNextCraftOrder(getEggFn, reserves, missingCrafted, questC
                 local have = tonumber(getEggFn(m.mat)) or 0
                 local deficit = (tonumber(m.need) or 0) - have
                 if deficit >= 1 then
-                    -- Keep >= 8 RJ reserve when crafting immediate gear mats (never zero out RJ!)
-                    local batch = ComputeMaxCraftBatch(m.mat, getEggFn, reserves, false, 0, 8, mmin(10, deficit))
+                    -- Keep >= 5 RJ reserve before 35 bees (unblocks immediate Oil/Enzymes gear crafting!), >= 8 RJ at 35+ bees!
+                    local gearRjFloor = (b < 35) and 5 or 8
+                    local batch = ComputeMaxCraftBatch(m.mat, getEggFn, reserves, false, 0, gearRjFloor, mmin(10, deficit))
                     if batch >= 1 then
                         return m.mat, batch, tostring(m.forItem or "Gear")
                     end
@@ -6642,10 +8780,11 @@ function Quests.ComputeNextCraftOrder(getEggFn, reserves, missingCrafted, questC
         end
     end
 
-    -- Priority 3: 24/7 End-Blue material stockpile (25+ bees, or huge surplus of raw mats + RJ >= 60!)
+    -- Priority 3: 24/7 Phase-Aware End-Blue material stockpile (P2 Bubble/Cobalt -> P3 Petal/Diamond/Coco -> P4/P5 GummyBoots/Hydro/TidePopper!)
     if b >= 25 or (tonumber(getEggFn("RoyalJelly")) or 0) >= 70 then
-        for i = 1, #END_BLUE_STOCKPILE do
-            local s = END_BLUE_STOCKPILE[i]
+        local stockList = Quests.GetPhaseBlenderStockpile(phase or BSS.Stats.Phase, b)
+        for i = 1, #stockList do
+            local s = stockList[i]
             local have = tonumber(getEggFn(s.recipe)) or 0
             local deficit = s.target - have
             if deficit >= 1 then
@@ -6706,7 +8845,7 @@ function Quests.TickBlender(preemptPriority)
         local hasVic = (vicLv > 0) or Cache.HasItem("Eggs", "ViciousBee")
         reserves, missingCrafted = BSS.Hive.ComputeMaterialReserves(Cache.HasItem, Cache.GetEggCount, bees, hasVic)
     end
-    local recipe, batch, reason = Quests.ComputeNextCraftOrder(Cache.GetEggCount, reserves, missingCrafted, Quests.QuestNeedsCraft, bees)
+    local recipe, batch, reason = Quests.ComputeNextCraftOrder(Cache.GetEggCount, reserves, missingCrafted, Quests.QuestNeedsCraft, bees, BSS.Stats.Phase, Quests.QuestNeedsCraftAmount)
     if not recipe or batch < 1 then
         if type(missingCrafted) == "table" and missingCrafted[1] then
             BSS.Stats.CraftPlan = "Need " .. tostring(missingCrafted[1].mat)
@@ -6768,6 +8907,8 @@ local Hive = {
     LastBrainAt = -1e9,
     LastFeedAt = -1e9,
     LastTreatBuyAt = -1e9,
+    LastBulkTreatAt = -1e9,
+    LastMutationAt = -1e9,
     LastAmuletAt = -1e9,
     LastBuyAmuletAt = -1e9,
     LastEarlyRollAt = -1e9,
@@ -6776,6 +8917,7 @@ local Hive = {
     LastBeequipAt = -1e9,
     LastStickerStackAt = -1e9,
     PromosDone = false,
+    TriedPromos = {},
 }
 BSS.Hive = Hive
 
@@ -6815,17 +8957,32 @@ function Hive.ComputeMaterialReserves(hasItemFn, getEggFn, bees, hasVicious)
         reserves.StarJelly = 25
     end
     if not hasTide and b >= 35 then
-        reserves.SwirledWax = 75
+        local hasHydro = (tonumber(getEggFn("HydroponicPlanter")) or 0) > 0 or (tonumber(getEggFn("Hydroponic Planter")) or 0) > 0
+        -- Pro Meta: Hydroponic Planter FIRST before Tide Popper (Hydroponic accelerates BE/Wax/Nectar 3x!)
+        if not hasHydro then
+            reserves.CausticWax = mmax(reserves.CausticWax or 0, 25)
+            reserves.SuperSmoothie = mmax(reserves.SuperSmoothie or 0, 5)
+        else
+            reserves.SwirledWax = mmax(reserves.SwirledWax or 0, 75)
+            reserves.SuperSmoothie = mmax(reserves.SuperSmoothie or 0, 50)
+        end
     end
     if not hasVicious then
         reserves.Stinger = 250
     end
 
-    local function AccumulateItem(itemName, mats)
+    local function AccumulateItem(itemName, mats, reserveRawFruits)
         if type(mats) ~= "table" then return end
         for mat, req in pairs(mats) do
             if type(req) == "number" and req > 0 then
-                reserves[mat] = (reserves[mat] or 0) + req
+                local isRawFruit = (mat == "Blueberry" or mat == "Strawberry" or mat == "Pineapple" or mat == "SunflowerSeed")
+                if (not isRawFruit) or reserveRawFruits then
+                    if mat == "Stinger" and not hasVicious then
+                        reserves.Stinger = mmax(reserves.Stinger or 0, 250)
+                    else
+                        reserves[mat] = (reserves[mat] or 0) + req
+                    end
+                end
                 if CRAFTABLE_MATS[mat] then
                     local have = tonumber(getEggFn(mat)) or 0
                     if have < req then
@@ -6847,15 +9004,19 @@ function Hive.ComputeMaterialReserves(hasItemFn, getEggFn, bees, hasVicious)
         end
     end
 
+    -- Count ONLY mat-bearing gear items so mat-less Collectors/Sprinklers never push Beekeeper's Mask / Bubble Mask out of Blender lookahead!
     local gearFound = 0
     local gList = Hive.GEAR_DAG
     if type(gList) == "table" then
         for i = 1, #gList do
             local g = gList[i]
-            if g.bees <= (b + 15) and not hasItemFn(g.cat, g.item) then
-                AccumulateItem(g.item, g.mats)
+            local skipGear = (g.speedrunSkip == true and Config.FocusBlueSpeedrun ~= false and Config.SkipHoneycombBelt ~= false)
+                or (g.earlySkip == true and Config.FocusBlueSpeedrun ~= false)
+                or (g.requiresVicious == true and hasVicious == false)
+            if not skipGear and g.bees <= (b + 15) and not hasItemFn(g.cat, g.item) and type(g.mats) == "table" then
                 gearFound = gearFound + 1
-                if gearFound >= 4 then break end
+                AccumulateItem(g.item, g.mats, gearFound <= 3)
+                if gearFound >= 6 then break end
             end
         end
     end
@@ -6865,9 +9026,13 @@ function Hive.ComputeMaterialReserves(hasItemFn, getEggFn, bees, hasVicious)
     if type(pList) == "table" then
         for i = 1, #pList do
             local p = pList[i]
-            local key = string.gsub(p.item, " ", "")
-            if p.bees <= (b + 10) and (tonumber(getEggFn(key)) or 0) == 0 and (tonumber(getEggFn(p.item)) or 0) == 0 then
-                AccumulateItem(p.item, p.mats)
+            local exactKey = Cache.ResolvePlanterEggKey(p.item)
+            local compactKey = string.gsub(p.item, " ", "")
+            if p.bees <= (b + 10)
+                and (tonumber(getEggFn(exactKey)) or 0) == 0
+                and (tonumber(getEggFn(compactKey)) or 0) == 0
+                and (tonumber(getEggFn(p.item)) or 0) == 0 then
+                AccumulateItem(p.item, p.mats, true)
                 planFound = planFound + 1
                 if planFound >= 2 then break end
             end
@@ -6987,24 +9152,24 @@ end
 
 -- 3. End-Blue Progression DAG (100% live-verified placeVersion 1994 prices & mats)
 local GEAR_DAG = {
-    -- Phase 1: Early tools + bags + Dapper Shop Gate (Hiking Boots + Propeller Hat!)
+    -- Phase 1: Early tools + bags + Dapper Shop Gate (Speedrun skips 5 filler traps: Magnet/Canister/Super-Scooper/Parachute/Elite Barrel = saves 1.22M Honey!)
     { cat = "Accessory",  item = "Jar",                   honey = 650,         bees = 0 },
     { cat = "Collector",  item = "Rake",                  honey = 800,         bees = 0 },
     { cat = "Collector",  item = "Clippers",              honey = 2200,        bees = 0 },
     { cat = "Accessory",  item = "Basic Boots",           honey = 4400,        bees = 0,  mats = { SunflowerSeed = 3, Blueberry = 3 } },
-    { cat = "Collector",  item = "Magnet",                honey = 5500,        bees = 0 },
+    { cat = "Collector",  item = "Magnet",                honey = 5500,        bees = 0,  earlySkip = true },
     { cat = "Accessory",  item = "Backpack",              honey = 5500,        bees = 0 },
     { cat = "Accessory",  item = "Belt Pocket",           honey = 14000,       bees = 0,  mats = { SunflowerSeed = 10 } },
     { cat = "Collector",  item = "Vacuum",                honey = 14000,       bees = 0 },
-    { cat = "Accessory",  item = "Canister",              honey = 22000,       bees = 5 },
+    { cat = "Accessory",  item = "Canister",              honey = 22000,       bees = 5,  earlySkip = true },
     { cat = "Accessory",  item = "Helmet",                honey = 30000,       bees = 0,  mats = { Pineapple = 5, MoonCharm = 1 } },
-    { cat = "Collector",  item = "Super-Scooper",         honey = 40000,       bees = 5 },
+    { cat = "Collector",  item = "Super-Scooper",         honey = 40000,       bees = 5,  earlySkip = true },
     { cat = "Accessory",  item = "Mega-Jug",              honey = 50000,       bees = 10 },
     { cat = "Collector",  item = "Pulsar",                honey = 125000,      bees = 10 },
     { cat = "Accessory",  item = "Compressor",            honey = 160000,      bees = 10 },
     { cat = "Accessory",  item = "Belt Bag",              honey = 440000,      bees = 10, mats = { Pineapple = 50, SunflowerSeed = 50, Stinger = 3 } },
-    { cat = "Parachute",  item = "Parachute",             honey = 500000,      bees = 10 },
-    { cat = "Accessory",  item = "Elite Barrel",          honey = 650000,      bees = 10 },
+    { cat = "Parachute",  item = "Parachute",             honey = 500000,      bees = 10, earlySkip = true },
+    { cat = "Accessory",  item = "Elite Barrel",          honey = 650000,      bees = 10, earlySkip = true },
     { cat = "Accessory",  item = "Red Guard",             honey = 750000,      bees = 10, mats = { Strawberry = 50, RoyalJelly = 1, Stinger = 1 } },
     { cat = "Accessory",  item = "Blue Guard",            honey = 1000000,     bees = 10, mats = { Blueberry = 50, RoyalJelly = 1, MoonCharm = 3 } },
     { cat = "Sprinkler",  item = "Basic Sprinkler",       honey = 1111111,     bees = 10 },
@@ -7014,33 +9179,38 @@ local GEAR_DAG = {
     { cat = "Accessory",  item = "Propeller Hat",         honey = 2500000,     bees = 10, mats = { Gumdrops = 25, Pineapple = 100, MoonCharm = 5 } },
     { cat = "Collector",  item = "Bubble Wand",           honey = 3500000,     bees = 10 },
     { cat = "Parachute",  item = "Glider",                honey = 5000000,     bees = 15 },
-    { cat = "Accessory",  item = "Mondo Belt Bag",        honey = 12400000,    bees = 25, mats = { SoftWax = 1, Pineapple = 150, SunflowerSeed = 150, Stinger = 10 } },
     { cat = "Accessory",  item = "Blue Port-O-Hive",      honey = 12500000,    bees = 10, mats = { BlueExtract = 2, SoftWax = 2 } },
+    { cat = "Accessory",  item = "Mondo Belt Bag",        honey = 12400000,    bees = 25, mats = { SoftWax = 1, Pineapple = 150, SunflowerSeed = 150, Stinger = 10 } },
     -- Phase 2: Mountain Top & Mid Blue (skips Spark Staff & Honey Mask!)
+    { cat = "Collector",  item = "Golden Rake",           honey = 20000000,    bees = 25 },
     { cat = "Accessory",  item = "Beekeeper's Boots",     honey = 15000000,    bees = 25, mats = { Oil = 5, BlueExtract = 3, RedExtract = 3 } },
     { cat = "Accessory",  item = "Beekeeper's Mask",      honey = 20000000,    bees = 25, mats = { Enzymes = 5, Glue = 3, Glitter = 1 } },
-    { cat = "Collector",  item = "Golden Rake",           honey = 20000000,    bees = 25 },
     { cat = "Sprinkler",  item = "Silver Soakers",        honey = 22222222,    bees = 15 },
-    { cat = "Collector",  item = "Porcelain Dipper",      honey = 150000000,   bees = 25 },
-    { cat = "Accessory",  item = "Porcelain Port-O-Hive", honey = 250000000,   bees = 25, mats = { Glitter = 3, SoftWax = 3, MoonCharm = 10 } },
+    -- Pro Speedrun skips Honeycomb Belt (saves 50 Glue + 50 Enzymes + 25 Oil -> goes straight from Mondo Belt Bag to Petal Belt!)
+    { cat = "Accessory",  item = "Honeycomb Belt",        honey = 75000000,    bees = 20, mats = { Enzymes = 50, Glue = 50, Oil = 25 }, speedrunSkip = true },
     { cat = "Accessory",  item = "Bubble Mask",           honey = 100000000,   bees = 15, mats = { BlueExtract = 50, Blueberry = 500, Glitter = 15, Oil = 25 } },
-    { cat = "Accessory",  item = "Honeycomb Belt",        honey = 75000000,    bees = 20, mats = { Enzymes = 50, Glue = 50, Oil = 25 } },
-    { cat = "Accessory",  item = "Cobalt Guard",          honey = 200000000,   bees = 20, mats = { BlueExtract = 100, Stinger = 100, Enzymes = 50, Glitter = 25 } },
+    { cat = "Collector",  item = "Porcelain Dipper",      honey = 150000000,   bees = 25 },
+    -- Hard Pro Stinger Lock: NEVER spend 100 Stingers on Cobalt Guard before owning Vicious Bee (250 Stingers)!
+    { cat = "Accessory",  item = "Cobalt Guard",          honey = 200000000,   bees = 20, mats = { BlueExtract = 100, Stinger = 100, Enzymes = 50, Glitter = 25 }, requiresVicious = true },
+    { cat = "Accessory",  item = "Porcelain Port-O-Hive", honey = 250000000,   bees = 25, mats = { Glitter = 3, SoftWax = 3, MoonCharm = 10 } },
     { cat = "Sprinkler",  item = "Golden Gushers",        honey = 333333333,   bees = 25 },
-    -- Phase 3: End-Blue Core (Petal Belt #1 -> Diamond Mask -> Coconut Canister -> Clogs)
-    { cat = "Accessory",  item = "Petal Belt",            honey = 15000000000, bees = 35, mats = { SpiritPetal = 1, StarJelly = 25, Glitter = 50, Glue = 100 } },
+    -- Phase 3: End-Blue Core (Diamond Mask 5B #1 -> Petal Belt 15B -> Coconut Canister 25B -> Coconut Clogs [locked behind Canister!])
     { cat = "Accessory",  item = "Diamond Mask",          honey = 5000000000,  bees = 35, mats = { BlueExtract = 250, Oil = 150, Glitter = 100, Diamond = 5, ComfortingVial = 1 } },
+    { cat = "Accessory",  item = "Petal Belt",            honey = 15000000000, bees = 35, mats = { SpiritPetal = 1, StarJelly = 25, Glitter = 50, Glue = 100 } },
     { cat = "Accessory",  item = "Coconut Canister",      honey = 25000000000, bees = 35, mats = { TropicalDrink = 150, BlueExtract = 150, RedExtract = 150, RefreshingVial = 2 } },
-    { cat = "Accessory",  item = "Coconut Clogs",         honey = 10000000000, bees = 35, mats = { Coconut = 150, TropicalDrink = 50, Glue = 100, Oil = 100, RefreshingVial = 1 } },
+    -- Pro 35->45 Rule: NEVER spend 50 Tropical Drinks + 100 Glue + 100 Oil on Coconut Clogs before owning Coconut Canister!
+    { cat = "Accessory",  item = "Coconut Clogs",         honey = 10000000000, bees = 35, mats = { Coconut = 150, TropicalDrink = 50, Glue = 100, Oil = 100, RefreshingVial = 1 }, requiresItem = { cat = "Accessory", item = "Coconut Canister" } },
     { cat = "Sprinkler",  item = "Diamond Drenchers",     honey = 4444444444,  bees = 35 },
     { cat = "Sprinkler",  item = "The Supreme Saturator", honey = 55555555555, bees = 35 },
-    { cat = "Collector",  item = "Petal Wand",            honey = 1500000000,  bees = 35, mats = { SpiritPetal = 1, StarJelly = 10, Glitter = 25, Enzymes = 75 } },
-    { cat = "Accessory",  item = "Gummy Boots",           honey = 100000000000,bees = 35, mats = { Glue = 500, Glitter = 250, RedExtract = 250, BlueExtract = 250, SatisfyingVial = 1, MotivatingVial = 1 } },
+    { cat = "Collector",  item = "Petal Wand",            honey = 1500000000,    bees = 35, mats = { SpiritPetal = 1, StarJelly = 10, Glitter = 25, Enzymes = 75 }, requiresItem = { cat = "Accessory", item = "Petal Belt" } },
+    -- Pro 2025/2026 Endgame Order: Tide Popper BEFORE Gummy Boots (never burn 500 Glue / 250 BE / 250 Glitter on Boots before Tide Popper!)
+    { cat = "Collector",  item = "Tide Popper",           honey = 2500000000000, bees = 35, mats = { BlueExtract = 1500, Stinger = 150, TropicalDrink = 150, SwirledWax = 75, SuperSmoothie = 50 }, buckoQuests = 250, requiresVicious = true },
+    { cat = "Accessory",  item = "Gummy Boots",           honey = 100000000000,  bees = 35, mats = { Glue = 500, Glitter = 250, RedExtract = 250, BlueExtract = 250, SatisfyingVial = 1, MotivatingVial = 1 }, requiresItem = { cat = "Collector", item = "Tide Popper" } },
 }
 
 local PLANTER_DAG = {
     { item = "Plastic Planter",    honey = 750000,       bees = 10, mats = { MagicBean = 3, SoftWax = 1 } },
-    { item = "Candy Planter",      honey = 5000000,      bees = 10, mats = { MagicBean = 5, Gumdrops = 30, SoftWax = 5 } },
+    { item = "Candy Planter",      honey = 5000000,      bees = 10, mats = { MagicBean = 5, Gumdrops = 30, JellyBeans = 3, SoftWax = 5 } },
     { item = "Blue Clay Planter",  honey = 10000000,     bees = 15, mats = { MagicBean = 5, BlueExtract = 15, SoftWax = 20 } },
     { item = "Red Clay Planter",   honey = 10000000,     bees = 15, mats = { MagicBean = 5, RedExtract = 15, SoftWax = 20 } },
     { item = "Tacky Planter",      honey = 50000000,     bees = 15, mats = { MagicBean = 10, PurplePotion = 1, HardWax = 5, SoftWax = 20 } },
@@ -7050,13 +9220,154 @@ local PLANTER_DAG = {
 Hive.GEAR_DAG = GEAR_DAG
 Hive.PLANTER_DAG = PLANTER_DAG
 
+-- Optimal End-Blue Ticket Event Order: Tabby (500) -> Cobalt (250, unlocks 5/5 Blue Booster!) -> Festive (500) ->
+-- StarTreat #1 (1000 -> Gift Tabby!) -> Puppy (500) -> StarTreats (1000 -> Gift Gummy/Festive/Puppy/Vicious/Mythics!) -> Photon (500)
 local TICKET_EVENT_ORDER = {
-    { egg = "TabbyBee",   cost = 500 },
-    { egg = "CobaltBee",  cost = 250 },
-    { egg = "FestiveBee", cost = 500 },
-    { egg = "PuppyBee",   cost = 500 },
-    { egg = "PhotonBee",  cost = 500 },
+    { egg = "TabbyBee",   bee = "Tabby",   cost = 500 },
+    { egg = "CobaltBee",  bee = "Cobalt",  cost = 250 },
+    { egg = "FestiveBee", bee = "Festive", cost = 500 },
+    { egg = "PuppyBee",   bee = "Puppy",   cost = 500 },
+    { egg = "PhotonBee",  bee = "Photon",  cost = 500 },
 }
+
+-- Strict End-Blue Star Treat Priority (NEVER wastes Star Treat on Common/Rare/Epic/Legendary bees!)
+local STAR_TREAT_EVENT_PRIORITY = {
+    Tabby = 100,
+    Bear = 95,
+    Gummy = 90,
+    Festive = 85,
+    Puppy = 80,
+    Vicious = 75,
+    Windy = 70,
+    Digital = 68,
+}
+
+local STAR_TREAT_LATE_PRIORITY = {
+    Buoyant = 55,
+    Tadpole = 52,
+    Fuzzy = 50,
+    Cobalt = 42,
+    Photon = 40,
+}
+
+-- Pure Pro Star Treat Target Selector (unit-testable!):
+-- Priority 1: Core ungifted Event Bees (Tabby -> Bear -> Gummy -> Festive -> Puppy -> Vicious -> Windy -> Digital)
+-- Priority 2: End-Blue Mythics (Buoyant/Tadpole/Fuzzy) & Cobalt/Photon ONLY once ALL owned core Event Bees are Gifted AND (SSA sprint < 40 or End-Blue pivot)!
+-- NEVER feeds Star Treat to any Common/Rare/Epic/Legendary bee (holds safely until Tabby/Event hatches!).
+function Hive.PickStarTreatTarget(cells, giftedDisc, phase, beesCount)
+    if type(cells) ~= "table" or #cells == 0 then return nil end
+    local gDisc = tonumber(giftedDisc) or 0
+    local bCnt = tonumber(beesCount) or #cells
+    local bestCore = nil
+    local bestCorePri = -1
+    local bestLate = nil
+    local bestLatePri = -1
+
+    for i = 1, #cells do
+        local c = cells[i]
+        if type(c) == "table" and not c.gifted and type(c.bee) == "string" then
+            local corePri = STAR_TREAT_EVENT_PRIORITY[c.bee]
+            if corePri then
+                -- Puppy Bee moves ahead of Vicious once >= 30 bees or Lv10+ (bulk Treat discount!), slightly lower before 30 bees
+                if c.bee == "Puppy" and bCnt < 30 and (tonumber(c.lvl) or 1) < 10 then
+                    corePri = 65
+                end
+                if corePri > bestCorePri then
+                    bestCorePri = corePri
+                    bestCore = c
+                end
+            else
+                local latePri = STAR_TREAT_LATE_PRIORITY[c.bee]
+                if latePri and (gDisc < 40 or phase == "P4_BluePivot" or phase == "P5_EndBlue50") then
+                    if latePri > bestLatePri then
+                        bestLatePri = latePri
+                        bestLate = c
+                    end
+                end
+            end
+        end
+    end
+
+    if bestCore ~= nil then
+        return bestCore
+    end
+    return bestLate
+end
+
+-- Pure Pro End-Blue Ticket Tent Purchase Planner (unit-testable!):
+-- Sequence:
+--  1. TabbyBee (500) -> 2. CobaltBee (250) -> 3. FestiveBee (500)
+--  4. StarTreat (1000) to Gift Tabby FIRST before Puppy/Photon (if Tabby is in hive & ungifted & no StarTreat in bag!)
+--  5. PuppyBee (500)
+--  6. StarTreat (1000) for any remaining ungifted Event Bee / SSA Mythic target!
+--  7. PhotonBee (500) ONLY after core Event Bees & Tabby/Festive/Puppy are covered (or SSA needs it)
+function Hive.ComputeNextTicketPurchase(tickets, st, cells, giftedCounts, giftedDisc, phase, hasItemFn, getEggFn)
+    local tix = tonumber(tickets) or 0
+    local function OwnsEvent(eggKey, beeName)
+        return hasItemFn("Eggs", eggKey)
+            or (tonumber(getEggFn(eggKey)) or 0) > 0
+            or (tonumber(getEggFn(eggKey .. "Jelly")) or 0) > 0
+            or Hive.HasDiscoveredBee(st, beeName)
+    end
+
+    -- Phase A: Essential first 3 Ticket Event Bees (Tabby 500 -> Cobalt 250 -> Festive 500)
+    local first3 = {
+        { egg = "TabbyBee",   bee = "Tabby",   cost = 500 },
+        { egg = "CobaltBee",  bee = "Cobalt",  cost = 250 },
+        { egg = "FestiveBee", bee = "Festive", cost = 500 },
+    }
+    for i = 1, #first3 do
+        local ev = first3[i]
+        if not OwnsEvent(ev.egg, ev.bee) then
+            if tix >= ev.cost then
+                return ev.egg, ev.cost, "core_event"
+            end
+            return nil, ev.cost, "saving_" .. ev.egg
+        end
+    end
+
+    -- Phase B: Gift Tabby Bee FIRST with Star Treat (1000 Tickets) BEFORE buying Puppy/Photon!
+    local haveStarTreat = tonumber(getEggFn("StarTreat")) or 0
+    local tabbyGifted = type(giftedCounts) == "table" and (giftedCounts.Tabby or 0) >= 1
+    if not tabbyGifted and haveStarTreat == 0 then
+        local stTarget = Hive.PickStarTreatTarget(cells, giftedDisc, phase, #cells)
+        if stTarget and stTarget.bee == "Tabby" then
+            if tix >= 1000 then
+                return "StarTreat", 1000, "gift_tabby"
+            end
+            return nil, 1000, "saving_StarTreat_Tabby"
+        end
+    end
+
+    -- Phase C: Puppy Bee (500 Tickets — +20% Bond From Treats + SSA slot!)
+    if not OwnsEvent("PuppyBee", "Puppy") then
+        if tix >= 500 then
+            return "PuppyBee", 500, "core_event"
+        end
+        return nil, 500, "saving_PuppyBee"
+    end
+
+    -- Phase D: Smart Star Treat Buyer (1000 Tickets -> gifts Gummy -> Festive -> Puppy -> Vicious -> Mythics/SSA!)
+    if haveStarTreat == 0 then
+        local stTarget = Hive.PickStarTreatTarget(cells, giftedDisc, phase, #cells)
+        if stTarget ~= nil then
+            if tix >= 1000 then
+                return "StarTreat", 1000, "gift_" .. tostring(stTarget.bee)
+            end
+            return nil, 1000, "saving_StarTreat_" .. tostring(stTarget.bee)
+        end
+    end
+
+    -- Phase E: Photon Bee (500 Tickets) once core Event Bees are owned & gifted!
+    if not OwnsEvent("PhotonBee", "Photon") then
+        if tix >= 500 then
+            return "PhotonBee", 500, "ssa_event"
+        end
+        return nil, 500, "saving_PhotonBee"
+    end
+
+    return nil, 0, "done"
+end
 
 local function HasMats(mats)
     if type(mats) ~= "table" then return true end
@@ -7284,6 +9595,26 @@ function Hive.ShouldBuyNextHiveSlot(unlocked, bees, honey, hasSSA)
     return false, cost
 end
 
+-- Smart 30/35-Bee Gate vs Gear Balance (unit-testable!):
+-- Buys Hive Slots #26..#45 immediately when affordable AND either:
+--   1) pushing a major gate (29->30 or 34->35), OR
+--   2) slotCost <= nextGearHoney * 0.45 (cheap slot compared to next big gear — never delays Blue Port-O-Hive 12.5M for Slot #27 7.75M!), OR
+--   3) honey >= slotCost + nextGearHoney (plenty of surplus!)
+function Hive.ShouldBuySlotBalanced(unlocked, bees, honey, hasSSA, nextGearHoney)
+    local canBuy, cost = Hive.ShouldBuyNextHiveSlot(unlocked, bees, honey, hasSSA)
+    if not canBuy then return false, cost end
+    local ng = tonumber(nextGearHoney) or 1e18
+    if ng >= 1e17 then return true, cost end
+    local nextSlot = (tonumber(unlocked) or 25) + 1
+    if nextSlot == 30 or nextSlot == 35 then
+        return true, cost
+    end
+    if cost <= (ng * 0.45) or (tonumber(honey) or 0) >= (cost + ng) then
+        return true, cost
+    end
+    return false, cost
+end
+
 function Hive.ShouldBuyTicketFromDispenser(ticketCost, honeyPerHour)
     if not Config.AutoTicketDispenser then return false end
     local cost = tonumber(ticketCost) or 0
@@ -7323,12 +9654,13 @@ function Hive.GetEggHoneyCost(eggType, st)
     return 0
 end
 
--- Pro-human Bee Gate Sprint: when 1 bee away from unlocking a major zone gate (5/10/15/20/25/30/35), prioritize the bee!
+-- Pro-human Bee Gate Sprint: sprint Bees #2..#5 straight to 5-Bee Zone (after Jar+Rake), and whenever 1 bee away from any gate (5/10/15/20/25/30/35)!
 function Hive.ShouldSprintBeeGate(bees, unlocked)
     local b = tonumber(bees) or 0
     local u = tonumber(unlocked) or 0
     if b >= u then return false end
-    return b == 4 or b == 9 or b == 14 or b == 19 or b == 24 or b == 29 or b == 34
+    if b >= 1 and b <= 4 then return true end
+    return b == 9 or b == 14 or b == 19 or b == 24 or b == 29 or b == 34
 end
 
 -- Pro-human ROI Savings Brain: hold Basic Egg purchases when close to a high-multiplier Collector or Container
@@ -7358,36 +9690,192 @@ function Hive.ShouldHoldForCollector(bees, honey, basicCost, hasItemFn, hasMatsF
 end
 
 -- Pro-human Ticket Dispenser evaluator: buy cheap Tickets toward Tabby/Cobalt/Festive/Puppy/Photon
--- NEVER drains Phase 1 gear/Mountain Top savings: requires (>=25 bees OR nextGear >= 5M) AND cost <= 3.5% of next gear!
-function Hive.ShouldBuyTicketNow(ticketCost, honey, honeyPerHour, tickets, missingEventBee, holdingForGear, nextGearHoney, bees)
+-- NEVER drains Phase 1 / Early Phase 2 gear savings (Mondo Belt / Blue Port-O-Hive / Golden Rake / empty Hive Slots)!
+-- Requires: no empty Hive Slot, nextGear >= 50M, ticketCost <= 5% of current Honey, AND <= 4 min of Honey/hr income!
+function Hive.ShouldBuyTicketNow(ticketCost, honey, honeyPerHour, tickets, missingEventBee, holdingForGear, nextGearHoney, bees, unlocked)
     if not Config.AutoTicketDispenser then return false end
     if holdingForGear then return false end
     local cost = tonumber(ticketCost) or 0
     local h = tonumber(honey) or 0
     local tix = tonumber(tickets) or 0
     local b = tonumber(bees) or 0
+    local u = tonumber(unlocked) or b
     local nextG = tonumber(nextGearHoney) or 0
-    if cost <= 0 or h < cost * 3 then return false end
+    if cost <= 0 or b < u then return false end
     if not missingEventBee and tix >= 1000 then return false end
-    -- Hard Phase-1 gear sprint protection: NEVER slow down Honey Dipper / 25-Bee Mountain Top / Hiking Boots / Propeller Hat!
-    if b < 25 and nextG < 5000000 then return false end
-    if nextG > 0 and nextG < 1e17 and cost > (nextG * 0.035) then return false end
+    -- Tabby Bee Finish Bridge: when within 15 Tickets of Tabby Bee (485..499) and Ticket is affordable (<=8% Honey @ 490+, <=5% @ 485+), unlock Tabby immediately!
+    local tabbyCap = tix >= 490 and 0.08 or 0.05
+    local tabbyBridge = missingEventBee and b >= 25 and tix >= 485 and tix < 500 and cost <= (h * tabbyCap)
+    -- Hard protection: never buy Honey->Tickets before Golden Rake / Blue Port-O-Hive tier (nextGear >= 50M), except Tabby Bridge!
+    if not tabbyBridge and (b < 25 or (nextG > 0 and nextG < 50000000)) then return false end
+    if tabbyBridge then
+        return true
+    end
+    -- Never spend more than 5% of current Honey on a single Ticket (prevents trapping Honey below next gear cost!)
+    if cost > (h * 0.05) then return false end
     local hph = tonumber(honeyPerHour) or 0
     if hph > 0 then
-        return Hive.ShouldBuyTicketFromDispenser(cost, hph)
+        return cost <= (hph / 60) * 4
     end
-    return cost <= (h * 0.12)
+    return cost <= (h * 0.02)
 end
 
--- Pro-human Mid/Endgame Royal Jelly Shop evaluator (35+ bees, >=50M Honey, low RJ)
-function Hive.ShouldBuyRoyalJellyFromShop(rjCost, honey, rjCount, bees, holdingForGear)
-    if holdingForGear then return false end
+-- Live BSS stores st.DiscoveredBees as an array ({"Tabby", ...}), while mocks may use a map ({Tabby = true}).
+function Hive.HasDiscoveredBee(st, beeName)
+    if type(st) ~= "table" or type(beeName) ~= "string" then return false end
+    local disc = st.DiscoveredBees
+    if type(disc) == "table" then
+        if disc[beeName] ~= nil and disc[beeName] ~= false then return true end
+        for i = 1, #disc do
+            if disc[i] == beeName then return true end
+        end
+    end
+    if type(st.Honeycomb) == "table" then
+        for _, col in pairs(st.Honeycomb) do
+            if type(col) == "table" then
+                for _, cell in pairs(col) do
+                    if Cache.GetCellBeeType(cell) == beeName then
+                        return true
+                    end
+                end
+            end
+        end
+    end
+    return false
+end
+
+-- Pro-human Phase-Aware Royal Jelly Shop Evaluator (unit-testable!):
+-- P2_Mid35 (25..34 bees): buys cheap RJ (up to 45) when >=25M Honey (or up to 15 RJ at >=20M when immediate gear Blender needs RJ!)
+-- P3_PreSSA45 (35+ bees, >=50M): buys up to 500 RJ (for SSA gifted discovery + Blender)
+-- P4_BluePivot / P5_EndBlue50 (Pop Star SSA owned, need Buoyant/Tadpole, >=50B Honey): buys bulk RJ batches up to 25,000 RJ!
+function Hive.ShouldBuyRoyalJellyFromShop(rjCost, honey, rjCount, bees, holdingForGear, phase, needBlueMythics, missingGearMatCount)
+    if holdingForGear then return false, 0 end
     local b = tonumber(bees) or 0
     local h = tonumber(honey) or 0
     local c = tonumber(rjCost) or 0
     local rj = tonumber(rjCount) or 0
-    if b < 35 or h < 50000000 or c <= 0 or rj >= 150 then return false end
-    return c <= (h * 0.04)
+    if b < 25 or c <= 0 then return false, 0 end
+
+    if b < 35 then
+        local missMats = tonumber(missingGearMatCount) or 0
+        if missMats > 0 and rj < 15 and h >= 20000000 and c <= (h * 0.05) then
+            local batchM = mmin(5, mmin(15 - rj, mfloor((h * 0.10) / c)))
+            if batchM >= 1 then return true, batchM end
+        end
+        if h >= 25000000 and rj < 45 and c <= (h * 0.04) then
+            local batch2 = mmin(5, mmin(45 - rj, mfloor((h * 0.08) / c)))
+            if batch2 >= 1 then return true, batch2 end
+        end
+        return false, 0
+    end
+
+    if (phase == "P4_BluePivot" or phase == "P5_EndBlue50") and needBlueMythics == true then
+        if h < 50000000000 or rj >= 25000 then return false, 0 end
+        -- Keep >= 25B Honey buffer; buy up to 1,000 RJ per batch (<= 10% of surplus Honey!)
+        local spendable = mmin(h - 25000000000, h * 0.10)
+        local batch = mmin(1000, mmin(25000 - rj, mfloor(spendable / c)))
+        if batch >= 1 then
+            return true, batch
+        end
+        return false, 0
+    end
+
+    -- P3_PreSSA45: scale RJ cap & batch size with Honey (500 RJ @ 50M..1B; 2,500 RJ @ 1B+ so 40/40 Gifted sprint never crawls!)
+    if phase == "P3_PreSSA45" and h >= 1000000000 then
+        local cap3 = 2500
+        if rj >= cap3 then return false, 0 end
+        local batch3 = mmin(250, mmin(cap3 - rj, mfloor((h * 0.08) / c)))
+        if batch3 >= 1 then
+            return true, batch3
+        end
+        return false, 0
+    end
+
+    local cap = (phase == "P3_PreSSA45") and 500 or 150
+    if h < 50000000 or rj >= cap then return false, 0 end
+    if c <= (h * 0.04) then
+        local batch = (h >= 500000000) and mmin(25, cap - rj) or 1
+        return true, mmax(1, batch)
+    end
+    return false, 0
+end
+
+-- Pure P3+ Gifted Basic Egg Auto-Buyer (unblocks ROLL_BASIC_GIFTED when all hive slots are full!)
+function Hive.ShouldBuyBasicEggForGiftedRoll(phase, bees, unlocked, hasBasicGifted, basicEggs, rjCount, honey, savingForGear, basicCost)
+    if savingForGear or hasBasicGifted then return false end
+    if phase ~= "P3_PreSSA45" and phase ~= "P4_BluePivot" and phase ~= "P5_EndBlue50" then return false end
+    local b = tonumber(bees) or 0
+    local u = tonumber(unlocked) or 25
+    local h = tonumber(honey) or 0
+    local bc = tonumber(basicCost) or 10000000
+    if b < 35 or b < u or (tonumber(basicEggs) or 0) > 0 or (tonumber(rjCount) or 0) < 5 then
+        return false
+    end
+    return h >= 500000000 and bc <= (h * 0.05)
+end
+
+-- Pure Phase-Aware Bulk Hive Leveler (unit-testable!):
+-- P2_Mid35 -> Lv8 | P3_PreSSA45 -> Vicious Lv12 / Hive Lv10 | P4_BluePivot (requires Gifted Puppy!) -> Lv17 | P5_EndBlue50 -> Lv20!
+function Hive.ComputeBulkLevelTreatBuy(phase, honey, minLv, vicLv, hasGiftedPuppy, savingForGear, singleTreatCost)
+    if savingForGear then return 0 end
+    local h = tonumber(honey) or 0
+    local mLv = tonumber(minLv) or 1
+    local vLv = tonumber(vicLv) or 0
+    local c1 = mmax(1000, tonumber(singleTreatCost) or 10000)
+
+    if phase == "P2_Mid35" then
+        if (mLv < 8 or (vLv > 0 and vLv < 10)) and h >= 40000000 then
+            local amt = mmin(100, mfloor((h * 0.04) / c1))
+            return amt >= 25 and amt or 0
+        end
+    elseif phase == "P3_PreSSA45" then
+        if ((vLv > 0 and vLv < 12) or mLv < 10) and h >= 150000000 then
+            local amt = mmin(500, mfloor((h * 0.05) / c1))
+            return amt >= 50 and amt or 0
+        elseif mLv < 12 and (hasGiftedPuppy or h >= 1500000000) and h >= 1500000000 then
+            -- Push 35..45 hive cleanly to Lv11-12 so all bees hit Lv12 Coconut Crab reliably!
+            local amt = mmin(2500, mfloor((h * 0.05) / c1))
+            return amt >= 200 and amt or 0
+        end
+    elseif phase == "P4_BluePivot" then
+        if hasGiftedPuppy and mLv < 17 and h >= 5000000000 then
+            local amt = mmin(10000, mfloor((h * 0.06) / c1))
+            return amt >= 500 and amt or 0
+        end
+    elseif phase == "P5_EndBlue50" then
+        if hasGiftedPuppy and mLv < 20 and h >= 100000000000 then
+            local amt = mmin(100000, mfloor((h * 0.05) / c1))
+            return amt >= 5000 and amt or 0
+        end
+    end
+    return 0
+end
+
+-- Pure Gear Dependency & Speedrun Skip Guard (unit-testable!):
+-- Enforces Petal Belt before Petal Wand, Tide Popper (250 Bucko) before Gummy Boots, Vicious Bee (250 Stingers) before Cobalt Guard,
+-- and skips Honeycomb Belt + 5 early filler traps in FocusBlueSpeedrun!
+function Hive.IsGearPrerequisiteMet(g, hasItemFn, buckoDoneCount, hasVicious)
+    if type(g) ~= "table" then return false end
+    if g.earlySkip == true and Config.FocusBlueSpeedrun ~= false then
+        return false
+    end
+    if g.speedrunSkip == true and Config.FocusBlueSpeedrun ~= false and Config.SkipHoneycombBelt ~= false then
+        return false
+    end
+    if g.requiresVicious == true and hasVicious == false then
+        return false
+    end
+    if type(g.requiresItem) == "table" then
+        if not hasItemFn(g.requiresItem.cat, g.requiresItem.item) then
+            return false
+        end
+    end
+    if type(g.buckoQuests) == "number" and g.buckoQuests > 0 then
+        if (tonumber(buckoDoneCount) or 0) < g.buckoQuests then
+            return false
+        end
+    end
+    return true
 end
 
 local function FormatGoalHoney(n)
@@ -7406,7 +9894,9 @@ function Hive.ComputeNextGoalSummary(bees, unlocked, hasItemFn)
     end
     for i = 1, #GEAR_DAG do
         local g = GEAR_DAG[i]
-        if b >= g.bees and not hasItemFn(g.cat, g.item) then
+        local skipGear = (g.speedrunSkip == true and Config.FocusBlueSpeedrun ~= false and Config.SkipHoneycombBelt ~= false)
+            or (g.earlySkip == true and Config.FocusBlueSpeedrun ~= false)
+        if not skipGear and b >= g.bees and not hasItemFn(g.cat, g.item) then
             return g.item .. " (" .. FormatGoalHoney(g.honey) .. ")"
         end
     end
@@ -7430,19 +9920,23 @@ function Hive.TickShopDAG()
     Hive.LastShopAt = now
 
     local honey = Cache.GetHoney()
-    local bees = Cache.GetBeeCount()
+    local bees, _, _, vicLvNow = Cache.CountBeesAndStats()
     local unlocked = Cache.GetUnlockedCells()
     local st = Cache.GetStats(false)
     local hasSSA = Hive.HasEquippedSSA(st)
+    local hasViciousNow = (vicLvNow > 0) or Cache.HasItem("Eggs", "ViciousBee") or Hive.HasDiscoveredBee(st, "Vicious")
     BSS.Stats.AIPlan = Hive.ComputeNextGoalSummary(bees, unlocked, Cache.HasItem)
 
-    -- 1. Priority early gear BEFORE expensive eggs (Jar 650 gives huge instant farm boost)
+    -- 1. Priority early gear BEFORE expensive eggs (Jar 650 + Rake 800 give huge instant 0->5 boot speed!)
     if not Cache.HasItem("Accessory", "Jar") and Hive.CanAffordItem("Accessory", "Jar", 650, nil) then
         if Hive.TryBuyItem("Accessory", "Jar", 1) then return true end
     end
+    if not Cache.HasItem("Collector", "Rake") and Hive.CanAffordItem("Collector", "Rake", 800, nil) then
+        if Hive.TryBuyItem("Collector", "Rake", 1) then return true end
+    end
 
-    -- 2. Pro-human ROI comparison: Bee Gate Sprint (5/10/15/20/25/30/35) FIRST, else Collectors/Containers 1.45x over marginal eggs!
-    local wantBasicEgg = bees < unlocked and unlocked <= 25 and Cache.GetEggCount("Basic") == 0
+    -- 2. Pro-human ROI comparison: supports ALL Hive Slots 1..50 (NOT capped at 25!) so Slot #26..#50 always fill!
+    local wantBasicEgg = bees < unlocked and unlocked <= 50 and Cache.GetEggCount("Basic") == 0
     local basicCost = wantBasicEgg and Hive.GetBasicEggCost(st) or 1e18
 
     if wantBasicEgg and Hive.ShouldSprintBeeGate(bees, unlocked) and Hive.CanAffordItem("Eggs", "Basic", basicCost, nil) then
@@ -7451,7 +9945,7 @@ function Hive.TickShopDAG()
 
     for i = 1, #GEAR_DAG do
         local g = GEAR_DAG[i]
-        if bees >= g.bees and not Cache.HasItem(g.cat, g.item) then
+        if bees >= g.bees and not Cache.HasItem(g.cat, g.item) and Hive.IsGearPrerequisiteMet(g, Cache.HasItem, 0, hasViciousNow) then
             local maxRatio = (g.cat == "Collector" or HIGH_ROI_CONTAINERS[g.item]) and 1.45 or 1.0
             if (not wantBasicEgg or g.honey <= basicCost * maxRatio) and Hive.CanAffordItem(g.cat, g.item, g.honey, g.mats) then
                 if Hive.TryBuyItem(g.cat, g.item, 1) then return true end
@@ -7471,11 +9965,15 @@ function Hive.TickShopDAG()
         if ok then return true end
     end
 
-    -- 3. Remaining Gear DAG items (in case Basic Egg wasn't affordable yet)
+    -- 3. Remaining Gear DAG items (enforces Petal Belt before Petal Wand & 250 Bucko Quests for Tide Popper!)
     local nextUnownedGearHoney = 1e18
+    local buckoDone = 0
+    if Quests and type(Quests.CountCompletedForNPC) == "function" then
+        buckoDone = Quests.CountCompletedForNPC("Bucko Bee")
+    end
     for i = 1, #GEAR_DAG do
         local g = GEAR_DAG[i]
-        if bees >= g.bees and not Cache.HasItem(g.cat, g.item) then
+        if bees >= g.bees and not Cache.HasItem(g.cat, g.item) and Hive.IsGearPrerequisiteMet(g, Cache.HasItem, buckoDone, hasViciousNow) then
             if g.honey < nextUnownedGearHoney and HasMats(g.mats) then
                 nextUnownedGearHoney = g.honey
             end
@@ -7485,46 +9983,69 @@ function Hive.TickShopDAG()
         end
     end
 
-    -- 4. Planter DAG (Dapper Bear Shop — requires Hiking Boots + Propeller Hat or superior)
+    -- 4. Planter DAG (Dapper Bear Shop — skips already-planted permanent planters + keeps cheap Paper Planter stocked when <3 planters!)
     if Cache.HasDapperShopAccess() then
+        local actCount, actByName = 0, {}
+        if Quests and type(Quests.GetActivePlanterSnapshot) == "function" then
+            actCount, actByName = Quests.GetActivePlanterSnapshot()
+        end
+        local ownedPermCount = actCount
         for i = 1, #PLANTER_DAG do
             local p = PLANTER_DAG[i]
-            local key = string.gsub(p.item, " ", "")
-            if bees >= p.bees and Cache.GetEggCount(key) == 0 and Cache.GetEggCount(p.item) == 0 then
-                if Hive.CanAffordItem("Eggs", key, p.honey, p.mats) then
-                    if Hive.TryBuyItem("Eggs", key, 1) then return true end
+            local exactKey = Cache.ResolvePlanterEggKey(p.item)
+            local compactKey = string.gsub(p.item, " ", "")
+            local isPlanted = actByName[p.item] == true
+            local invCnt = Cache.GetEggCount(exactKey) + (compactKey ~= exactKey and Cache.GetEggCount(compactKey) or 0) + Cache.GetEggCount(p.item)
+            if invCnt > 0 then
+                ownedPermCount = ownedPermCount + 1
+            elseif not isPlanted and bees >= p.bees then
+                if Hive.CanAffordItem("Eggs", exactKey, p.honey, p.mats) then
+                    if Hive.TryBuyItem("Eggs", exactKey, 1) then return true end
                 end
+            end
+        end
+        -- Cheap consumable Paper Planter (25K Honey + 1 SunflowerSeed) fills empty planter slots early for 24/7 Nectar + Planter quests!
+        if bees >= 10 and honey >= 250000 and ownedPermCount < 3
+            and not actByName["Paper Planter"]
+            and Cache.GetEggCount("PaperPlanter") < 1
+            and Cache.GetEggCount("SunflowerSeed") >= 5 then
+            if Hive.CanAffordItem("Eggs", "PaperPlanter", 25000, { SunflowerSeed = 1 }) then
+                if Hive.TryBuyItem("Eggs", "PaperPlanter", 1) then return true end
             end
         end
     end
 
-    -- 5. Hive Slots 26..50 (HARD FREEZE at 45 until SSA Pop Star!)
-    local buySlot = Hive.ShouldBuyNextHiveSlot(unlocked, bees, honey, hasSSA)
+    -- 5. Hive Slots 26..50 (HARD FREEZE at 45 until SSA Pop Star; balanced against immediate high-ROI gear!)
+    local buySlot = Hive.ShouldBuySlotBalanced(unlocked, bees, honey, hasSSA, nextUnownedGearHoney)
     if buySlot then
         if Hive.TryBuyItem("HiveSlot", "HiveSlot", 1) then return true end
     end
 
-    -- 6. Ticket Tent Event Bees (Tabby -> Cobalt -> Festive -> Puppy -> Photon)
+    -- 6. Pro End-Blue Ticket Tent Event Bees & Star Treat Buyer (Tabby -> Cobalt -> Festive -> StarTreat(Tabby*) -> Puppy -> StarTreats -> Photon!)
     local missingEventBee = false
     if Config.AutoEventBeeTickets then
         local tickets = Cache.GetEggCount("Ticket")
-        for i = 1, #TICKET_EVENT_ORDER do
-            local ev = TICKET_EVENT_ORDER[i]
-            local beeName = string.gsub(ev.egg, "Bee$", "")
-            if not Cache.HasItem("Eggs", ev.egg) and (not st or type(st.DiscoveredBees) ~= "table" or st.DiscoveredBees[beeName] == nil) then
-                missingEventBee = true
-                if tickets >= ev.cost then
-                    if Hive.TryBuyItem("Eggs", ev.egg, 1) then return true end
-                end
-                break
+        local cellsT, _, giftedCountsT = Hive.ParseHiveCells(st and st.Honeycomb)
+        local buyEgg, _, buyWhy = Hive.ComputeNextTicketPurchase(
+            tickets, st, cellsT, giftedCountsT, Cache.GetGiftedDiscoveredCount(), BSS.Stats.Phase, Cache.HasItem, Cache.GetEggCount
+        )
+        if buyWhy ~= "done" then
+            missingEventBee = true
+        end
+        if buyEgg ~= nil then
+            if Hive.TryBuyItem("Eggs", buyEgg, 1) then
+                BSS.Log("INFO", "Ticket Tent bought " .. tostring(buyEgg) .. " [" .. tostring(buyWhy) .. "]")
+                return true
             end
         end
     end
 
-    -- 7. Ticket Dispenser (buy cheap Honey->Tickets ONLY when it never slows down upcoming gear!)
-    local savingForGear = holdForCol or (nextUnownedGearHoney <= honey * 2.2)
+    -- 7. Ticket Dispenser (buy cheap Honey->Tickets ONLY when it never slows down upcoming gear or empty Hive Slots!)
+    local curTix = Cache.GetEggCount("Ticket")
+    local nearTabby = missingEventBee and curTix >= 485 and curTix < 500
+    local savingForGear = holdForCol or wantBasicEgg or ((not nearTabby) and nextUnownedGearHoney <= honey * 2.5)
     local tixCost = Hive.GetEggHoneyCost("Ticket", st)
-    if Hive.ShouldBuyTicketNow(tixCost, honey, BSS.Stats.HoneyPerHour, Cache.GetEggCount("Ticket"), missingEventBee, savingForGear, nextUnownedGearHoney, bees) then
+    if Hive.ShouldBuyTicketNow(tixCost, honey, BSS.Stats.HoneyPerHour, curTix, missingEventBee, savingForGear, nextUnownedGearHoney, bees, unlocked) then
         if Hive.CanAffordItem("Eggs", "Ticket", tixCost, nil) then
             if Hive.TryBuyItem("Eggs", "Ticket", 1) then
                 BSS.Log("INFO", "Ticket Dispenser bought +1 Ticket (" .. FormatGoalHoney(tixCost) .. " Honey)")
@@ -7533,11 +10054,44 @@ function Hive.TickShopDAG()
         end
     end
 
-    -- 8. Phase 2+ Royal Jelly Dispenser (35+ bees, >=50M Honey, low RJ -> keeps SSA/Blender rolling!)
+    -- 8. Phase 2..5 Royal Jelly Dispenser (P2 Blender unblocker up to 45 RJ; P3 SSA sprint up to 500 RJ; P4/P5 Blue Mythic Pivot up to 25,000 RJ!)
+    local curPhaseShop = BSS.Stats.Phase
+    local cellsShop, typeCountsShop, giftedShop = Hive.ParseHiveCells(st and st.Honeycomb)
+    local tgtBShop, tgtTShop = Hive.ComputeBlueRatioTargets(BSS.Stats.UnderfillState)
+    local needBlueMythics = ((typeCountsShop.Buoyant or 0) < tgtBShop) or ((typeCountsShop.Tadpole or 0) < tgtTShop)
+    local _, missingCraftShop = Hive.ComputeMaterialReserves(Cache.HasItem, Cache.GetEggCount, bees, hasViciousNow)
     local rjCost = Hive.GetEggHoneyCost("RoyalJelly", st)
-    if Hive.ShouldBuyRoyalJellyFromShop(rjCost, honey, Cache.GetEggCount("RoyalJelly"), bees, savingForGear) then
-        if Hive.CanAffordItem("Eggs", "RoyalJelly", rjCost, nil) then
-            if Hive.TryBuyItem("Eggs", "RoyalJelly", 1) then return true end
+    local wantRJ, rjBatch = Hive.ShouldBuyRoyalJellyFromShop(rjCost, honey, Cache.GetEggCount("RoyalJelly"), bees, savingForGear, curPhaseShop, needBlueMythics, type(missingCraftShop) == "table" and #missingCraftShop or 0)
+    if wantRJ and rjBatch >= 1 then
+        if Hive.CanAffordItem("Eggs", "RoyalJelly", rjCost * rjBatch, nil) then
+            if Hive.TryBuyItem("Eggs", "RoyalJelly", rjBatch) then return true end
+        end
+    end
+
+    -- 8b. Phase 3+ Gifted Basic Bee Auto-Egg Buyer (buys 1 Basic Egg when full hive & hunting Gifted Basic!)
+    local hasBasicGShop = (giftedShop.Basic or 0) >= 1
+    local bEggCostShop = Hive.GetBasicEggCost(st)
+    if Config.AutoBasicGiftedRoll and Hive.ShouldBuyBasicEggForGiftedRoll(curPhaseShop, bees, unlocked, hasBasicGShop, Cache.GetEggCount("Basic"), Cache.GetEggCount("RoyalJelly"), honey, savingForGear, bEggCostShop) then
+        if Hive.CanAffordItem("Eggs", "Basic", bEggCostShop, nil) then
+            if Hive.TryBuyItem("Eggs", "Basic", 1) then return true end
+        end
+    end
+
+    -- 8c. Phase-Aware Bulk Hive Leveler (P2 Lv8 -> P3 Vicious Lv12/Hive Lv10 -> P4 Lv17 w/ Gifted Puppy -> P5 Lv20!)
+    if Config.AutoSmartFeeder and (now - Hive.LastBulkTreatAt) >= 120 then
+        local _, _, minLvShop, vicLvShop = Cache.CountBeesAndStats()
+        local hasGiftedPuppyShop = (giftedShop.Puppy or 0) >= 1
+        local t1Cost = Hive.GetTreatBatchCost(1, st)
+        local bulkTreats = Hive.ComputeBulkLevelTreatBuy(curPhaseShop, honey, minLvShop, vicLvShop, hasGiftedPuppyShop, savingForGear, t1Cost)
+        if bulkTreats >= 25 then
+            local totCost = Hive.GetTreatBatchCost(bulkTreats, st)
+            if Hive.CanAffordItem("Eggs", "Treat", totCost, nil) then
+                Hive.LastBulkTreatAt = now
+                if Hive.TryBuyItem("Eggs", "Treat", bulkTreats) then
+                    BSS.Log("INFO", "Bulk Hive Leveler bought Treat x" .. tostring(bulkTreats) .. " [" .. tostring(curPhaseShop) .. "]")
+                    return true
+                end
+            end
         end
     end
 
@@ -7545,6 +10099,40 @@ function Hive.TickShopDAG()
     if not Cache.HasItem("Accessory", "Diamond Mask") and bees >= 35 then
         if Cache.GetEggCount("Diamond") == 4 and Cache.GetEggCount("Ticket") >= 400 then
             if Hive.TryBuyItem("Eggs", "Diamond", 1) then return true end
+        end
+    end
+
+    return false
+end
+
+-- 3c. Auto-Claim Free Event Bees (Vicious Bee @ 250 Stingers & Gummy Bee @ 2,500 Gumdrops!)
+function Hive.TickEventClaimers(preemptPriority)
+    if not Config.AutoEventBeeTickets then return false end
+    local st = Cache.GetStats(false)
+    if not st then return false end
+    local bees = Cache.GetBeeCount()
+
+    -- 1. Vicious Bee Claimer (250 Stingers, 5-bee zone [-118, 29, -36])
+    if bees >= 5 and Cache.GetEggCount("Stinger") >= 250 and Cache.GetEggCount("ViciousBee") == 0 and not Hive.HasDiscoveredBee(st, "Vicious") then
+        local rec = Cache.Toys["Vicious Bee Claimer"]
+        local pos = (rec and rec.pos) or Vector3.new(-118, 29, -36)
+        if Nav.CanAccessPoint(pos, bees) and Nav.TravelTo(pos + Vector3.new(0, 3, 0), 18, preemptPriority) then
+            Net.Call1("ToyEvent", "Vicious Bee Claimer", 2.0)
+            Cache.MarkDirty("Eggs")
+            BSS.Log("INFO", "Claimed Vicious Bee Egg (250 Stingers)!")
+            return true
+        end
+    end
+
+    -- 2. Gummy Bee Claimer (2,500 Gumdrops, 20-bee zone [18, 69, 481])
+    if bees >= 20 and Cache.GetEggCount("Gumdrops") >= 2500 and Cache.GetEggCount("GummyBee") == 0 and not Hive.HasDiscoveredBee(st, "Gummy") then
+        local rec = Cache.Toys["Gummy Bee Claimer"]
+        local pos = (rec and rec.pos) or Vector3.new(18, 69, 481)
+        if Nav.CanAccessPoint(pos, bees) and Nav.TravelTo(pos + Vector3.new(0, 3, 0), 18, preemptPriority) then
+            Net.Call1("ToyEvent", "Gummy Bee Claimer", 2.0)
+            Cache.MarkDirty("Eggs")
+            BSS.Log("INFO", "Claimed Gummy Bee Egg (2,500 Gumdrops)!")
+            return true
         end
     end
 
@@ -7580,7 +10168,14 @@ function Hive.ParseHiveCells(hc)
                     local g = Cache.IsCellGifted(cell)
                     local lv = tonumber(cell.Lvl) or 1
                     local bnd = tonumber(cell.Bond) or 0
-                    cells[#cells + 1] = { x = cx, y = ry, bee = t, lvl = lv, bond = bnd, gifted = g }
+                    local hasMut = cell.Mut ~= nil and cell.Mut ~= "" and cell.Mut ~= false
+                    local mutKind = ""
+                    if type(cell.Mut) == "table" then
+                        mutKind = tostring(cell.Mut[1] or cell.Mut.Type or "")
+                    elseif type(cell.Mut) == "string" then
+                        mutKind = cell.Mut
+                    end
+                    cells[#cells + 1] = { x = cx, y = ry, bee = t, lvl = lv, bond = bnd, gifted = g, mutated = hasMut, mutType = mutKind }
                     typeCounts[t] = (typeCounts[t] or 0) + 1
                     if g then
                         giftedCounts[t] = (giftedCounts[t] or 0) + 1
@@ -7624,6 +10219,61 @@ function Hive.ComputeTargetBabyCount(giftedTadpoles)
     return 2
 end
 
+-- Pro 2025/2026 Late-Blue Event Bee Drop Evaluator (unit-testable!):
+-- P0..P4: ALL Event Bees strictly protected.
+-- P5_EndBlue50 (24+ Buoyant/Tadpole, Lv17+): drops Photon/Crimson, drops Cobalt when UNDERFILL (instant convert burns balloons!),
+-- drops Vicious once Tide Popper owned (or endgame macro), drops Puppy only at Lv20 without Reindeer Antlers!
+function Hive.CanDropLateBlueEventBee(beeName, phase, underfillState, buoyants, tadpoles, hasTidePopper, minLv, hasAntlers)
+    if phase ~= "P5_EndBlue50" then return false end
+    local blueMyth = (tonumber(buoyants) or 0) + (tonumber(tadpoles) or 0)
+    if blueMyth < 24 or (tonumber(minLv) or 0) < 17 then return false end
+    if beeName == "Crimson" or beeName == "Photon" then
+        return true
+    end
+    if beeName == "Cobalt" then
+        return underfillState == "UNDERFILL"
+    end
+    if beeName == "Vicious" then
+        return hasTidePopper == true
+    end
+    if beeName == "Puppy" then
+        return (tonumber(minLv) or 0) >= 20 and hasAntlers ~= true
+    end
+    return false
+end
+
+-- Pro Early/Budget Blue Filler Evaluator (unit-testable!):
+-- Right after SSA Pop Star (before 25K Mythic RJ batches), replaces leftover Red/Mixed ungifted bees
+-- with Frosty Bees (Blue Boost + Blue Bomb) & Bubble Bees (6x Bubble Bloat) for massive instant HPH jump!
+local BUDGET_BLUE_KEEP = {
+    Buoyant = true, Tadpole = true, Fuzzy = true, Frosty = true, Bubble = true,
+    Music = true, Baby = true, Diamond = true, Ninja = true, Bucko = true,
+    Cool = true, Bumble = true, Shocked = true, Commander = true, Looker = true, Stubborn = true,
+}
+
+function Hive.PickBudgetBlueVictim(cells, typeCounts, giftedCounts, phase, starEggs, giftedDisc, rjCount)
+    if phase ~= "P4_BluePivot" then return nil end
+    local rj = tonumber(rjCount) or 0
+    if rj < 20 or rj >= 25000 then return nil end
+    local tc = type(typeCounts) == "table" and typeCounts or {}
+    local blueMyth = (tc.Buoyant or 0) + (tc.Tadpole or 0)
+    if blueMyth >= 14 then return nil end
+    local best = nil
+    local bestPri = -1
+    for i = 1, #cells do
+        local c = cells[i]
+        if not c.gifted and not BUDGET_BLUE_KEEP[c.bee] and Hive.IsSafeRollSlot(c, tc, giftedCounts, phase, starEggs, giftedDisc) then
+            local pri = (c.bee == "Rad" or c.bee == "Rascal" or c.bee == "Fire" or c.bee == "Riley" or c.bee == "Demon" or c.bee == "Rage") and 200 or 120
+            pri = pri + (c.y * 2) - (tonumber(c.lvl) or 1)
+            if pri > bestPri then
+                bestPri = pri
+                best = c
+            end
+        end
+    end
+    return best
+end
+
 -- Layer 1 & 2: Strict Slot Protection + Victim Scorer (NEVER rolls sole gifted / Event / Mythic / last buff source!)
 function Hive.IsSafeRollSlot(cell, typeCounts, giftedCounts, phase, starEggs, giftedDisc)
     if type(cell) ~= "table" or type(cell.bee) ~= "string" then return false, "invalid" end
@@ -7632,8 +10282,15 @@ function Hive.IsSafeRollSlot(cell, typeCounts, giftedCounts, phase, starEggs, gi
     local gc = type(giftedCounts) == "table" and giftedCounts or {}
     local cov = Hive.AnalyzeBuffCoverage(tc, gc)
 
-    -- Event bees are ALWAYS protected from Royal Jelly overwrite
-    if Cache.EventBees[t] then return false, "event_bee" end
+    -- Event bees protected across P0..P4; in P5_EndBlue50 only non-core Event bees (Photon/Crimson/Underfill-Cobalt/post-Tide-Vicious) may rotate out!
+    if Cache.EventBees[t] then
+        local _, _, minLvE = Cache.CountBeesAndStats()
+        local hasTideE = Cache.HasItem("Collector", "Tide Popper")
+        local dropOk = Hive.CanDropLateBlueEventBee(t, phase, BSS.Stats.UnderfillState, tc.Buoyant or 0, tc.Tadpole or 0, hasTideE, minLvE, false)
+        if not dropOk then
+            return false, "event_bee"
+        end
+    end
 
     -- Mythic bees are ALWAYS protected unless explicitly pivoting out of non-blue mythics in P4/P5
     if Cache.MythicBees[t] then
@@ -7678,6 +10335,22 @@ function Hive.IsSafeRollSlot(cell, typeCounts, giftedCounts, phase, starEggs, gi
     return true, "safe_victim"
 end
 
+local function ScoreRollVictimCell(c, typeCounts, giftedCounts)
+    local sc = 0
+    if not c.gifted then sc = sc + 120 end
+    if c.gifted and (giftedCounts[c.bee] or 0) >= 2 then sc = sc + 135 end
+    local rar = Cache.NonEvent29[c.bee]
+    if rar == "Common" then sc = sc + 80
+    elseif rar == "Rare" then sc = sc + 65
+    elseif rar == "Epic" then sc = sc + 40
+    elseif rar == "Legendary" then sc = sc + 15
+    end
+    if (typeCounts[c.bee] or 0) >= 2 then sc = sc + 50 end
+    if not CORE_END_BLUE_UNIQUE[c.bee] then sc = sc + 45 end
+    sc = sc + (c.y * 3)
+    return sc
+end
+
 function Hive.PickBestRollVictim(cells, typeCounts, giftedCounts, phase, starEggs, giftedDisc)
     local bestCell = nil
     local bestScore = -1e9
@@ -7685,20 +10358,7 @@ function Hive.PickBestRollVictim(cells, typeCounts, giftedCounts, phase, starEgg
         local c = cells[i]
         local safe = Hive.IsSafeRollSlot(c, typeCounts, giftedCounts, phase, starEggs, giftedDisc)
         if safe then
-            local sc = 0
-            -- Prefer rolling ungifted commons/rares & duplicate gifted bees first
-            if not c.gifted then sc = sc + 120 end
-            if c.gifted and (giftedCounts[c.bee] or 0) >= 2 then sc = sc + 135 end -- duplicate gifted!
-            local rar = Cache.NonEvent29[c.bee]
-            if rar == "Common" then sc = sc + 80
-            elseif rar == "Rare" then sc = sc + 65
-            elseif rar == "Epic" then sc = sc + 40
-            elseif rar == "Legendary" then sc = sc + 15
-            end
-            if (typeCounts[c.bee] or 0) >= 2 then sc = sc + 50 end
-            if not CORE_END_BLUE_UNIQUE[c.bee] then sc = sc + 45 end
-            -- Preserve bottom rows (y=1..2) for Event/high-convert bees; prefer rolling upper rows
-            sc = sc + (c.y * 3)
+            local sc = ScoreRollVictimCell(c, typeCounts, giftedCounts)
             if sc > bestScore then
                 bestScore = sc
                 bestCell = c
@@ -7709,7 +10369,8 @@ function Hive.PickBestRollVictim(cells, typeCounts, giftedCounts, phase, starEgg
 end
 
 -- Layer 3: Coupon-Collector Switch & SSA Sprint Strategy Decision (unit-testable!)
-function Hive.ComputeSSAStrategy(giftedDiscovered, unique29InHive, missingLegendaries, starEggCount, rjCount, hasBasicGifted, basicEggs)
+-- Also uses surplus Star Jellies STRICTLY above Petal Belt (25 SJ) + Petal Wand (10 SJ) reserves for 100% Gifted discovery!
+function Hive.ComputeSSAStrategy(giftedDiscovered, unique29InHive, missingLegendaries, starEggCount, rjCount, hasBasicGifted, basicEggs, surplusStarJelly)
     if giftedDiscovered >= 40 then
         return "SSA_READY", "gifted"
     end
@@ -7720,6 +10381,10 @@ function Hive.ComputeSSAStrategy(giftedDiscovered, unique29InHive, missingLegend
     -- Early Basic Gifted via Basic Eggs (~287 expected eggs = ~2.87B)
     if not hasBasicGifted and (basicEggs > 0) then
         return "ROLL_BASIC_GIFTED", "none"
+    end
+    -- Surplus Star Jelly (above Petal Belt/Wand reserves): 100% Gifted roll saves ~250 RJ (~250M Honey) per Star Jelly!
+    if (tonumber(surplusStarJelly) or 0) >= 1 and unique29InHive < 29 then
+        return "USE_STAR_JELLY", "none"
     end
     -- Coupon-Collector Switch: when <= 3 Legendaries missing, switch away from RJ spam to Favorite Fruit feeding!
     if missingLegendaries <= 3 and unique29InHive >= 25 then
@@ -7791,6 +10456,55 @@ function Hive.ComputeBlueRatioTargets(underfillState, baseBuoyant, baseTadpole)
     return tgtB, tgtT
 end
 
+-- Pro Bottom-Row Event Bee Placer (unit-testable!):
+-- Places high-convert Event Bees (TabbyBee / GummyBee / FestiveBee) on Row 1 (center-out: x=3,2,4,1,5) or Row 2 even on a full hive!
+local BOTTOM_ROW_EVENTS = {
+    TabbyBee = true,
+    GummyBee = true,
+    FestiveBee = true,
+}
+
+function Hive.PickEventBeeSlot(eventEgg, hc, unlocked, cells, typeCounts, giftedCounts, phase, starEggCount, giftedDisc)
+    if #cells < unlocked then
+        return Hive.PickEmptyOrBottomSlot(hc, unlocked, true)
+    end
+    if BOTTOM_ROW_EVENTS[eventEgg] then
+        for wantY = 1, 2 do
+            local rowCells = {}
+            for i = 1, #cells do
+                if cells[i].y == wantY then
+                    rowCells[#rowCells + 1] = cells[i]
+                end
+            end
+            if #rowCells > 0 then
+                -- Prefer center-bottom safe victim (3,2,4,1,5) when scores tie!
+                local bestCell = nil
+                local bestScore = -1e9
+                for i = 1, #rowCells do
+                    local c = rowCells[i]
+                    local safe = Hive.IsSafeRollSlot(c, typeCounts, giftedCounts, phase, starEggCount, giftedDisc)
+                    if safe then
+                        local v = ScoreRollVictimCell(c, typeCounts, giftedCounts)
+                        local centerBonus = (3 - math.abs(c.x - 3)) * 5
+                        if (v + centerBonus) > bestScore then
+                            bestScore = v + centerBonus
+                            bestCell = c
+                        end
+                    end
+                end
+                if bestCell then
+                    return bestCell.x, bestCell.y
+                end
+            end
+        end
+    end
+    local evVictim = Hive.PickBestRollVictim(cells, typeCounts, giftedCounts, phase, starEggCount, giftedDisc)
+    if evVictim then
+        return evVictim.x, evVictim.y
+    end
+    return nil, nil
+end
+
 -- Live HiveBrain Execution Tick (runs safely at own Hive)
 function Hive.TickHiveBrain(preemptPriority)
     if not Config.AutoHiveBrain then return false end
@@ -7808,35 +10522,70 @@ function Hive.TickHiveBrain(preemptPriority)
     local cells, typeCounts, giftedCounts, uniq29 = Hive.ParseHiveCells(hc)
     local phase = BSS.Stats.Phase
 
-    -- Step A: Always fill empty slots immediately (Event Bees on bottom row y=1..2 -> Basic/Silver/Gold Eggs)
-    if #cells < unlocked then
-        local eggToHatch = nil
-        local preferBottom = false
-        for i = 1, #TICKET_EVENT_ORDER do
-            local evEgg = TICKET_EVENT_ORDER[i].egg
-            if Cache.GetEggCount(evEgg) > 0 then
-                eggToHatch = evEgg
-                preferBottom = true
-                break
+    -- Step A0: Auto-Feed Star Treat in STRICT End-Blue Priority (Tabby -> Bear -> Gummy -> Festive -> Puppy -> Vicious -> Mythics!)
+    -- NEVER feeds Star Treat to Common/Rare/Epic/Legendary bees; holds safely until Event Bee hatches!
+    if Cache.GetEggCount("StarTreat") > 0 then
+        local stTarget = Hive.PickStarTreatTarget(cells, Cache.GetGiftedDiscoveredCount(), phase, #cells)
+        if stTarget then
+            local okRetST = Nav.ReturnToHive(false, preemptPriority)
+            if okRetST then
+                local okST = Net.ConstructHiveCell(stTarget.x, stTarget.y, "StarTreat", 1, false, nil)
+                if not okST then
+                    task.wait(0.30)
+                    okST = Net.ConstructHiveCell(stTarget.x, stTarget.y, "StarTreat", 1, false, nil)
+                end
+                if okST then
+                    BSS.Log("INFO", "StarTreat gifted " .. tostring(stTarget.bee) .. " at (" .. tostring(stTarget.x) .. "," .. tostring(stTarget.y) .. ")!")
+                    return true
+                end
             end
         end
-        if not eggToHatch and Cache.GetEggCount("ViciousBee") > 0 then
-            eggToHatch = "ViciousBee"; preferBottom = true
-        elseif not eggToHatch and Cache.GetEggCount("GummyBee") > 0 then
-            eggToHatch = "GummyBee"; preferBottom = true
-        elseif not eggToHatch and Cache.GetEggCount("Mythic") > 0 then
-            eggToHatch = "Mythic"; preferBottom = false
-        elseif not eggToHatch and Cache.GetEggCount("Gold") > 0 then
+    end
+
+    -- Step A: Always hatch Event Bees IMMEDIATELY (empty bottom-row slot first; if hive full, replace safest roll victim!)
+    local pendingEventEgg = nil
+    for i = 1, #TICKET_EVENT_ORDER do
+        local evEgg = TICKET_EVENT_ORDER[i].egg
+        if Cache.GetEggCount(evEgg) > 0 then
+            pendingEventEgg = evEgg
+            break
+        end
+    end
+    if not pendingEventEgg and Cache.GetEggCount("ViciousBee") > 0 then
+        pendingEventEgg = "ViciousBee"
+    elseif not pendingEventEgg and Cache.GetEggCount("GummyBee") > 0 then
+        pendingEventEgg = "GummyBee"
+    end
+    if pendingEventEgg then
+        local hx, hy = Hive.PickEventBeeSlot(pendingEventEgg, hc, unlocked, cells, typeCounts, giftedCounts, phase, Cache.GetEggCount("Star"), Cache.GetGiftedDiscoveredCount())
+        if hx and hy then
+            local okRetEv = Nav.ReturnToHive(false, preemptPriority)
+            if okRetEv then
+                local okHE = Net.ConstructHiveCell(hx, hy, pendingEventEgg, 1, false, nil)
+                if okHE then
+                    BSS.Log("INFO", "Hatched Event Bee " .. pendingEventEgg .. " at (" .. tostring(hx) .. "," .. tostring(hy) .. ")")
+                    return true
+                end
+            end
+        end
+    end
+
+    -- Step A1: Fill remaining empty slots (Mythic -> Gold -> Silver -> Basic)
+    if #cells < unlocked then
+        local eggToHatch = nil
+        if Cache.GetEggCount("Mythic") > 0 then
+            eggToHatch = "Mythic"
+        elseif Cache.GetEggCount("Gold") > 0 then
             -- End-Blue skips Honey Mask, so free Gold Eggs safely accelerate early hive power!
-            eggToHatch = "Gold"; preferBottom = false
-        elseif not eggToHatch and Cache.GetEggCount("Silver") > 0 then
-            eggToHatch = "Silver"; preferBottom = false
-        elseif not eggToHatch and Cache.GetEggCount("Basic") > 0 then
-            eggToHatch = "Basic"; preferBottom = false
+            eggToHatch = "Gold"
+        elseif Cache.GetEggCount("Silver") > 0 then
+            eggToHatch = "Silver"
+        elseif Cache.GetEggCount("Basic") > 0 then
+            eggToHatch = "Basic"
         end
 
         if eggToHatch then
-            local ex, ey = Hive.PickEmptyOrBottomSlot(hc, unlocked, preferBottom)
+            local ex, ey = Hive.PickEmptyOrBottomSlot(hc, unlocked, false)
             if ex and ey then
                 local okRet = Nav.ReturnToHive(false, preemptPriority)
                 if okRet then
@@ -7848,10 +10597,12 @@ function Hive.TickHiveBrain(preemptPriority)
         end
     end
 
-    -- Step A2: Phase 1 Ungifted Basic -> RoyalJelly upgrade (completes Mother Bear "The Gist Of Jellies" & 3x early farm!)
+    -- Step A2: Ungifted Basic -> RoyalJelly upgrade across ALL slots 1..50 (1..14 bees upgrades at >=1 RJ for instant early power!)
     local rjEarly = Cache.GetEggCount("RoyalJelly")
     local wantQuestRJ = Quests.QuestNeedsRoyalJelly == true
-    if (wantQuestRJ and rjEarly >= 1) or (#cells >= 3 and #cells < 25 and rjEarly >= 3) then
+    local rollingGiftedBasic = Cache.GetEggCount("Basic") >= 20
+    local minBasicRJ = (#cells <= 14) and 1 or 3
+    if (wantQuestRJ and rjEarly >= 1) or (#cells >= 1 and #cells <= 50 and not rollingGiftedBasic and rjEarly >= minBasicRJ) then
         local basicVictim = nil
         for i = 1, #cells do
             local c = cells[i]
@@ -7875,14 +10626,15 @@ function Hive.TickHiveBrain(preemptPriority)
         end
     end
 
-    -- Step A3: Pro Hive Architect (15..34 bees):
-    -- Replaces redundant ungifted duplicates of already-Gifted non-stackers (e.g. ungifted Fire next to Fire*)
-    -- and low-value duplicate Rares using surplus RJ strictly above dynamic reserve floor (>=15 RJ)!
+    -- Step A3: Pro Hive Architect (12..34 bees):
+    -- Replaces redundant ungifted duplicates of already-Gifted non-stackers, Demon Bees, 2nd+ weak Rares/Epics,
+    -- and (at 18+ bees when 0 Music or 0 Carpenter) zero-synergy trash Rares using surplus RJ above reserve floor!
     local dynRes = Hive.ComputeMaterialReserves(Cache.HasItem, Cache.GetEggCount, #cells, (typeCounts.Vicious or 0) > 0)
     local rjFloor = mmax(15, tonumber(dynRes.RoyalJelly) or 15)
-    if #cells >= 15 and #cells < 35 and rjEarly > rjFloor and (clock() - Hive.LastEarlyRollAt) >= 60 then
+    if #cells >= 12 and #cells < 35 and rjEarly > rjFloor and (clock() - Hive.LastEarlyRollAt) >= 60 then
         local cov = Hive.AnalyzeBuffCoverage(typeCounts, giftedCounts)
-        local needCoreBuff = (cov.melody < 2) or (cov.marks < 2) or (cov.haste < 2) or (cov.focus < 3) or (cov.blueBoost < 3) or (cov.babyLove < 2)
+        -- Pro Mixed-Hive Core Pillars: 3+ Music, 3+ Carpenter, 2+ BabyLove, 2+ Haste, 3+ Focus, 4+ BlueBoost!
+        local needCoreBuff = (cov.melody < 3) or (cov.marks < 3) or (cov.haste < 2) or (cov.focus < 3) or (cov.blueBoost < 4) or (cov.babyLove < 2)
         if needCoreBuff then
             local dupVictim = Hive.PickEarlyDuplicateVictim(cells, typeCounts, giftedCounts, phase, Cache.GetEggCount("Star"), Cache.GetGiftedDiscoveredCount())
             if dupVictim then
@@ -7909,10 +10661,13 @@ function Hive.TickHiveBrain(preemptPriority)
         end
     end
     local hasBasicG = (giftedCounts.Basic or 0) >= 1
+    local sjReserve = (Cache.HasItem("Accessory", "Petal Belt") and 0 or 25) + (Cache.HasItem("Collector", "Petal Wand") and 0 or 10)
+    local surplusSJ = (#cells >= 35) and mmax(0, Cache.GetEggCount("StarJelly") - sjReserve) or 0
     local strat, ajMode = Hive.ComputeSSAStrategy(
         giftedDisc, uniq29, missingLeg,
         starEggs, rjCount,
-        hasBasicG, Cache.GetEggCount("Basic")
+        hasBasicG, Cache.GetEggCount("Basic"),
+        surplusSJ
     )
 
     if strat == "DETONATE_STAR_EGG" and Config.AutoStarEggMythicTrick then
@@ -7922,6 +10677,17 @@ function Hive.TickHiveBrain(preemptPriority)
             if okRet then
                 Net.ConstructHiveCell(victim.x, victim.y, "Star", 1, false, nil)
                 BSS.Log("INFO", "Detonated Star Egg at 29/29 Gifted -> Guaranteed Gifted Mythic!")
+                return true
+            end
+        end
+    elseif strat == "USE_STAR_JELLY" and Config.AutoJellyGiftedDiscovery and #cells >= 35 then
+        local victim = Hive.PickBestRollVictim(cells, typeCounts, giftedCounts, phase, starEggs, giftedDisc)
+        if victim and Cache.GetEggCount("StarJelly") > sjReserve then
+            local okRet = Nav.ReturnToHive(false, preemptPriority)
+            if okRet then
+                Hive.ConfigureAutoJellySafe("none")
+                Net.ConstructHiveCell(victim.x, victim.y, "StarJelly", 1, false, nil)
+                BSS.Log("INFO", "SSA Sprint used surplus StarJelly on " .. victim.bee .. " at (" .. tostring(victim.x) .. "," .. tostring(victim.y) .. ") (kept " .. tostring(sjReserve) .. " reserve)")
                 return true
             end
         end
@@ -7940,14 +10706,17 @@ function Hive.TickHiveBrain(preemptPriority)
             end
         end
     elseif strat == "FEED_FAVORITE_FRUITS" then
+        -- P3 Coupon-Collector Switch: feed favorite fruit (above reserves + 1500) to missing ungifted Legendaries & Mythics!
         for i = 1, #cells do
             local c = cells[i]
-            if not c.gifted then
-                local fav = Cache.MythicBees[c.bee]
-                if fav and Hive.CanSpendResource(fav, 50, false) and Cache.GetEggCount(fav) >= 1000 then
+            if not c.gifted and (giftedCounts[c.bee] or 0) == 0 then
+                local isTargetRar = Cache.MythicBees[c.bee] ~= nil or Cache.NonEvent29[c.bee] == "Legendary"
+                local fav = isTargetRar and Hive.GetBeeFavFruit(c.bee) or nil
+                if fav and Hive.CanSpendResource(fav, 50, false) and Cache.GetEggCount(fav) >= 1500 then
                     local okRet = Nav.ReturnToHive(false, preemptPriority)
                     if okRet then
                         Net.ConstructHiveCell(c.x, c.y, fav, 50, true, nil)
+                        BSS.Log("INFO", "SSA Fruit Switch fed " .. fav .. " x50 to " .. c.bee .. " at (" .. tostring(c.x) .. "," .. tostring(c.y) .. ")")
                         return true
                     end
                 end
@@ -7965,7 +10734,7 @@ function Hive.TickHiveBrain(preemptPriority)
             end
         end
     elseif (phase == "P4_BluePivot" or phase == "P5_EndBlue50") and Config.AutoBluePivot then
-        -- Self-healing Buoyant : Tadpole Blue Pivot (RollToMythic ONLY — never combined with RollToGifted!)
+        -- 1) Self-healing Buoyant : Tadpole Blue Pivot (RollToMythic ONLY — never combined with RollToGifted!)
         local tgtB, tgtT = Hive.ComputeBlueRatioTargets(BSS.Stats.UnderfillState)
         local curB = typeCounts.Buoyant or 0
         local curT = typeCounts.Tadpole or 0
@@ -7979,6 +10748,47 @@ function Hive.TickHiveBrain(preemptPriority)
                 return true
             end
         end
+        -- 1b) Early/Budget Blue Filler Transition (P4a right after SSA before 25K Mythic batches: replace Red/Mixed leftovers with Frosty/Bubble!)
+        local budgetVictim = Hive.PickBudgetBlueVictim(cells, typeCounts, giftedCounts, phase, starEggs, giftedDisc, rjCount)
+        if budgetVictim and (clock() - Hive.LastEarlyRollAt) >= 35 then
+            Hive.LastEarlyRollAt = clock()
+            local okRetBud = Nav.ReturnToHive(false, preemptPriority)
+            if okRetBud then
+                Hive.ConfigureAutoJellySafe("none")
+                Net.ConstructHiveCell(budgetVictim.x, budgetVictim.y, "RoyalJelly", 1, false, nil)
+                BSS.Log("INFO", "Budget Blue rolled non-blue " .. budgetVictim.bee .. " at (" .. tostring(budgetVictim.x) .. "," .. tostring(budgetVictim.y) .. ") toward Frosty/Bubble")
+                return true
+            end
+        end
+        -- 2) Gift 6x Tadpole (100% Baby Love uptime -> frees 2 Baby Bee slots!) then Buoyants using surplus Blueberries after Diamond Mask!
+        if Cache.HasItem("Accessory", "Diamond Mask") and Hive.CanSpendResource("Blueberry", 50, false) and Cache.GetEggCount("Blueberry") >= 2500 then
+            local blueTarget = nil
+            local gTads = giftedCounts.Tadpole or 0
+            for i = 1, #cells do
+                local c = cells[i]
+                if not c.gifted and c.bee == "Tadpole" and gTads < 6 then
+                    blueTarget = c
+                    break
+                end
+            end
+            if not blueTarget then
+                for i = 1, #cells do
+                    local c = cells[i]
+                    if not c.gifted and (c.bee == "Buoyant" or c.bee == "Tadpole") then
+                        blueTarget = c
+                        break
+                    end
+                end
+            end
+            if blueTarget then
+                local okRetBlue = Nav.ReturnToHive(false, preemptPriority)
+                if okRetBlue then
+                    Net.ConstructHiveCell(blueTarget.x, blueTarget.y, "Blueberry", 50, true, nil)
+                    BSS.Log("INFO", "End-Blue fed Blueberry x50 (untilGifted) to " .. blueTarget.bee .. " at (" .. tostring(blueTarget.x) .. "," .. tostring(blueTarget.y) .. ")")
+                    return true
+                end
+            end
+        end
     end
 
     return false
@@ -7990,11 +10800,20 @@ local EARLY_STACKER_BEES = {
     Buoyant = true, Tadpole = true, Fuzzy = true, Precise = true, Spicy = true, Vector = true,
 }
 
--- Pro Hive Architect victim selector (15..34 bees):
+-- Pro Hive Architect victim selector (12..34 bees):
 -- 1) Ungifted duplicate of an ALREADY-GIFTED non-stacker (Gifted Hive Bonus NEVER stacks! e.g. Fire + Fire*)
--- 2) 2nd+ ungifted copy of low-synergy Rares (Rascal / Brave / Stubborn / Bomber)
--- 3) 3rd+ duplicate of any non-stacker Rare/Epic — ALWAYS strictly gated by IsSafeRollSlot!
+-- 2) Ungifted Demon Bee (slow speed + slow convert)
+-- 3) 2nd+ ungifted copy of weak/redundant Rares (Rascal/Brave/Stubborn/Bomber/Exhausted/Rad/Bumble/Cool/Looker/Hasty)
+-- 4) 2nd+ ungifted copy of non-stacker Epics (Commander/Honey/Rage/Fire/Demo/Bucko/Riley)
+-- 5) Starvation Rescue (18+ bees with 0 Music OR 0 Carpenter): rolls even 1st ungifted trash Rare (Brave/Rascal/Stubborn/Bomber) -> Music/Carpenter/Baby!
+-- ALWAYS strictly gated by IsSafeRollSlot (never breaks Haste/Focus/Melody/Baby/Gifted coverage!).
+local TRASH_EARLY_RARES = {
+    Brave = true, Rascal = true, Stubborn = true, Bomber = true,
+}
+
 function Hive.PickEarlyDuplicateVictim(cells, typeCounts, giftedCounts, phase, starEggs, giftedDisc)
+    local cov = Hive.AnalyzeBuffCoverage(typeCounts, giftedCounts)
+    local starvingCore = (#cells >= 18) and (cov.melody == 0 or cov.marks == 0)
     local best = nil
     local bestPri = -1
     for i = 1, #cells do
@@ -8006,10 +10825,17 @@ function Hive.PickEarlyDuplicateVictim(cells, typeCounts, giftedCounts, phase, s
             local pri = -1
             if gCnt >= 1 and not EARLY_STACKER_BEES[c.bee] then
                 pri = 450 + cnt * 10
-            elseif (c.bee == "Rascal" or c.bee == "Brave" or c.bee == "Stubborn" or c.bee == "Bomber") and cnt >= 2 then
+            elseif c.bee == "Demon" then
+                -- Pro Mixed-Hive Rule: NEVER keep ungifted Demon Bee (terrible speed & convert rate slows down entire hive!)
+                pri = 400
+            elseif TRASH_EARLY_RARES[c.bee] and cnt >= 2 then
+                pri = 340 + cnt * 10
+            elseif rar == "Rare" and not EARLY_STACKER_BEES[c.bee] and cnt >= 2 then
                 pri = 300 + cnt * 10
-            elseif (rar == "Rare" or rar == "Epic") and not EARLY_STACKER_BEES[c.bee] and cnt >= 3 then
-                pri = 220 + cnt * 10
+            elseif rar == "Epic" and not EARLY_STACKER_BEES[c.bee] and cnt >= 2 then
+                pri = 260 + cnt * 10
+            elseif starvingCore and TRASH_EARLY_RARES[c.bee] then
+                pri = 210
             end
             -- Prefer rolling lower-level/lower-bond copy when two identical victims exist
             if pri > 0 then
@@ -8043,10 +10869,14 @@ local function GetAmuletTierRank(aType)
     return 0
 end
 
+-- Pro 2025/2026 Blue SSA Scorer (returns statCount 0..5, hasPop, qualityScore 0..130, hasPopShower!):
+-- Rewards Dual-Passive Pop Star + Star Shower (+30) AND weights Blue Pollen > Convert Rate > Pollen > BAR > Crit Chance!
 function Hive.ScoreBlueSSA(amuletData)
-    if type(amuletData) ~= "table" then return 0, false end
+    if type(amuletData) ~= "table" then return 0, false, 0, false end
     local hasPop = false
+    local hasShower = false
     local score = 0
+    local quality = 0
     local gotBlue, gotConv, gotCrit, gotBar, gotPollen = false, false, false, false, false
 
     -- 1. Verified live BSS schema: amuletData.Mods array ({ Type, Op, Value, Params })
@@ -8055,35 +10885,50 @@ function Hive.ScoreBlueSSA(amuletData)
             local m = amuletData.Mods[i]
             if type(m) == "table" then
                 local mt = m.Type
+                local val = tonumber(m.Value) or 0
                 local p = type(m.Params) == "table" and m.Params or nil
-                if mt == "PlayerAbility" and p and p.Ability == "Pop Star" then
-                    hasPop = true
+                if mt == "PlayerAbility" and p then
+                    if p.Ability == "Pop Star" then
+                        hasPop = true
+                    elseif p.Ability == "Star Shower" then
+                        hasShower = true
+                    end
                 elseif mt == "PollenBonus" then
                     if p and p.Color == "Blue" and not gotBlue then
                         gotBlue = true; score = score + 1
+                        local norm = val > 2 and (val / 70) or (val / 0.70)
+                        quality = quality + mmin(28, mmax(14, norm * 28))
                     elseif (p == nil or (p.Color == nil and p.Tag == nil)) and not gotPollen then
                         gotPollen = true; score = score + 1
+                        quality = quality + 18
                     end
                 elseif mt == "BaseProductionRate" and not gotConv then
                     gotConv = true; score = score + 1
+                    quality = quality + 22
                 elseif mt == "CriticalChance" and not gotCrit then
                     gotCrit = true; score = score + 1
+                    quality = quality + 15
                 elseif mt == "BeeAbilityRate" and not gotBar then
                     gotBar = true; score = score + 1
+                    quality = quality + 17
                 end
             end
         end
-        return score, hasPop
+        local hasPopShower = hasPop and hasShower
+        if hasPopShower then quality = quality + 30 end
+        return score, hasPop, mfloor(quality + 0.5), hasPopShower
     end
 
     -- 2. Offline / flat schema fallback (Passives + Stats)
     local passives = amuletData.Passives or amuletData.Passive
     if type(passives) == "string" then
         hasPop = string.find(tostring(passives), "Pop Star", 1, true) ~= nil
+        hasShower = string.find(tostring(passives), "Star Shower", 1, true) ~= nil
     elseif type(passives) == "table" then
         for _, p in pairs(passives) do
-            if type(p) == "string" and string.find(tostring(p), "Pop Star", 1, true) then
-                hasPop = true
+            if type(p) == "string" then
+                if string.find(p, "Pop Star", 1, true) then hasPop = true end
+                if string.find(p, "Star Shower", 1, true) then hasShower = true end
             end
         end
     end
@@ -8095,36 +10940,117 @@ function Hive.ScoreBlueSSA(amuletData)
             local num = tonumber(v) or 0
             if string.find(ks, "blue", 1, true) and string.find(ks, "pollen", 1, true) and num > 0 then
                 score = score + 1
+                local norm = num > 2 and (num / 70) or (num / 0.70)
+                quality = quality + mmin(28, mmax(10, norm * 28))
             elseif string.find(ks, "convert", 1, true) and num > 0 then
                 score = score + 1
+                quality = quality + 22
             elseif string.find(ks, "crit", 1, true) and num > 0 then
                 score = score + 1
+                quality = quality + 15
             elseif string.find(ks, "ability", 1, true) and num > 0 then
                 score = score + 1
+                quality = quality + 17
             elseif ks == "pollen" or (string.find(ks, "pollen", 1, true) and not string.find(ks, "red", 1, true) and not string.find(ks, "white", 1, true) and not string.find(ks, "blue", 1, true)) then
                 score = score + 1
+                quality = quality + 18
             end
         end
     end
-    return score, hasPop
+    local hasPopShower = hasPop and hasShower
+    if hasPopShower then quality = quality + 30 end
+    return score, hasPop, mfloor(quality + 0.5), hasPopShower
 end
 
-local function SumAmuletValue(am)
+-- Pro 2025/2026 Multi-Amulet Blue Scorer (Moon: +250K Cap + HPP + BondFromTreats; Ant: Crit+Convert+Blue; KingBeetle: Convert+Attack; Shell/Stick: Convert+Blue+Cap!)
+function Hive.ScoreBlueAmulet(amuletType, am, minBeeLv)
     if type(am) ~= "table" then return 0 end
-    local s = 0
+    local at = string.lower(tostring(amuletType or am.Type or ""))
+    local lv = tonumber(minBeeLv) or 10
+    local isMoon = string.find(at, "moon", 1, true) ~= nil
+    local isAnt = string.find(at, "ant", 1, true) ~= nil
+    local isKB = string.find(at, "king", 1, true) ~= nil or string.find(at, "beetle", 1, true) ~= nil
+    local sc = 0
+
+    local function AddStat(statKey, val, colorParam)
+        local k = string.lower(tostring(statKey or ""))
+        local n = tonumber(val) or 0
+        if n <= 0 then return end
+        local col = string.lower(tostring(colorParam or ""))
+        if isMoon then
+            if string.find(k, "capacity", 1, true) or string.find(k, "container", 1, true) then
+                sc = sc + mmin(60, (n / 250000) * 60)
+            elseif string.find(k, "honeyperpollen", 1, true) or (string.find(k, "honey", 1, true) and string.find(k, "pollen", 1, true)) then
+                local pct = n > 1 and n or (n * 100)
+                sc = sc + mmin(42, (pct / 8) * 42)
+            elseif string.find(k, "bond", 1, true) then
+                local pct = n > 1 and n or (n * 100)
+                local w = (lv < 18) and 32 or 10
+                sc = sc + mmin(w, (pct / 10) * w)
+            elseif col == "white" or string.find(k, "white", 1, true) or col == "blue" or string.find(k, "blue", 1, true) then
+                sc = sc + 12
+            elseif string.find(k, "instant", 1, true) then
+                sc = sc + 10
+            end
+            return
+        end
+        if isAnt then
+            if string.find(k, "criticalpower", 1, true) or (string.find(k, "crit", 1, true) and string.find(k, "power", 1, true)) then
+                sc = sc + 30
+            elseif string.find(k, "criticalchance", 1, true) or string.find(k, "crit", 1, true) then
+                sc = sc + 28
+            elseif string.find(k, "convert", 1, true) or string.find(k, "production", 1, true) then
+                sc = sc + 26
+            elseif col == "blue" or (string.find(k, "blue", 1, true) and string.find(k, "pollen", 1, true)) then
+                sc = sc + 26
+            elseif col == "" and string.find(k, "pollen", 1, true) and not string.find(k, "red", 1, true) then
+                sc = sc + 20
+            elseif string.find(k, "speed", 1, true) then
+                sc = sc + 10
+            end
+            return
+        end
+        if isKB then
+            if string.find(k, "convert", 1, true) or string.find(k, "production", 1, true) then
+                sc = sc + 40
+            elseif string.find(k, "attack", 1, true) then
+                sc = sc + (col == "blue" and 28 or 20)
+            elseif col == "blue" or string.find(k, "blue", 1, true) or string.find(k, "bamboo", 1, true) or string.find(k, "pine", 1, true) then
+                sc = sc + 22
+            end
+            return
+        end
+        -- Shell / Stick Bug / Star (non-SSA) / Cog Amulets
+        if string.find(k, "convert", 1, true) or string.find(k, "production", 1, true) then
+            sc = sc + 32
+        elseif col == "blue" or (string.find(k, "blue", 1, true) and string.find(k, "pollen", 1, true)) then
+            sc = sc + 30
+        elseif string.find(k, "capacity", 1, true) or string.find(k, "container", 1, true) then
+            sc = sc + 24
+        elseif col == "" and string.find(k, "pollen", 1, true) and not string.find(k, "red", 1, true) then
+            sc = sc + 18
+        else
+            sc = sc + mmin(10, n)
+        end
+    end
+
     if type(am.Mods) == "table" and #am.Mods > 0 then
         for i = 1, #am.Mods do
             local m = am.Mods[i]
-            if type(m) == "table" and type(m.Value) == "number" then
-                s = s + m.Value
+            if type(m) == "table" then
+                local p = type(m.Params) == "table" and m.Params or nil
+                AddStat(m.Type, m.Value, p and (p.Color or p.Zone) or "")
             end
         end
-        return s
+        return sc
     end
-    for _, v in pairs(am) do
-        if type(v) == "number" then s = s + v end
+    local stats = type(am.Stats) == "table" and am.Stats or am
+    for k, v in pairs(stats) do
+        if type(v) == "number" then
+            AddStat(k, v, "")
+        end
     end
-    return s
+    return sc
 end
 
 function Hive.ShouldAcceptIncomingAmulet(amuletType, currentAmulet, incomingAmulet)
@@ -8139,11 +11065,15 @@ function Hive.ShouldAcceptIncomingAmulet(amuletType, currentAmulet, incomingAmul
         if curType == "Supreme Star Amulet" and incType ~= "Supreme Star Amulet" then return false end
         if incType == "Supreme Star Amulet" and curType ~= "Supreme Star Amulet" then return true end
         if Config.AutoRollSSA == false then return false end
-        local curScore, curPop = Hive.ScoreBlueSSA(currentAmulet)
-        local newScore, newPop = Hive.ScoreBlueSSA(incomingAmulet)
+        local curScore, curPop, curQual, curDual = Hive.ScoreBlueSSA(currentAmulet)
+        local newScore, newPop, newQual, newDual = Hive.ScoreBlueSSA(incomingAmulet)
         if curPop and not newPop then return false end
         if newPop and not curPop then return true end
-        return newScore > curScore
+        -- Prefer Pop Star + Star Shower dual passive over solo Pop Star when stat count >= 3!
+        if newDual and not curDual and newScore >= 3 then return true end
+        if curDual and not newDual and curScore >= 3 then return false end
+        if newScore ~= curScore then return newScore > curScore end
+        return newQual > curQual
     end
 
     local curTier = GetAmuletTierRank(curType)
@@ -8152,6 +11082,12 @@ function Hive.ShouldAcceptIncomingAmulet(amuletType, currentAmulet, incomingAmul
         return incTier > curTier
     end
 
+    local _, _, minLvA = Cache.CountBeesAndStats()
+    local curBlue = Hive.ScoreBlueAmulet(incType, currentAmulet, minLvA)
+    local newBlue = Hive.ScoreBlueAmulet(incType, incomingAmulet, minLvA)
+    if curBlue > 0 or newBlue > 0 then
+        return newBlue > curBlue
+    end
     return SumAmuletValue(incomingAmulet) > SumAmuletValue(currentAmulet)
 end
 
@@ -8219,6 +11155,50 @@ local STAR_AMULET_TIERS = {
     { tier = 1, toy = "Bronze Star Amulet Generator",  gifted = 5,  honey = 25000000,   bees = 10 },
 }
 
+-- Pure Supreme Star Amulet (SSA) Auto-Roller evaluator (unit-testable!):
+-- 1) First SSA (40/40 Gifted, >=10B Honey): roll immediately!
+-- 2) Non-Pop-Star SSA (>=15B Honey): roll until Pop Star hits!
+-- 3) Upgrade existing Pop Star SSA (45+ bees, >=150B Honey, curScore < 85): roll for 4/5-5/5 Pop Star (NEVER downgrades Pop Star!)
+function Hive.ShouldRollSSA(gDisc, honey, curStar, bees)
+    if Config.AutoRollSSA == false then return false, "disabled" end
+    local g = tonumber(gDisc) or 0
+    local h = tonumber(honey) or 0
+    local b = tonumber(bees) or 0
+    if b < 35 or g < 40 then return false, "locked" end
+
+    local isSSA = type(curStar) == "table" and tostring(curStar.Type or "") == "Supreme Star Amulet"
+    if not isSSA then
+        return h >= 10000000000, "first_ssa"
+    end
+    local curScore, hasPop, curQuality, hasDual = Hive.ScoreBlueSSA(curStar)
+    if not hasPop then
+        return h >= 15000000000, "hunt_popstar"
+    end
+    if b >= 45 and h >= 150000000000 and (curQuality < 85 or (not hasDual and curScore < 4 and h >= 500000000000)) then
+        return true, "upgrade_popstar"
+    end
+    return false, "keep_popstar"
+end
+
+-- Pure Pro Moon Amulet Upgrader (unit-testable!):
+-- 1) First Moon Amulet at 100 Moon Charms (15+ bees)
+-- 2) Auto-upgrades Moon Amulet toward +250K Capacity + Honey Per Pollen (+8%) + Bond From Treats (+10%) while preserving >= 50 Moon Charms for Glitter/Gear!
+function Hive.ShouldRollMoonAmulet(ownedMoon, moonCharms, bees, minBeeLv)
+    local b = tonumber(bees) or 0
+    local mc = tonumber(moonCharms) or 0
+    if b < 15 or mc < 100 then return false, "locked" end
+    if type(ownedMoon) ~= "table" then
+        return true, "first_moon"
+    end
+    -- Keep >= 50 Moon Charms reserve for Glitter/Porcelain Port-O-Hive while rerolling for max +250K Cap + HPP + Bond!
+    if mc < 150 then return false, "reserve_charms" end
+    local curSc = Hive.ScoreBlueAmulet("Moon Amulet", ownedMoon, minBeeLv)
+    if curSc < 92 then
+        return true, "upgrade_moon_blue"
+    end
+    return false, "keep_moon"
+end
+
 function Hive.TickBuyAmulets(preemptPriority)
     if not Config.AutoAmulets then return false end
     local now = clock()
@@ -8232,12 +11212,28 @@ function Hive.TickBuyAmulets(preemptPriority)
     local honey = Cache.GetHoney()
     local gDisc = Cache.GetGiftedDiscoveredCount()
 
-    -- 1. Star Amulet tier upgrade (Bronze -> Silver -> Gold -> Diamond; SSA handled by dedicated SSA roller!)
-    local curStar = owned.Star
+    -- 0. Supreme Star Amulet (40/40 Gifted -> roll for Pop Star SSA safely!)
+    local curStar = owned.Star or owned["Supreme Star Amulet"]
+    local wantSSA, ssaWhy = Hive.ShouldRollSSA(gDisc, honey, curStar, bees)
+    if wantSSA then
+        local rec = Cache.Toys["Supreme Star Amulet Generator"]
+        if rec and rec.pos and Nav.CanAccessPoint(rec.pos, bees) then
+            local ok = Nav.TravelTo(rec.pos + Vector3.new(0, 3, 0), 18, preemptPriority)
+            if ok then
+                Net.Call1("ToyEvent", "Supreme Star Amulet Generator", 2.0)
+                BSS.Log("INFO", "Rolled Supreme Star Amulet Generator [" .. tostring(ssaWhy) .. "]")
+                Cache.MarkDirty("IncomingAmulets")
+                Hive.LastAmuletAt = -1e9
+                return true
+            end
+        end
+    end
+
+    -- 1. Star Amulet tier upgrade (Bronze -> Silver -> Gold -> Diamond; keeps >=15% Honey buffer so gear savings never zero out!)
     local curStarTier = type(curStar) == "table" and GetAmuletTierRank(tostring(curStar.Type or "")) or 0
     for i = 1, #STAR_AMULET_TIERS do
         local s = STAR_AMULET_TIERS[i]
-        if curStarTier < s.tier and bees >= s.bees and gDisc >= s.gifted and honey >= s.honey then
+        if curStarTier < s.tier and bees >= s.bees and gDisc >= s.gifted and honey >= (s.honey * 1.15) then
             local rec = Cache.Toys[s.toy]
             if rec and rec.pos and Nav.CanAccessPoint(rec.pos, bees) then
                 local ok = Nav.TravelTo(rec.pos + Vector3.new(0, 3, 0), 18, preemptPriority)
@@ -8252,15 +11248,18 @@ function Hive.TickBuyAmulets(preemptPriority)
         end
     end
 
-    -- 2. Moon Amulet (buy first Moon Amulet as soon as 100 Moon Charms collected!)
-    if owned.Moon == nil and bees >= 15 and Cache.GetEggCount("MoonCharm") >= 100 then
+    -- 2. Moon Amulet (buy first at 100 Moon Charms + auto-upgrade toward +250K Cap + HPP + Bond From Treats when >= 150 Moon Charms!)
+    local _, _, minLvM = Cache.CountBeesAndStats()
+    local wantMoon, moonWhy = Hive.ShouldRollMoonAmulet(owned.Moon, Cache.GetEggCount("MoonCharm"), bees, minLvM)
+    if wantMoon then
         local rec = Cache.Toys["Moon Amulet Generator"]
         if rec and rec.pos and Nav.CanAccessPoint(rec.pos, bees) then
             local ok = Nav.TravelTo(rec.pos + Vector3.new(0, 3, 0), 18, preemptPriority)
             if ok then
                 Net.Call1("ToyEvent", "Moon Amulet Generator", 1.5)
-                BSS.Log("INFO", "Activated Moon Amulet Generator")
+                BSS.Log("INFO", "Activated Moon Amulet Generator [" .. tostring(moonWhy) .. "]")
                 Cache.MarkDirty("IncomingAmulets")
+                Hive.LastAmuletAt = -1e9
                 return true
             end
         end
@@ -8308,13 +11307,16 @@ function Hive.PickFeederTargetCell(cells, questNeedLv, minViciousLv)
     if qLv > 0 then
         local bestQuestCell = nil
         local bestQuestLv = -1
-        local bestQuestBond = -1
+        local bestQuestScore = -1
         for i = 1, #cells do
             local c = cells[i]
             local bnd = tonumber(c.bond) or 0
-            if c.lvl < qLv and (c.lvl > bestQuestLv or (c.lvl == bestQuestLv and bnd > bestQuestBond)) then
+            -- Prefer Event/Mythic bees on close bond ties so Treats strengthen permanent End-Blue core bees first!
+            local evBonus = (Cache.EventBees[c.bee] or Cache.MythicBees[c.bee]) and 1500 or 0
+            local effScore = bnd + evBonus
+            if c.lvl < qLv and (c.lvl > bestQuestLv or (c.lvl == bestQuestLv and effScore > bestQuestScore)) then
                 bestQuestLv = c.lvl
-                bestQuestBond = bnd
+                bestQuestScore = effScore
                 bestQuestCell = c
             end
         end
@@ -8325,13 +11327,15 @@ function Hive.PickFeederTargetCell(cells, questNeedLv, minViciousLv)
 
     local lowestCell = nil
     local lowestLv = 999
-    local bestBond = -1
+    local bestScore = -1
     for i = 1, #cells do
         local c = cells[i]
         local bnd = tonumber(c.bond) or 0
-        if c.lvl < lowestLv or (c.lvl == lowestLv and bnd > bestBond) then
+        local evBonus = (Cache.EventBees[c.bee] or Cache.MythicBees[c.bee]) and 1500 or 0
+        local effScore = bnd + evBonus
+        if c.lvl < lowestLv or (c.lvl == lowestLv and effScore > bestScore) then
             lowestLv = c.lvl
-            bestBond = bnd
+            bestScore = effScore
             lowestCell = c
         end
     end
@@ -8353,6 +11357,89 @@ local BEE_FAV_FRUIT = {
     Basic = "SunflowerSeed", Bomber = "SunflowerSeed", Carpenter = "SunflowerSeed", Commander = "SunflowerSeed",
     Demo = "SunflowerSeed", Looker = "SunflowerSeed", Ninja = "SunflowerSeed", Precise = "SunflowerSeed", Vector = "SunflowerSeed",
 }
+
+function Hive.GetBeeFavFruit(beeName)
+    return BEE_FAV_FRUIT[beeName]
+end
+
+-- Pure P4/P5 Endgame Auto-Mutation Target Selector (unit-testable!):
+-- Feeds Neonberry (Radioactive -> 10x odds) + Bitterberries ONLY in P4_BluePivot / P5_EndBlue50 with safe surplus (>=120 Bitter, >=15 Neon)!
+local MUTATION_PRIORITY = {
+    Tabby = 100, Buoyant = 92, Tadpole = 88, Vicious = 84, Bear = 80, Festive = 76, Gummy = 72, Fuzzy = 68, Diamond = 60,
+}
+
+local function IsWeakBlueMutation(beeName, mutType)
+    if type(mutType) ~= "string" or mutType == "" then return false end
+    local m = string.lower(mutType)
+    if beeName == "Buoyant" or beeName == "Tadpole" then
+        -- Pro Meta: Buoyants want Convert/BAR/BMS, Tadpoles want BAR/BMS; Attack or Energy on Blue Mythics is weak!
+        if string.find(m, "attack", 1, true) or string.find(m, "energy", 1, true) then
+            return true
+        end
+    end
+    return false
+end
+
+function Hive.PickMutationTargetCell(cells, phase, bitterCount, neonCount)
+    if phase ~= "P4_BluePivot" and phase ~= "P5_EndBlue50" then return nil end
+    local bc = tonumber(bitterCount) or 0
+    local nc = tonumber(neonCount) or 0
+    if bc < 120 or nc < 15 then return nil end
+    if type(cells) ~= "table" then return nil end
+    -- Pass 1: unmutated core End-Blue bees first
+    local best = nil
+    local bestPri = -1
+    for i = 1, #cells do
+        local c = cells[i]
+        local pri = MUTATION_PRIORITY[c.bee]
+        if pri and not c.mutated and pri > bestPri then
+            bestPri = pri
+            best = c
+        end
+    end
+    if best then return best end
+    -- Pass 2 (P5_EndBlue50 with large >= 500 Bitterberry surplus): reroll weak Attack/Energy mutations on Buoyant/Tadpole!
+    if phase == "P5_EndBlue50" and bc >= 500 and nc >= 30 then
+        for i = 1, #cells do
+            local c = cells[i]
+            local pri = MUTATION_PRIORITY[c.bee]
+            if pri and c.mutated and IsWeakBlueMutation(c.bee, c.mutType) and pri > bestPri then
+                bestPri = pri
+                best = c
+            end
+        end
+    end
+    return best
+end
+
+function Hive.TickAutoMutation(preemptPriority)
+    if not Config.AutoHiveBrain then return false end
+    local phase = BSS.Stats.Phase
+    if phase ~= "P4_BluePivot" and phase ~= "P5_EndBlue50" then return false end
+    local now = clock()
+    if (now - Hive.LastMutationAt) < 180 then return false end
+    Hive.LastMutationAt = now
+
+    local st = Cache.GetStats(false)
+    if not st or type(st.Honeycomb) ~= "table" then return false end
+    local cells = Hive.ParseHiveCells(st.Honeycomb)
+    local target = Hive.PickMutationTargetCell(cells, phase, Cache.GetEggCount("Bitterberry"), Cache.GetEggCount("Neonberry"))
+    if not target then return false end
+    if not Hive.CanSpendResource("Bitterberry", 10, false) or not Hive.CanSpendResource("Neonberry", 1, false) then
+        return false
+    end
+
+    local okRet = Nav.ReturnToHive(false, preemptPriority)
+    if not okRet then return false end
+    Net.ConstructHiveCell(target.x, target.y, "Neonberry", 1, false, nil)
+    task.wait(0.25)
+    local okMut = Net.ConstructHiveCell(target.x, target.y, "Bitterberry", 10, false, nil)
+    if okMut then
+        BSS.Log("INFO", "Auto-Mutation fed Neonberry + 10 Bitterberry to " .. target.bee .. " at (" .. tostring(target.x) .. "," .. tostring(target.y) .. ")")
+        return true
+    end
+    return false
+end
 
 -- Pure Pro Quest Fruit Target Selector (unit-testable!):
 -- Matches quest fruits (Strawberry/Blueberry/Pineapple/SunflowerSeed) to an UNGIFTED bee whose favorite fruit matches (2x Bond + free Gifted roll chance!)
@@ -8396,6 +11483,31 @@ function Hive.ComputeQuestFinishFruitFeed(beeName, bondNeeded, getEggFn, reserve
     return nil, 0
 end
 
+-- Pure Quest-Treat Honey guard (unit-testable!):
+-- Allows cheap tutorial quests (<= 25 Treats), NEVER siphons Honey away from immediate < 25M gear (Mondo Belt / Golden Rake / Porcelain)!
+function Hive.ShouldBuyQuestTreatsNow(wantAmt, bees, honey, nextGearHoney)
+    local w = tonumber(wantAmt) or 0
+    if w <= 0 then return false end
+    if w <= 25 then return true end
+    local b = tonumber(bees) or 0
+    local h = tonumber(honey) or 0
+    if b < 25 or h < 25000000 then return false end
+    local ng = tonumber(nextGearHoney) or 1e18
+    return ng > h * 2.0
+end
+
+-- Pure mid-farm Hive-trip filter for feeding (unit-testable!):
+-- NEVER yank character out of a flower field for 5-25 Treats! Feed freely at Hive after Convert,
+-- or travel from a field ONLY when the batch finishes the entire quest task OR >= 150 items!
+function Hive.ShouldReturnToHiveForFeed(atHive, haveAmt, wantAmt)
+    local h = tonumber(haveAmt) or 0
+    local w = tonumber(wantAmt) or 0
+    if h < 1 then return false end
+    if atHive == true then return true end
+    if w > 0 and h >= w then return true end
+    return h >= 150
+end
+
 local function IsNearOwnHive(maxDist)
     local plat = Cache.GetOwnHivePlatform()
     local platPos = Nav.GetInstPosition(plat)
@@ -8429,6 +11541,29 @@ local function GetTreatCostForSelf(amt)
     return Hive.GetTreatBatchCost(amt, Cache.GetStats(false))
 end
 
+-- Pure phase-aware Feeder Target Level calculator (unit-testable!):
+-- Syncs SmartFeeder with Phase Master targetBeeLv (P2 Lv8 -> P3 Lv10 / Vicious Lv12 -> P4 Lv17 -> P5 Lv20),
+-- strictly enforcing Gifted Puppy (+20% Bond) gate for bulk Lv12+ feeding!
+function Hive.ComputeFeederTargetLevel(phase, questNeedLv, hasGiftedPuppy, beeName, minViciousLv)
+    local qLv = tonumber(questNeedLv) or 0
+    local vLv = tonumber(minViciousLv) or 12
+    local phaseLv = 7
+    if BSS.Farm and type(BSS.Farm.GetPhaseProfile) == "function" then
+        local prof = BSS.Farm.GetPhaseProfile(phase)
+        if type(prof) == "table" and type(prof.minBeeLvTarget) == "number" then
+            phaseLv = prof.minBeeLvTarget
+        end
+    end
+    if beeName == "Vicious" then
+        return mmax(vLv, qLv, phaseLv)
+    end
+    local wantLv = mmax(phaseLv, qLv)
+    if wantLv >= 12 and Config.RequirePuppyAndMoonForBulkLv and not hasGiftedPuppy then
+        wantLv = mmax(qLv, 11)
+    end
+    return wantLv
+end
+
 function Hive.TickSmartFeeder(preemptPriority)
     if not Config.AutoSmartFeeder then return false end
     local now = clock()
@@ -8448,10 +11583,16 @@ function Hive.TickSmartFeeder(preemptPriority)
     if type(qFeed) == "table" and type(qFeed.item) == "string" then
         local haveF = Cache.GetEggCount(qFeed.item)
         local wantAmt = mmax(1, tonumber(qFeed.amount) or 1)
-        -- Pro Economic Guard: ONLY buy Treats for cheap early tutorial (<=25 Treats) OR rich midgame (>=25 bees & >=5M Honey)!
-        -- NEVER drain Phase-1 Honey Dipper / 25-Bee Mountain Top savings on 500-Treat quests (5M Honey)!
+        -- Pro Economic Guard: NEVER siphon Honey from immediate gear (Mondo Belt Bag 12.4M / Golden Rake 20M) into 10-Treat nibbles!
         local honeyNow = Cache.GetHoney()
-        local canBuyQuestTreats = (wantAmt <= 25) or (#cells >= 25 and honeyNow >= 5000000)
+        local nextGearH = 1e18
+        for gi = 1, #GEAR_DAG do
+            local g = GEAR_DAG[gi]
+            if #cells >= g.bees and not Cache.HasItem(g.cat, g.item) and HasMats(g.mats) then
+                if g.honey < nextGearH then nextGearH = g.honey end
+            end
+        end
+        local canBuyQuestTreats = Hive.ShouldBuyQuestTreatsNow(wantAmt, #cells, honeyNow, nextGearH)
         if haveF < 1 and qFeed.item == "Treat" and canBuyQuestTreats and Config.AutoBuyQuestTreats ~= false and atHive and (now - Hive.LastTreatBuyAt) >= 90 then
             local c1 = Hive.GetTreatBatchCost(1, st)
             local chosenAmt = Hive.ComputeAffordableTreatBatch(wantAmt, honeyNow, c1, GetTreatCostForSelf)
@@ -8464,8 +11605,8 @@ function Hive.TickSmartFeeder(preemptPriority)
                 end
             end
         end
-        -- Only fly to Hive for free quest treats when already at Hive, enough to finish, or >= 5 batch!
-        if haveF >= 1 and (atHive or haveF >= wantAmt or haveF >= 5) then
+        -- NEVER abort field farming for 5-25 Treats! Feed at Hive right after Convert, or fly back ONLY if it finishes the quest or >= 150 batch!
+        if Hive.ShouldReturnToHiveForFeed(atHive, haveF, wantAmt) then
             local amt = mmin(haveF, wantAmt)
             local c = Hive.PickFeederTargetForItem(cells, qFeed.item, qNeedLv, tonumber(Config.CoconutCrabMinViciousLv) or 12) or cells[1]
             local okRet = Nav.ReturnToHive(false, preemptPriority)
@@ -8530,13 +11671,13 @@ function Hive.TickSmartFeeder(preemptPriority)
         if treats < 1 or (treats < 50 and (qNeedLv <= 0 or targetCell.lvl >= qNeedLv)) then
             return false
         end
-        if not atHive and treats < 10 then
+        if not atHive and treats < 150 then
             return false
         end
     end
 
-    local wantLv = mmax(7, qNeedLv)
     local hasGiftedPuppy = (giftedCounts.Puppy or 0) >= 1
+    local wantLv = Hive.ComputeFeederTargetLevel(BSS.Stats.Phase, qNeedLv, hasGiftedPuppy, targetCell.bee, tonumber(Config.CoconutCrabMinViciousLv) or 12)
 
     -- Gate bulk Lv12+ treat spending behind Gifted Puppy (+20% Bond From Treats)
     if targetCell.lvl >= 12 and Config.RequirePuppyAndMoonForBulkLv and not hasGiftedPuppy then
@@ -8547,7 +11688,7 @@ function Hive.TickSmartFeeder(preemptPriority)
     local okB, bondNeeded = Net.Call2("GetBondToLevel", targetCell.x, targetCell.y, 0.5)
     local feedAmt = 50
     if okB and type(bondNeeded) == "number" and bondNeeded > 0 then
-        feedAmt = mmin(treats, mmax(1, mfloor(bondNeeded / 10)))
+        feedAmt = mmin(treats, mmax(1, math.ceil(bondNeeded / 10)))
     end
     feedAmt = mmin(feedAmt, 10000)
 
@@ -8559,25 +11700,90 @@ function Hive.TickSmartFeeder(preemptPriority)
     return false
 end
 
--- 7. Promo Code Redeemer (Safe once-per-session active evergreen BSS codes)
+-- 7. Promo Code Redeemer (Checks live st.Codes + BSS Group + cross-reload dedup -> ZERO "already redeemed" red spam!)
 local PROMO_CODES = {
-    "38217", "Bopmaster", "Buzz", "Cog", "Connoisseur",
-    "Crawlers", "Nectar", "Roof", "Wax", "Wink",
-    "ClubBean", "ClubConverters", "10mMembers", "15MMembers",
+    { code = "38217",          groupOnly = false },
+    { code = "Bopmaster",      groupOnly = false },
+    { code = "Buzz",           groupOnly = false },
+    { code = "Cog",            groupOnly = false },
+    { code = "Connoisseur",    groupOnly = false },
+    { code = "Crawlers",       groupOnly = false },
+    { code = "Nectar",         groupOnly = false },
+    { code = "Roof",           groupOnly = false },
+    { code = "Wax",            groupOnly = false },
+    { code = "ClubBean",       groupOnly = true  },
+    { code = "ClubConverters", groupOnly = true  },
 }
+
+function Hive.IsPromoCodeRedeemed(code, codesTbl)
+    if type(code) ~= "string" or type(codesTbl) ~= "table" then return false end
+    local want = string.lower(code)
+    for k, v in pairs(codesTbl) do
+        if type(v) == "string" and string.lower(v) == want then
+            return true
+        elseif type(k) == "string" and string.lower(k) == want and v then
+            return true
+        end
+    end
+    return false
+end
+
+local function GetSessionTriedPromos()
+    local env = (type(getgenv) == "function" and getgenv()) or _G
+    if type(env) ~= "table" then return Hive.TriedPromos end
+    if type(env.__BSS_TRIED_PROMOS) ~= "table" then
+        env.__BSS_TRIED_PROMOS = {}
+    end
+    local uid = (BSS.LP and tostring(BSS.LP.UserId)) or "local"
+    if type(env.__BSS_TRIED_PROMOS[uid]) ~= "table" then
+        env.__BSS_TRIED_PROMOS[uid] = {}
+    end
+    return env.__BSS_TRIED_PROMOS[uid]
+end
 
 function Hive.TickPromoCodes()
     if not Config.AutoRedeemPromoCodes or Hive.PromosDone then return false end
     local now = clock()
-    if (now - Hive.LastPromoAt) < 10 then return false end
+    if (now - Hive.LastPromoAt) < 2.0 then return false end
     Hive.LastPromoAt = now
-    Hive.PromosDone = true
 
+    local st = Cache.GetStats(false)
+    if not st then return false end
+    local codesTbl = st.Codes
+    local tried = GetSessionTriedPromos()
+    local inGroup = nil
+
+    -- Redeem at most 1 genuinely unredeemed eligible code per tick (never collides with Net.Call1 0.35s throttle!)
     for i = 1, #PROMO_CODES do
-        Net.Call1("PromoCodeEvent", PROMO_CODES[i], 0.35)
+        local entry = PROMO_CODES[i]
+        local code = entry.code
+        local low = string.lower(code)
+        if not tried[low] then
+            if Hive.IsPromoCodeRedeemed(code, codesTbl) then
+                tried[low] = true
+            else
+                local eligible = true
+                if entry.groupOnly then
+                    if inGroup == nil then
+                        inGroup = (BSS.Quests and type(BSS.Quests.CheckInBSSClubGroup) == "function") and BSS.Quests.CheckInBSSClubGroup() or false
+                    end
+                    eligible = inGroup == true
+                end
+                if eligible then
+                    tried[low] = true
+                    Net.Call1("PromoCodeEvent", code, 0.35)
+                    Cache.MarkDirty("Codes")
+                    BSS.Log("INFO", "Redeemed promo code: " .. code)
+                    return true
+                else
+                    tried[low] = true
+                end
+            end
+        end
     end
-    Cache.MarkDirty()
-    return true
+
+    Hive.PromosDone = true
+    return false
 end
 
 -- 8. Beequip Auto-Equiper (Ranked Blue Priority + highest Potential/level bee!) & Sticker Stacker
@@ -8589,6 +11795,59 @@ local BLUE_BEEQUIP_PRIORITY = {
     ["Bead Lizard"] = 70, ["Paperclip"] = 60, ["Smiley Sticker"] = 55,
 }
 
+-- Pro 2025/2026 Blue Beequip -> Exact Target Bee Pairings (Pinecone->Bear/Frosty/Bumble, Elf Cap->Tabby/Gummy, Lip Balm->Bubble/Tadpole, Antlers->Puppy, Wreath->Festive!)
+local BEEQUIP_HOST_PREFS = {
+    Pinecone = { "Bear", "Frosty", "Bumble", "Buoyant" },
+    ["Elf Cap"] = { "Tabby", "Gummy", "Buoyant", "Honey" },
+    ["Lip Balm"] = { "Bubble", "Tadpole", "Buoyant" },
+    ["Camphor Lip Balm"] = { "Bubble", "Tadpole", "Buoyant" },
+    ["Reindeer Antlers"] = { "Puppy" },
+    ["Festive Wreath"] = { "Festive" },
+    Tiara = { "Diamond", "Frosty", "Buoyant" },
+    ["Snow Tiara"] = { "Diamond", "Frosty", "Buoyant" },
+    ["Candy Ring"] = { "Music", "Tabby", "Gummy", "Buoyant" },
+    Kazoo = { "Music", "Commander", "Shocked", "Bucko" },
+    ["Toy Horn"] = { "Music", "Commander", "Bucko" },
+    Whistle = { "Music", "Commander", "Looker", "Shocked" },
+    Icicles = { "Vicious", "Tadpole", "Buoyant", "Bucko" },
+    ["Bubble Light"] = { "Bubble", "Tadpole", "Frosty" },
+}
+
+function Hive.PickBeequipHostCell(beequipName, cells, equippedCellKeys)
+    if type(cells) ~= "table" or #cells == 0 then return nil end
+    local eqMap = type(equippedCellKeys) == "table" and equippedCellKeys or {}
+    local prefs = BEEQUIP_HOST_PREFS[tostring(beequipName or "")]
+    if prefs then
+        for pi = 1, #prefs do
+            local wantBee = prefs[pi]
+            local bestMatch = nil
+            for ci = 1, #cells do
+                local c = cells[ci]
+                local cKey = tostring(c.x) .. "," .. tostring(c.y)
+                if c.bee == wantBee and not eqMap[cKey] then
+                    if not bestMatch or c.lvl > bestMatch.lvl then
+                        bestMatch = c
+                    end
+                end
+            end
+            if bestMatch then return bestMatch end
+        end
+        -- Strictly exclusive Event Beequips (Antlers/Wreath) only fit their Event Bee!
+        if beequipName == "Reindeer Antlers" or beequipName == "Festive Wreath" then
+            return nil
+        end
+    end
+    local fallback = nil
+    for ci = 1, #cells do
+        local c = cells[ci]
+        local cKey = tostring(c.x) .. "," .. tostring(c.y)
+        if not eqMap[cKey] and (not fallback or c.lvl > fallback.lvl) then
+            fallback = c
+        end
+    end
+    return fallback
+end
+
 function Hive.TickBeequipsAndStickers()
     local now = clock()
     if Config.AutoBeequips and (now - Hive.LastBeequipAt) >= 300 then
@@ -8599,33 +11858,40 @@ function Hive.TickBeequipsAndStickers()
         if type(caseList) == "table" and type(st.Honeycomb) == "table" then
             local cells = Hive.ParseHiveCells(st.Honeycomb)
             if #cells > 0 then
-                -- Pick highest-ranked unequipped Beequip (by priority + potential stars)
+                local equippedKeys = {}
+                local eqTbl = type(bq.Equipped) == "table" and bq.Equipped or nil
+                if eqTbl then
+                    for _, eqIt in pairs(eqTbl) do
+                        if type(eqIt) == "table" and eqIt.X and eqIt.Y then
+                            equippedKeys[tostring(eqIt.X) .. "," .. tostring(eqIt.Y)] = true
+                        end
+                    end
+                end
+                -- Pick highest-ranked unequipped Beequip that has a valid unoccupied host bee!
                 local bestItem = nil
+                local bestTarget = nil
                 local bestScore = -1
                 for _, item in pairs(caseList) do
                     if type(item) == "table" and item.ID ~= nil and item.Equipped ~= true then
                         local bName = tostring(item.Type or item.Name or "")
                         local basePri = BLUE_BEEQUIP_PRIORITY[bName] or (Quests.QuestNeedsEquipBeequip and 40 or 0)
                         if basePri > 0 then
-                            local sc = basePri + (tonumber(item.Potential) or 0) * 3
-                            if sc > bestScore then
-                                bestScore = sc
-                                bestItem = item
+                            local host = Hive.PickBeequipHostCell(bName, cells, equippedKeys)
+                            if host then
+                                local sc = basePri + (tonumber(item.Potential) or 0) * 3
+                                if sc > bestScore then
+                                    bestScore = sc
+                                    bestItem = item
+                                    bestTarget = host
+                                end
                             end
                         end
                     end
                 end
-                if bestItem then
-                    -- Equip onto highest-level bee (most likely to satisfy Beequip level requirement!)
-                    local target = cells[1]
-                    for ci = 2, #cells do
-                        if cells[ci].lvl > target.lvl then
-                            target = cells[ci]
-                        end
-                    end
-                    Net.Call2("BeequipEvent", "Equip", { BeequipIDs = { bestItem.ID }, X = target.x, Y = target.y }, 1.0)
+                if bestItem and bestTarget then
+                    Net.Call2("BeequipEvent", "Equip", { BeequipIDs = { bestItem.ID }, X = bestTarget.x, Y = bestTarget.y }, 1.0)
                     Cache.MarkDirty("Beequips")
-                    BSS.Log("INFO", "Auto-equipped Beequip " .. tostring(bestItem.Type or bestItem.Name) .. " on " .. tostring(target.bee))
+                    BSS.Log("INFO", "Auto-equipped Beequip " .. tostring(bestItem.Type or bestItem.Name) .. " on " .. tostring(bestTarget.bee))
                 end
             end
         end
@@ -8832,6 +12098,8 @@ function HUD.BuildSnapshot()
             Refreshing = nRefr,
         },
         quests_active = (Quests and Quests.ActiveQuestCount) or 0,
+        quest_focus = (Quests and Quests.QuestFocusName) or "",
+        quest_focus_pct = (Quests and Quests.QuestFocusPct) or 0,
         quests_completed = tonumber(BSS.Stats.QuestsCompleted) or 0,
         badges_claimed = tonumber(BSS.Stats.BadgesClaimed) or 0,
         converts = tonumber(BSS.Stats.Converts) or 0,
@@ -8839,6 +12107,7 @@ function HUD.BuildSnapshot()
         bubbles = tonumber(BSS.Stats.BubblesPopped) or 0,
         mobs = tonumber(BSS.Stats.MobsKilled) or 0,
         planters = tonumber(BSS.Stats.PlantersHarvested) or 0,
+        active_planters = (Quests and tonumber(Quests.ActivePlanterCount)) or 0,
         purchases = tonumber(BSS.Stats.Purchases) or 0,
         cycles = tonumber(BSS.Stats.Cycles) or 0,
         errors = tonumber(BSS.Stats.Errors) or 0,
@@ -9433,6 +12702,7 @@ end
 
 local function RunP2WorldEvents()
     local hasVic = Mobs.FindActiveVicious() ~= nil
+    local hasWin = Mobs.FindActiveWindy and (Mobs.FindActiveWindy() ~= nil) or false
     local hasSpr = Mobs.FindActiveSprout() ~= nil
     local hasPuf = Mobs.FindActivePuffshroom() ~= nil
     local ws = Svc.Workspace
@@ -9448,10 +12718,10 @@ local function RunP2WorldEvents()
         end
     end
     -- Never let a long-running Sprout starve P5_Quests turn-ins for > 60s!
-    if hasSpr and Arbiter.ShouldDeferSproutForQuests(clock(), Quests.LastTalkAt, hasVic or hasPuf or hasMondo) then
+    if hasSpr and Arbiter.ShouldDeferSproutForQuests(clock(), Quests.LastTalkAt, hasVic or hasWin or hasPuf or hasMondo) then
         return false
     end
-    if not (hasVic or hasSpr or hasPuf or hasMondo) then
+    if not (hasVic or hasWin or hasSpr or hasPuf or hasMondo) then
         -- Still let mini-events (Windy / Fireflies / Meteor) trigger cleanly
         if BSS.TryAcquireLease("P2_MiniEvents", 2, 20) then
             local ranMini = Mobs.RunWorldMiniEvents(2)
@@ -9464,7 +12734,8 @@ local function RunP2WorldEvents()
         return false
     end
 
-    if not BSS.TryAcquireLease("P2_WorldEvent", 2, 95) then return false end
+    local leaseDur = hasMondo and 320 or 110
+    if not BSS.TryAcquireLease("P2_WorldEvent", 2, leaseDur) then return false end
     BSS.Stats.ArbiterTask = "P2_WorldEvent"
     local ran = Mobs.RunTopWorldEvent(2)
     BSS.ReleaseLease("P2_WorldEvent")
@@ -9511,6 +12782,9 @@ local function RunP3Upkeep()
     elseif Mobs.TickPickupsAndStickers(3) then
         BSS.Stats.ArbiterTask = "P3_Pickups"
         acted = true
+    elseif Hive.TickEventClaimers(3) then
+        BSS.Stats.ArbiterTask = "P3_EventClaim"
+        acted = true
     elseif Hive.TickBuyAmulets(3) then
         BSS.Stats.ArbiterTask = "P3_Amulets"
         acted = true
@@ -9521,7 +12795,7 @@ end
 
 -- P4: Bosses & Field Mob Loop
 local function RunP4Mobs()
-    if not BSS.TryAcquireLease("P4_Mobs", 4, 125) then return false end
+    if not BSS.TryAcquireLease("P4_Mobs", 4, 450) then return false end
     local acted = false
     if Mobs.RunBossIfReady(4, Quests.QuestNeedsAntChallenge) then
         BSS.Stats.ArbiterTask = "P4_" .. tostring(Mobs.LastEventName)
@@ -9588,11 +12862,19 @@ local function RunP6FarmAndP7Upgrade()
         local up = Hive.TickAutoEquipBestGear() or Hive.TickShopDAG()
         if not up then
             local bagPct = Farm.GetBagPct()
-            local hasEgg = (Cache.GetBeeCount() < Cache.GetUnlockedCells()) and (Cache.GetEggCount("Basic") > 0 or Cache.GetEggCount("Gold") > 0 or Cache.GetEggCount("Silver") > 0 or Cache.GetEggCount("Mythic") > 0)
-            local qFeedReady = (Quests and type(Quests.QuestNeedsFeedItem) == "table" and Cache.GetEggCount(Quests.QuestNeedsFeedItem.item) >= 5 and bagPct < 0.40)
-            -- Only travel to Hive for HiveBrain / SmartFeeder when bag < 12%, hatching new bee, or ready to cash in a quest feed task!
-            if bagPct < 0.12 or hasEgg then
-                up = Hive.TickHiveBrain(7) or Hive.TickSmartFeeder(7)
+            local platH = Cache.GetOwnHivePlatform()
+            local platPosH = Nav.GetInstPosition(platH)
+            local _, _, hrpH = Nav.GetCharParts()
+            local nearHive = (platPosH ~= nil and hrpH ~= nil and (hrpH.Position - platPosH).Magnitude <= 38)
+            local hasEventOrStar = (Cache.GetEggCount("StarTreat") > 0 or Cache.GetEggCount("TabbyBee") > 0 or Cache.GetEggCount("CobaltBee") > 0 or Cache.GetEggCount("FestiveBee") > 0 or Cache.GetEggCount("PuppyBee") > 0 or Cache.GetEggCount("ViciousBee") > 0 or Cache.GetEggCount("GummyBee") > 0)
+            local hasEgg = hasEventOrStar or ((Cache.GetBeeCount() < Cache.GetUnlockedCells()) and (Cache.GetEggCount("Basic") > 0 or Cache.GetEggCount("Gold") > 0 or Cache.GetEggCount("Silver") > 0 or Cache.GetEggCount("Mythic") > 0))
+            local qFeedSpec = Quests and Quests.QuestNeedsFeedItem or nil
+            local qFeedHave = (type(qFeedSpec) == "table" and type(qFeedSpec.item) == "string") and Cache.GetEggCount(qFeedSpec.item) or 0
+            local qFeedWant = (type(qFeedSpec) == "table") and (tonumber(qFeedSpec.amount) or 1) or 0
+            local qFeedReady = Hive.ShouldReturnToHiveForFeed(nearHive, qFeedHave, qFeedWant) and bagPct < 0.40
+            -- Stay in the field & farm! Only run Hive-travel tasks when ALREADY near Hive, hatching a new bee/StarTreat, or cashing a full/150+ feed batch!
+            if nearHive or hasEgg then
+                up = Hive.TickHiveBrain(7) or Hive.TickSmartFeeder(7) or Hive.TickAutoMutation(7)
             elseif qFeedReady then
                 up = Hive.TickSmartFeeder(7)
             end
@@ -9719,15 +13001,20 @@ function Arbiter.StepOnce()
     if RunP0Lifecycle() then return true end
     BSS.TouchHeartbeat("P1")
     if RunP1Convert() then return true end
-    BSS.TouchHeartbeat("P2")
-    if RunP2WorldEvents() then return true end
-    -- Ensure starter quests are accepted & target field scored before non-urgent mob/pickup loops
-    BSS.TouchHeartbeat("P5")
-    if RunP5Quests() then return true end
-    BSS.TouchHeartbeat("P3")
-    if RunP3Upkeep() then return true end
-    BSS.TouchHeartbeat("P4")
-    if RunP4Mobs() then return true end
+
+    -- Global Pop Star Shield: NEVER leave Pine Tree Forest for NPC talk, Toys, Planters, Blender, or Mobs while Pop Star is active!
+    local popStarShield = Config.ProtectPopStarOnConvert ~= false and Cache.IsPopStarActive()
+    if not popStarShield then
+        BSS.TouchHeartbeat("P2")
+        if RunP2WorldEvents() then return true end
+        -- Ensure starter quests are accepted & target field scored before non-urgent mob/pickup loops
+        BSS.TouchHeartbeat("P5")
+        if RunP5Quests() then return true end
+        BSS.TouchHeartbeat("P3")
+        if RunP3Upkeep() then return true end
+        BSS.TouchHeartbeat("P4")
+        if RunP4Mobs() then return true end
+    end
     BSS.TouchHeartbeat("P6_P7")
     return RunP6FarmAndP7Upgrade()
 end
@@ -9809,9 +13096,19 @@ local function MainLoopRunner()
     BSS.TouchHeartbeat("Boot")
     if not Cache.WorldBuilt then Cache.BuildWorldIndexes() end
     if not Cache.TexBuilt then Cache.BuildTokenTextureMap() end
+    -- Immediately populate Phase, AIPlan, TargetField & QuestFocus before first HUD frame (zero "Booting | Idle" / "AI: Init"!)
+    Farm.DetectPhase()
+    BSS.Stats.AIPlan = Hive.ComputeNextGoalSummary(Cache.GetBeeCount(), Cache.GetUnlockedCells(), Cache.HasItem)
+    local initField = Quests.ScoreBestField()
+    if initField and Nav.CanAccessField(initField) then
+        Arbiter.CurrentField = initField
+        BSS.Stats.TargetField = initField
+    end
+    BSS.Stats.ArbiterTask = "Ready"
     CPU.Sync()
     if HUD.Gui == nil then HUD.Mount() end
     HUD.BuildSnapshot()
+    HUD.RefreshUI()
     HUD.WriteTrackStatFile(HUD.LastSnapshot)
     BSS.Log("INFO", "DuckkBSS v" .. BSS.Version .. " (" .. BSS.Revision .. ") started [nonce=" .. tostring(BSS.Nonce) .. "]")
 
