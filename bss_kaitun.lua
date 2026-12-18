@@ -3146,6 +3146,12 @@ function Farm.DoConvertCycle(preemptPriority)
     end
     Nav.EnsureUpright()
 
+    -- Pro Convert Trick: swap to Honey Mask at Hive for +50% Honey From Tokens / +80% Convert Rate
+    -- (strictly safe against Diamond Mask x3->x1.25 capacity truncation by checking bagPct <= 0.35 when Diamond Mask is owned!)
+    if BSS.Hive and type(BSS.Hive.EnsureMaskForContext) == "function" then
+        BSS.Hive.EnsureMaskForContext(BSS.Stats.TargetField, true, Farm.GetBagPct(), Farm.HasOwnHiveBalloon())
+    end
+
     local deadline = clock() + 300
     local lastToggleAt = -1e9
     local lastPollen = Cache.GetPollen()
@@ -3161,11 +3167,17 @@ function Farm.DoConvertCycle(preemptPriority)
         local bagPct = Farm.GetBagPct()
         local curPollen = Cache.GetPollen()
         local hasBal = Farm.HasOwnHiveBalloon()
+        if BSS.Hive and type(BSS.Hive.EnsureMaskForContext) == "function" then
+            BSS.Hive.EnsureMaskForContext(BSS.Stats.TargetField, true, bagPct, hasBal)
+        end
         if bagPct <= (Config.ConvertExitPct or 0.02) and not hasBal then
             twait(0.45)
             Farm.Converting = false
             Farm.LastConvertAt = clock()
             BSS.Stats.Converts = BSS.Stats.Converts + 1
+            if BSS.Hive and type(BSS.Hive.EnsureMaskForContext) == "function" then
+                BSS.Hive.EnsureMaskForContext(BSS.Stats.TargetField, false, 0, false)
+            end
             return true
         end
 
@@ -3203,6 +3215,9 @@ function Farm.DoConvertCycle(preemptPriority)
 
     Farm.Converting = false
     Farm.LastConvertAt = clock()
+    if BSS.Hive and type(BSS.Hive.EnsureMaskForContext) == "function" then
+        BSS.Hive.EnsureMaskForContext(BSS.Stats.TargetField, false, Farm.GetBagPct(), false)
+    end
     return true
 end
 
@@ -4181,6 +4196,9 @@ function Farm.FarmFieldTick(fieldName, preemptPriority, maxBurstSec)
         return false
     end
     BSS.Stats.TargetField = fieldName
+    if BSS.Hive and type(BSS.Hive.EnsureMaskForContext) == "function" then
+        BSS.Hive.EnsureMaskForContext(fieldName, false, Farm.GetBagPct(), false)
+    end
     Farm.PruneIgnoredTokens()
     PulseEndgameFieldBuff(fieldName)
 
@@ -10392,8 +10410,8 @@ function Hive.ComputeMaterialReserves(hasItemFn, getEggFn, bees, hasVicious, act
                 or (g.requiresVicious == true and hasVicious == false)
             if not skipGear and g.bees <= (b + 15) and not hasItemFn(g.cat, g.item) and type(g.mats) == "table" then
                 gearFound = gearFound + 1
-                AccumulateItem(g.item, g.mats, gearFound <= 3)
-                if gearFound >= 6 then break end
+                AccumulateItem(g.item, g.mats, gearFound <= 4)
+                if gearFound >= 8 then break end
             end
         end
     end
@@ -10557,6 +10575,9 @@ local GEAR_DAG = {
     { cat = "Accessory",  item = "Propeller Hat",         honey = 2500000,     bees = 10, mats = { Gumdrops = 25, Pineapple = 100, MoonCharm = 5 } },
     { cat = "Collector",  item = "Bubble Wand",           honey = 3500000,     bees = 10 },
     { cat = "Parachute",  item = "Glider",                honey = 5000000,     bees = 15 },
+    -- Pro BSGH Guard Bridge: cheap Elite Blue/Red Guards (5M, 0 Glue; skips Bucko/Riley Guard traps!) -> straight to Cobalt/Crimson Guards!
+    { cat = "Accessory",  item = "Elite Blue Guard",      honey = 5000000,     bees = 10, mats = { BlueExtract = 3, Blueberry = 50, RoyalJelly = 5, MoonCharm = 15 } },
+    { cat = "Accessory",  item = "Elite Red Guard",       honey = 5000000,     bees = 10, mats = { RedExtract = 3, Strawberry = 50, RoyalJelly = 5, Stinger = 5 } },
     { cat = "Accessory",  item = "Blue Port-O-Hive",      honey = 12500000,    bees = 10, mats = { BlueExtract = 2, SoftWax = 2 } },
     { cat = "Accessory",  item = "Mondo Belt Bag",        honey = 12400000,    bees = 25, mats = { SoftWax = 1, Pineapple = 150, SunflowerSeed = 150, Stinger = 10 } },
     -- Phase 2: Mountain Top & Mid Blue (skips Spark Staff & Honey Mask!)
@@ -10570,12 +10591,13 @@ local GEAR_DAG = {
     { cat = "Accessory",  item = "Honey Mask",            honey = 100000000,   bees = 15, mats = { Treat = 9999, Oil = 50, Enzymes = 25, Gold = 5 }, honeyMaskItem = true },
     { cat = "Accessory",  item = "Bubble Mask",           honey = 100000000,   bees = 15, mats = { BlueExtract = 50, Blueberry = 500, Glitter = 15, Oil = 25 } },
     { cat = "Collector",  item = "Porcelain Dipper",      honey = 150000000,   bees = 25 },
+    { cat = "Accessory",  item = "Porcelain Port-O-Hive", honey = 250000000,   bees = 25, mats = { Glitter = 3, SoftWax = 3, MoonCharm = 10 } },
     -- Hard Pro Stinger Lock: NEVER spend 100 Stingers on Cobalt Guard before owning Vicious Bee (250 Stingers)!
     { cat = "Accessory",  item = "Cobalt Guard",          honey = 200000000,   bees = 20, mats = { BlueExtract = 100, Stinger = 100, Enzymes = 50, Glitter = 25 }, requiresVicious = true },
-    { cat = "Accessory",  item = "Porcelain Port-O-Hive", honey = 250000000,   bees = 25, mats = { Glitter = 3, SoftWax = 3, MoonCharm = 10 } },
     { cat = "Sprinkler",  item = "Golden Gushers",        honey = 333333333,   bees = 25 },
-    -- Phase 3: End-Blue Core (Diamond Mask 5B #1 -> Petal Belt 15B -> Coconut Canister 25B -> Coconut Clogs [locked behind Canister!])
+    -- Phase 3: End-Blue Core (Diamond Mask 5B #1 -> Crimson Guard Left-Shoulder +10% Crit/+25% Cap -> Petal Belt 15B -> Coconut Canister 25B -> Coconut Clogs!)
     { cat = "Accessory",  item = "Diamond Mask",          honey = 5000000000,  bees = 35, mats = { BlueExtract = 250, Oil = 150, Glitter = 100, Diamond = 5, ComfortingVial = 1 } },
+    { cat = "Accessory",  item = "Crimson Guard",         honey = 200000000,   bees = 35, mats = { RedExtract = 100, Stinger = 100, Oil = 50, Glitter = 25 }, requiresVicious = true, requiresItem = { cat = "Accessory", item = "Diamond Mask" } },
     { cat = "Accessory",  item = "Petal Belt",            honey = 15000000000, bees = 35, mats = { SpiritPetal = 1, StarJelly = 25, Glitter = 50, Glue = 100 } },
     { cat = "Accessory",  item = "Coconut Canister",      honey = 25000000000, bees = 35, mats = { TropicalDrink = 150, BlueExtract = 150, RedExtract = 150, RefreshingVial = 2 } },
     -- Pro 35->45 Rule: NEVER spend 50 Tropical Drinks + 100 Glue + 100 Oil on Coconut Clogs before owning Coconut Canister!
@@ -10690,14 +10712,15 @@ function Hive.ComputeNextTicketPurchase(tickets, st, cells, giftedCounts, gifted
             or Hive.HasDiscoveredBee(st, beeName)
     end
 
-    -- Phase A: Essential first 3 Ticket Event Bees (Tabby 500 -> Cobalt 250 -> Festive 500)
-    local first3 = {
+    -- Phase A: Essential Ticket Event Bees (Tabby 500 -> Cobalt 250 -> Photon 500 -> Festive 500!)
+    local first4 = {
         { egg = "TabbyBee",   bee = "Tabby",   cost = 500 },
         { egg = "CobaltBee",  bee = "Cobalt",  cost = 250 },
+        { egg = "PhotonBee",  bee = "Photon",  cost = 500 },
         { egg = "FestiveBee", bee = "Festive", cost = 500 },
     }
-    for i = 1, #first3 do
-        local ev = first3[i]
+    for i = 1, #first4 do
+        local ev = first4[i]
         if not OwnsEvent(ev.egg, ev.bee) then
             if tix >= ev.cost then
                 return ev.egg, ev.cost, "core_event"
@@ -10886,13 +10909,13 @@ local BEST_GEAR_SLOTS = {
     {
         cat = "Accessory", slot = "Left Shoulder", listKey = "Accessories", eqAccSlot = "Left Shoulder",
         tiers = {
-            "Crimson Guard", "Riley Guard", "Red Guard", "Brave Guard", "Looker Guard",
+            "Crimson Guard", "Riley Guard", "Elite Red Guard", "Red Guard", "Brave Guard", "Looker Guard",
         },
     },
     {
         cat = "Accessory", slot = "Right Shoulder", listKey = "Accessories", eqAccSlot = "Right Shoulder",
         tiers = {
-            "Cobalt Guard", "Bucko Guard", "Blue Guard", "Hasty Guard", "Bumble Guard",
+            "Cobalt Guard", "Bucko Guard", "Elite Blue Guard", "Blue Guard", "Hasty Guard", "Bumble Guard",
         },
     },
     {
@@ -10920,8 +10943,73 @@ local function BuildOwnedSet(tbl)
     return set
 end
 
+local HAT_BLUE_TIERS = {
+    "Diamond Mask", "Bubble Mask", "Honey Mask", "Gummy Mask", "Demon Mask",
+    "Fire Mask", "Beekeeper's Mask", "Propeller Hat", "Helmet",
+}
+local HAT_MIXED_TIERS = {
+    "Diamond Mask", "Gummy Mask", "Honey Mask", "Demon Mask", "Bubble Mask",
+    "Fire Mask", "Beekeeper's Mask", "Propeller Hat", "Helmet",
+}
+
+-- Pure Context-Aware Mask Selector (unit-testable!):
+-- 1) Converting at Hive (isConverting=true): ALWAYS equips Honey Mask (+50% Honey From Tokens / +80% Convert Rate!) when owned,
+--    UNLESS Diamond Mask (x3 Cap) is owned and bagPct > 0.35 (prevents x3 -> x1.25 Capacity pollen truncation; swaps once bagPct <= 0.35 for Balloon Convert!).
+-- 2) Farming in Field (isConverting=false): Diamond Mask > (Blue field ? Bubble Mask : Honey Mask) > fallback tiers!
+function Hive.PickOptimalMaskForContext(ownedAccSet, fieldColor, isConverting, bagPct, hasHiveBalloon)
+    if type(ownedAccSet) ~= "table" then return nil end
+    local hasDiamond = ownedAccSet["Diamond Mask"] == true
+    local hasHoney = ownedAccSet["Honey Mask"] == true
+    if isConverting == true and hasHoney then
+        local pct = tonumber(bagPct) or 0
+        if not hasDiamond then
+            return "Honey Mask"
+        end
+        if pct <= 0.35 and (hasHiveBalloon == true or pct > 0.02) then
+            return "Honey Mask"
+        end
+        return "Diamond Mask"
+    end
+    local tiers = (fieldColor == "Blue") and HAT_BLUE_TIERS or HAT_MIXED_TIERS
+    for i = 1, #tiers do
+        local name = tiers[i]
+        if ownedAccSet[name] == true then
+            return name
+        end
+    end
+    return nil
+end
+
+function Hive.EnsureMaskForContext(fieldName, isConverting, bagPct, hasHiveBalloon)
+    if Config.AutoReplaceBestGear == false then return false end
+    local st = Cache.GetStats(false)
+    if type(st) ~= "table" then return false end
+    local owned = BuildOwnedSet(st.Accessories)
+    local eqAcc = type(st.EquippedAccessories) == "table" and st.EquippedAccessories or {}
+    local curHat = eqAcc.Hat
+    if type(curHat) == "string" and curHat ~= "" then
+        owned[curHat] = true
+    end
+    local fDef = (type(fieldName) == "string" and Cache.Fields) and Cache.Fields[fieldName] or nil
+    local fColor = fDef and fDef.color or "Blue"
+    local wantHat = Hive.PickOptimalMaskForContext(owned, fColor, isConverting == true, bagPct, hasHiveBalloon == true)
+    if not wantHat or wantHat == curHat then
+        return false
+    end
+    local ok = Net.Call2("ItemPackageEvent", "Equip", { Category = "Accessory", Type = wantHat }, 0.35)
+    if ok then
+        if type(st.EquippedAccessories) == "table" then
+            st.EquippedAccessories.Hat = wantHat
+        end
+        Cache.MarkDirty("EquippedAccessories")
+        BSS.Log("INFO", "Auto-swapped Hat: " .. tostring(curHat or "None") .. " -> " .. wantHat .. (isConverting and " [HiveConvert]" or (" [" .. tostring(fColor) .. "]")))
+        return true
+    end
+    return false
+end
+
 -- Pure evaluator (unit-testable!): returns list of { cat, slot, item, prev } whenever a better owned item is unequipped!
-function Hive.FindBestGearUpgrades(st)
+function Hive.FindBestGearUpgrades(st, fieldColor, isConverting, bagPct, hasHiveBalloon)
     local upgrades = {}
     if type(st) ~= "table" then return upgrades end
     local eqAcc = type(st.EquippedAccessories) == "table" and st.EquippedAccessories or {}
@@ -10935,27 +11023,45 @@ function Hive.FindBestGearUpgrades(st)
             ownedCache[spec.listKey] = owned
         end
         local cur = spec.eqAccSlot and eqAcc[spec.eqAccSlot] or st[spec.eqKey]
-        local tiers = spec.tiers
-        local bestItem = nil
-        local bestIdx = 999
-        local curIdx = 999
-        for ti = 1, #tiers do
-            local name = tiers[ti]
-            if name == cur then
-                curIdx = ti
+        if spec.slot == "Hat" and fieldColor ~= nil then
+            local ownedWithCur = owned
+            if type(cur) == "string" and cur ~= "" and not ownedWithCur[cur] then
+                ownedWithCur = {}
+                for k, v in pairs(owned) do ownedWithCur[k] = v end
+                ownedWithCur[cur] = true
             end
-            if bestItem == nil and (owned[name] == true or name == cur) then
-                bestItem = name
-                bestIdx = ti
+            local wantHat = Hive.PickOptimalMaskForContext(ownedWithCur, fieldColor, isConverting == true, bagPct, hasHiveBalloon == true)
+            if wantHat ~= nil and wantHat ~= cur then
+                upgrades[#upgrades + 1] = {
+                    cat = spec.cat,
+                    slot = spec.slot,
+                    item = wantHat,
+                    prev = tostring(cur or "None"),
+                }
             end
-        end
-        if bestItem ~= nil and bestItem ~= cur and bestIdx < curIdx then
-            upgrades[#upgrades + 1] = {
-                cat = spec.cat,
-                slot = spec.slot,
-                item = bestItem,
-                prev = tostring(cur or "None"),
-            }
+        else
+            local tiers = spec.tiers
+            local bestItem = nil
+            local bestIdx = 999
+            local curIdx = 999
+            for ti = 1, #tiers do
+                local name = tiers[ti]
+                if name == cur then
+                    curIdx = ti
+                end
+                if bestItem == nil and (owned[name] == true or name == cur) then
+                    bestItem = name
+                    bestIdx = ti
+                end
+            end
+            if bestItem ~= nil and bestItem ~= cur and bestIdx < curIdx then
+                upgrades[#upgrades + 1] = {
+                    cat = spec.cat,
+                    slot = spec.slot,
+                    item = bestItem,
+                    prev = tostring(cur or "None"),
+                }
+            end
         end
     end
     return upgrades
@@ -10969,7 +11075,13 @@ function Hive.TickAutoEquipBestGear()
 
     local st = Cache.GetStats(false)
     if not st then return false end
-    local upgrades = Hive.FindBestGearUpgrades(st)
+    local tf = BSS.Stats.TargetField
+    local fDef = (type(tf) == "string" and Cache.Fields) and Cache.Fields[tf] or nil
+    local fCol = fDef and fDef.color or "Blue"
+    local isConv = BSS.Farm and BSS.Farm.Converting == true or false
+    local bagP = (BSS.Farm and type(BSS.Farm.GetBagPct) == "function") and BSS.Farm.GetBagPct() or 0
+    local hasBal = (BSS.Farm and type(BSS.Farm.HasOwnHiveBalloon) == "function") and BSS.Farm.HasOwnHiveBalloon() or false
+    local upgrades = Hive.FindBestGearUpgrades(st, fCol, isConv, bagP, hasBal)
     if #upgrades == 0 then return false end
 
     local replaced = 0
