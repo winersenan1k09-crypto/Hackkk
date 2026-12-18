@@ -13018,10 +13018,33 @@ function Hive.FindNextAffordableMatGearHoney(bees, hasItemFn, hasMatsFn, hasVici
     return nextGearH
 end
 
+local RAW_GEAR_PROTECT_ITEMS = {
+    SunflowerSeed = true,
+    Strawberry = true,
+    Blueberry = true,
+    Pineapple = true,
+    MoonCharm = true,
+}
+
+-- Pure Gear-Safe Quest Fruit Amount Calculator (unit-testable!):
+-- NEVER lets a quest "Use Items" fruit feed eat into raw fruits / MoonCharms reserved for upcoming GEAR_DAG items
+-- (Basic Boots, Belt Bag, Hiking Boots, Propeller Hat, Mondo Belt Bag, Bubble Mask 500 Blueberry, Porcelain Port-O-Hive)!
+function Hive.ComputeSafeQuestFeedAmount(itemKey, haveAmt, wantAmt, reserves)
+    local have = mmax(0, mfloor(tonumber(haveAmt) or 0))
+    local want = mmax(0, mfloor(tonumber(wantAmt) or 0))
+    if have <= 0 or want <= 0 then return 0 end
+    if type(itemKey) == "string" and RAW_GEAR_PROTECT_ITEMS[itemKey] and type(reserves) == "table" then
+        local keep = mmax(0, mfloor(tonumber(reserves[itemKey]) or 0))
+        local usable = mmax(0, have - keep)
+        return mmin(usable, want)
+    end
+    return mmin(have, want)
+end
+
 -- Pure Multi-Item Quest Feed Selector (unit-testable!):
 -- Mother Bear's multi-fruit quests (e.g. Family Final: SunflowerSeed/Strawberry/Pineapple/Blueberry + Treat) list several feed tasks.
--- Picks: (1) first task with have >= amount (instant 100% completion), (2) first task with have >= 1, (3) buyable Treat task, (4) fallback first!
-function Hive.PickBestQuestFeedSpec(feedList, fallbackSingle, getEggFn)
+-- Picks: (1) first task with safe usable >= amount (instant 100% completion above gear reserves!), (2) first task with usable >= 1, (3) buyable Treat task, (4) fallback first!
+function Hive.PickBestQuestFeedSpec(feedList, fallbackSingle, getEggFn, reserves)
     local fn = type(getEggFn) == "function" and getEggFn or Cache.GetEggCount
     local list = (type(feedList) == "table" and #feedList > 0) and feedList or nil
     if not list then
@@ -13034,10 +13057,11 @@ function Hive.PickBestQuestFeedSpec(feedList, fallbackSingle, getEggFn)
         if type(sp) == "table" and type(sp.item) == "string" then
             local have = tonumber(fn(sp.item)) or 0
             local want = mmax(1, tonumber(sp.amount) or 1)
-            if have >= want then
+            local usable = Hive.ComputeSafeQuestFeedAmount(sp.item, have, want, reserves)
+            if usable >= want then
                 return sp
             end
-            if have >= 1 and partialSpec == nil then
+            if usable >= 1 and partialSpec == nil then
                 partialSpec = sp
             end
             if sp.item == "Treat" and treatSpec == nil then
@@ -13051,7 +13075,6 @@ end
 function Hive.TickSmartFeeder(preemptPriority)
     if not Config.AutoSmartFeeder then return false end
     local now = clock()
-    local qFeed = Hive.PickBestQuestFeedSpec(Quests.QuestNeedsFeedItems, Quests.QuestNeedsFeedItem, Cache.GetEggCount)
     local qNeedLv = tonumber(Quests.QuestNeedsBeeLevel) or 0
     local atHive = IsNearOwnHive(34)
     local minGap = atHive and 12 or 65
@@ -13063,14 +13086,17 @@ function Hive.TickSmartFeeder(preemptPriority)
     local cells, typeCountsF, giftedCounts = Hive.ParseHiveCells(st.Honeycomb)
     if #cells == 0 then return false end
 
+    local hasVicF = ((typeCountsF.Vicious or 0) > 0) or Cache.HasItem("Eggs", "ViciousBee")
+    local feedReserves = Hive.ComputeMaterialReserves(Cache.HasItem, Cache.GetEggCount, #cells, hasVicF)
+    local qFeed = Hive.PickBestQuestFeedSpec(Quests.QuestNeedsFeedItems, Quests.QuestNeedsFeedItem, Cache.GetEggCount, feedReserves)
+
     local didQFeed = false
-    -- Priority 0: Quest-required feed item (never interrupts mid-field every 15s for 1 Treat!)
+    -- Priority 0: Quest-required feed item (never interrupts mid-field every 15s for 1 Treat; strictly preserves gear-reserved fruits!)
     if type(qFeed) == "table" and type(qFeed.item) == "string" then
         local haveF = Cache.GetEggCount(qFeed.item)
         local wantAmt = mmax(1, tonumber(qFeed.amount) or 1)
         -- Pro Economic Guard: NEVER siphon Honey from immediate gear (Mondo Belt / Golden Rake / Silver Soakers), while ignoring earlySkip fillers!
         local honeyNow = Cache.GetHoney()
-        local hasVicF = ((typeCountsF.Vicious or 0) > 0) or Cache.HasItem("Eggs", "ViciousBee")
         local nextGearH = Hive.FindNextAffordableMatGearHoney(#cells, Cache.HasItem, HasMats, hasVicF)
         local deficitF = mmax(0, wantAmt - haveF)
         local canBuyQuestTreats = deficitF > 0 and Hive.ShouldBuyQuestTreatsNow(deficitF, #cells, honeyNow, nextGearH)
@@ -13086,9 +13112,10 @@ function Hive.TickSmartFeeder(preemptPriority)
                 end
             end
         end
-        -- NEVER abort field farming for 5-25 Treats! Feed at Hive right after Convert, or fly back ONLY if it finishes the quest or >= 150 batch!
-        if Hive.ShouldReturnToHiveForFeed(atHive, haveF, wantAmt) then
-            local amt = mmin(haveF, wantAmt)
+        local safeFeedAmt = Hive.ComputeSafeQuestFeedAmount(qFeed.item, haveF, wantAmt, feedReserves)
+        -- NEVER abort field farming for 5-25 Treats or gear-locked fruits! Feed at Hive right after Convert, or fly back ONLY if safeFeedAmt finishes the quest or >= 150!
+        if safeFeedAmt >= 1 and Hive.ShouldReturnToHiveForFeed(atHive, safeFeedAmt, wantAmt) then
+            local amt = safeFeedAmt
             local c = Hive.PickFeederTargetForItem(cells, qFeed.item, qNeedLv, tonumber(Config.CoconutCrabMinViciousLv) or 12) or cells[1]
             local okRet = Nav.ReturnToHive(false, preemptPriority)
             if okRet then
@@ -14417,11 +14444,20 @@ local function RunP6FarmAndP7Upgrade()
             local nearHive = (platPosH ~= nil and hrpH ~= nil and (hrpH.Position - platPosH).Magnitude <= 38)
             local hasEventOrStar = (Cache.GetEggCount("StarTreat") > 0 or Cache.GetEggCount("TabbyBee") > 0 or Cache.GetEggCount("CobaltBee") > 0 or Cache.GetEggCount("FestiveBee") > 0 or Cache.GetEggCount("PuppyBee") > 0 or Cache.GetEggCount("ViciousBee") > 0 or Cache.GetEggCount("GummyBee") > 0)
             local hasEgg = hasEventOrStar or ((Cache.GetBeeCount() < Cache.GetUnlockedCells()) and (Cache.GetEggCount("Basic") > 0 or Cache.GetEggCount("Gold") > 0 or Cache.GetEggCount("Silver") > 0 or Cache.GetEggCount("Mythic") > 0))
+            local feedResP7 = nil
+            if Quests and (Quests.QuestNeedsFeedItem ~= nil or (type(Quests.QuestNeedsFeedItems) == "table" and #Quests.QuestNeedsFeedItems > 0))
+                and type(Hive.ComputeMaterialReserves) == "function" then
+                local bP7, _, _, vicP7 = Cache.CountBeesAndStats()
+                feedResP7 = Hive.ComputeMaterialReserves(Cache.HasItem, Cache.GetEggCount, bP7, (vicP7 > 0) or Cache.HasItem("Eggs", "ViciousBee"))
+            end
             local qFeedSpec = (Quests and type(Hive.PickBestQuestFeedSpec) == "function")
-                and Hive.PickBestQuestFeedSpec(Quests.QuestNeedsFeedItems, Quests.QuestNeedsFeedItem, Cache.GetEggCount)
+                and Hive.PickBestQuestFeedSpec(Quests.QuestNeedsFeedItems, Quests.QuestNeedsFeedItem, Cache.GetEggCount, feedResP7)
                 or (Quests and Quests.QuestNeedsFeedItem or nil)
-            local qFeedHave = (type(qFeedSpec) == "table" and type(qFeedSpec.item) == "string") and Cache.GetEggCount(qFeedSpec.item) or 0
+            local qFeedRawHave = (type(qFeedSpec) == "table" and type(qFeedSpec.item) == "string") and Cache.GetEggCount(qFeedSpec.item) or 0
             local qFeedWant = (type(qFeedSpec) == "table") and (tonumber(qFeedSpec.amount) or 1) or 0
+            local qFeedHave = (type(qFeedSpec) == "table" and type(Hive.ComputeSafeQuestFeedAmount) == "function")
+                and Hive.ComputeSafeQuestFeedAmount(qFeedSpec.item, qFeedRawHave, qFeedWant, feedResP7)
+                or qFeedRawHave
             local qFeedReady = Hive.ShouldReturnToHiveForFeed(nearHive, qFeedHave, qFeedWant) and bagPct < 0.40
             -- Stay in the field & farm! Only run Hive-travel tasks when ALREADY near Hive, hatching a new bee/StarTreat, or cashing a full/150+ feed batch!
             if nearHive or hasEgg then
