@@ -1500,13 +1500,29 @@ function Cache.RefreshExpiringBuffs(thresholdSec)
 end
 
 function Cache.IsPopStarActive()
+    -- 1. Live client self-only buff check (strictly OUR OWN Pop Star, real-time via 2.5s Modifiers sync!)
     if Cache.GetBuffRemaining("Pop Star") > 0 then return true end
+    -- 2. Visual Particles.PopStars fallback ONLY if WE actually own a Pop Star SSA (NEVER trigger on another player's Pop Star in server!)
+    local hasOwnSSA = (BSS.Farm and type(BSS.Farm.HasPopStarSSA) == "function") and BSS.Farm.HasPopStarSSA(Cache.GetStats(false)) or false
+    if not hasOwnSSA then return false end
     local ws = Svc.Workspace
     local part = ws and ws:FindFirstChild("Particles")
     local ps = part and part:FindFirstChild("PopStars")
     if ps then
         local kids = ps:GetChildren()
-        if #kids > 0 then return true end
+        if #kids > 0 then
+            local lp = BSS.LP
+            local ch = lp and lp.Character
+            local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+            if not hrp then return true end
+            for i = 1, #kids do
+                local p = kids[i]
+                local bp = p:IsA("BasePart") and p or p:FindFirstChildWhichIsA("BasePart")
+                if bp and (bp.Position - hrp.Position).Magnitude <= 95 then
+                    return true
+                end
+            end
+        end
     end
     return false
 end
@@ -2623,8 +2639,9 @@ function Nav.HoverStep(targetPos, dtSec, maxSpeed)
     local diff = targetPos - cur
     local dist = diff.Magnitude
     local spd = (tonumber(maxSpeed) or tonumber(Config.NavSpeed) or 115) * (tonumber(Nav.AdaptiveSpeedScale) or 1.0)
-    local dt = mmin(0.18, mmax(0.016, tonumber(dtSec) or 0.05))
-    local step = spd * dt
+    -- Allow dt up to 0.28s capped at <=34 studs/frame (matches ComputeGlideStep anti-cheat ceiling) for 1-frame vertical liftoff on low-FPS phones!
+    local dt = mmin(0.28, mmax(0.016, tonumber(dtSec) or 0.05))
+    local step = mmin(34.0, spd * dt)
     if dist <= step or dist < 0.25 then
         hrp.CFrame = CFrame.new(targetPos)
     else
@@ -3286,10 +3303,12 @@ function Farm.GetBestFieldStandAnchor(fieldName)
         local pKids = partF:GetChildren()
         for i = 1, #pKids do
             local m = pKids[i]
-            if string.find(m.Name, "Mark", 1, true) then
+            if m.Name == "Guiding Star" or string.find(m.Name, "Mark", 1, true) then
                 local mp = m:IsA("BasePart") and m or m:FindFirstChildWhichIsA("BasePart")
                 if mp and Nav.IsPointInField(mp.Position, fieldName, 2) then
-                    return Vector3.new(mp.Position.X, mp.Position.Y + 2.5, mp.Position.Z), true
+                    local centerG = Nav.GetFieldCenter(fieldName)
+                    local gy = (m.Name == "Guiding Star" and centerG) and (centerG.Y) or (mp.Position.Y + 2.5)
+                    return Vector3.new(mp.Position.X, gy, mp.Position.Z), true
                 end
             end
         end
@@ -3708,12 +3727,13 @@ function Farm.GetFieldMobHoverOffset(mobName, fieldName)
 end
 
 -- Zero-alloc nearby hostile mob detector (per-monster radius + multi-mob centroid avoids running into twin mob #2!)
--- Optional maxDy allows aerial hover tracking (maxDy=28) to keep tracking mobs directly below without dropping onto them!
-function Farm.FindNearbyThreatInField(myPos, fieldName, maxDy)
+-- Optional maxDy allows aerial hover tracking (maxDy=32); optional extraRad adds hover hysteresis (+18 studs) so we NEVER drop onto an alive mob!
+function Farm.FindNearbyThreatInField(myPos, fieldName, maxDy, extraRad)
     local ws = Svc.Workspace
     local mf = ws and ws:FindFirstChild("Monsters")
     if not mf then return nil, nil end
     local dyLim = tonumber(maxDy) or 12
+    local radBoost = tonumber(extraRad) or 0
     local kids = mf:GetChildren()
     local sumX, sumY, sumZ = 0, 0, 0
     local hits = 0
@@ -3733,7 +3753,7 @@ function Farm.FindNearbyThreatInField(myPos, fieldName, maxDy)
                         local dx = pos.X - myPos.X
                         local dz = pos.Z - myPos.Z
                         local dSq = dx * dx + dz * dz
-                        local rad = GetMonsterThreatRadius(m.Name)
+                        local rad = GetMonsterThreatRadius(m.Name) + radBoost
                         -- Werewolf rushes from WerewolfCave outside Cactus/Pumpkin borders: detect early BEFORE it enters the field!
                         if dSq < (rad * rad) and (isWolf or fieldName == nil or Nav.IsPointInField(pos, fieldName, -10)) then
                             sumX = sumX + pos.X
@@ -3752,6 +3772,27 @@ function Farm.FindNearbyThreatInField(myPos, fieldName, maxDy)
     end
     if hits == 0 then return nil, nil end
     return Vector3.new(sumX / hits, sumY / hits, sumZ / hits), topMobName
+end
+
+-- Pure Vertical-First Mob Hover Target Calculator (unit-testable!):
+-- NEVER flies diagonally into a charging monster's face while still at ground/biting height!
+-- Phase 1: if myPos.Y < hoverY - 3.5 -> climb STRAIGHT UP at (myPos.X, hoverY, myPos.Z) in 1 frame!
+-- Phase 2: once safely airborne -> track directly over (mobPos.X, hoverY, mobPos.Z) clamped safely!
+function Farm.ComputeMobHoverTarget(myPos, mobPos, mobName, fieldName, groundY)
+    local hOff = Farm.GetFieldMobHoverOffset(mobName, fieldName)
+    local hoverY = (tonumber(groundY) or (mobPos.Y - 3)) + hOff
+    if myPos.Y < (hoverY - 3.5) then
+        return Vector3.new(myPos.X, hoverY, myPos.Z), true
+    end
+    local hx, hz = mobPos.X, mobPos.Z
+    if type(mobName) == "string" and string.sub(mobName, 1, 8) == "Werewolf" then
+        hx = mmax(-368, mmin(-126, hx))
+        hz = mmax(-242, mmin(-70, hz))
+    elseif fieldName then
+        local hPos = Nav.ClampToField(Vector3.new(hx, hoverY, hz), fieldName, 6)
+        hx, hz = hPos.X, hPos.Z
+    end
+    return Vector3.new(hx, hoverY, hz), false
 end
 
 -- Anti-corner-trap tangent escape: if straight-away vector is pinned against a field wall, slide +/-90 deg along perimeter!
@@ -3811,20 +3852,16 @@ function Farm.DoInFieldThreatDodge(hum, hrp, threatPos, fieldName, preemptPriori
                 return "preempted"
             end
             local nowT = clock()
-            -- Instant 1-frame climb on firstStep (dt=0.25 @ 150 studs/s <= 34 cap) so rushing Werewolf/Mantis NEVER lands a liftoff bite!
-            local dt = firstStep and 0.25 or (nowT - lastStepAt)
+            -- Instant 1-frame vertical-first climb (dt=0.26 @ 150 studs/s -> 34-stud cap lifts straight over Werewolf/Mantis/Ladybug with 0 bites!)
+            local dt = firstStep and 0.26 or (nowT - lastStepAt)
             lastStepAt = nowT
-            local hOff = Farm.GetFieldMobHoverOffset(curName, fieldName)
-            local hoverY = groundY + hOff
-            local hx, hz = curT.X, curT.Z
-            if type(curName) == "string" and string.sub(curName, 1, 8) == "Werewolf" then
-                hx = mmax(-368, mmin(-126, hx))
-                hz = mmax(-242, mmin(-70, hz))
-            elseif fieldName then
-                local hPos = Nav.ClampToField(Vector3.new(hx, hoverY, hz), fieldName, 6)
-                hx, hz = hPos.X, hPos.Z
+            local _, _, rCur = Nav.GetCharParts()
+            if not rCur then
+                Nav.ReleaseHover()
+                return "dead"
             end
-            Nav.HoverStep(Vector3.new(hx, hoverY, hz), dt, firstStep and 150 or 135)
+            local hTarget = Farm.ComputeMobHoverTarget(rCur.Position, curT, curName, fieldName, groundY)
+            Nav.HoverStep(hTarget, dt, firstStep and 150 or 135)
             firstStep = false
             Farm.PulseFieldClick()
             twait(0.05)
@@ -3833,10 +3870,10 @@ function Farm.DoInFieldThreatDodge(hum, hrp, threatPos, fieldName, preemptPriori
                 Nav.ReleaseHover()
                 return "dead"
             end
-            -- Track live mobs directly underneath us with generous vertical window (maxDy=32) so we NEVER drop early onto Werewolf!
-            local nextT, nextName = Farm.FindNearbyThreatInField(rCheck.Position, fieldName, 32)
+            -- Wider hover hysteresis (+18 studs, maxDy=32) so we NEVER drop early onto an alive Ladybug/Rhino/Werewolf!
+            local nextT, nextName = Farm.FindNearbyThreatInField(rCheck.Position, fieldName, 32, 18)
             if not nextT then
-                nextT, nextName = Farm.FindNearbyThreatInField(rCheck.Position, nil, 32)
+                nextT, nextName = Farm.FindNearbyThreatInField(rCheck.Position, nil, 32, 18)
             end
             if nextT then
                 curT = nextT
@@ -4021,6 +4058,16 @@ function Farm.FarmFieldTick(fieldName, preemptPriority)
         if not ok then return false end
     end
 
+    -- Pre-Sprinkler threat check: if a mob is ALREADY waiting in the field right as we arrive, lift straight UP first!
+    local _, humPre, hrpPre = Nav.GetCharParts()
+    if Config.AutoDodgeFieldMobs and humPre and hrpPre then
+        local tpPre, tnPre = Farm.FindNearbyThreatInField(hrpPre.Position, fieldName)
+        if tpPre then
+            local dPre = DoInFieldThreatDodge(humPre, hrpPre, tpPre, fieldName, preemptPriority, tnPre)
+            if dPre == "bag_full" then return true end
+        end
+    end
+
     Farm.EnsureSprinklers(fieldName, preemptPriority)
     Farm.StartFieldAutoClick()
 
@@ -4055,8 +4102,8 @@ function Farm.FarmFieldTick(fieldName, preemptPriority)
 
         Farm.PulseFieldClick()
 
-        -- In-field mob dodge: hover overhead above ANY threat mob so bees kill it with 0 damage!
-        if Config.AutoDodgeFieldMobs and (clock() - Farm.LastDodgeAt) >= 0.40 then
+        -- In-field mob dodge: vertical-first overhead hover above ANY threat mob so bees kill it with 0 damage (minimal 50ms gap for twin mobs!)
+        if Config.AutoDodgeFieldMobs and (clock() - Farm.LastDodgeAt) >= 0.05 then
             local threatPos, threatName = Farm.FindNearbyThreatInField(hrp2.Position, fieldName)
             if threatPos then
                 local dSt = DoInFieldThreatDodge(hum2, hrp2, threatPos, fieldName, preemptPriority, threatName)
@@ -7872,6 +7919,20 @@ function Quests.ScoreBestField(overrideBees)
         end
     end
     Quests.ActiveQuestCount = actionableCnt
+
+    -- Live Guiding Star (x2.5 Capacity & x2.5 Pollen!) synergy in Workspace.Particles
+    local wsG = Svc.Workspace
+    local partG = wsG and wsG:FindFirstChild("Particles")
+    local gStar = partG and partG:FindFirstChild("Guiding Star")
+    if gStar then
+        local gPos = gStar:IsA("BasePart") and gStar.Position or (gStar:FindFirstChildWhichIsA("BasePart") and gStar:FindFirstChildWhichIsA("BasePart").Position)
+        local gField = gPos and Nav.FindFieldAtPosition(gPos) or nil
+        if gField and scores[gField] ~= nil then
+            local gfDef = Cache.Fields[gField]
+            local gBonus = (gfDef and gfDef.color == "Blue") and 520 or ((gfDef and gfDef.color == "Red") and 120 or 320)
+            scores[gField] = scores[gField] + gBonus
+        end
+    end
 
     -- Midgame Raw-Fruit Deficit Bias: if an immediate unowned gear item (e.g. Mondo Belt Bag 150 SunflowerSeed / Beekeeper's Boots 5 Oil)
     -- is missing a raw fruit or fruit-backed craftable, add a modest +115 gather bias to its native field!
