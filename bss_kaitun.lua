@@ -3757,11 +3757,19 @@ end
 
 local FAST_DANGEROUS_MOBS = {
     ["Mondo Chick"] = 58,
+    ["Stick Bug"] = 52,
+    Snowbear = 52,
     Werewolf = 50,
-    Spider = 26,
+    ["Wild Windy Bee"] = 48,
+    Windy = 48,
+    Coconut = 42,
+    ["Rogue Vicious"] = 36,
+    Commando = 34,
+    Vicious = 32,
+    ["Stick Nymph"] = 30,
     Mantis = 30,
     Scorpion = 29,
-    Vicious = 28,
+    Spider = 26,
 }
 
 local function GetMonsterThreatRadius(mobName)
@@ -3823,14 +3831,21 @@ end
 --   Spider/Mantis/Scorpion -> +21.5 (clears Mantis 18-19 stud vertical leap & Spider/Scorpion lunges)
 function Farm.GetFieldMobHoverOffset(mobName, fieldName)
     if type(mobName) == "string" then
-        if string.sub(mobName, 1, 11) == "Mondo Chick" then
+        if string.sub(mobName, 1, 11) == "Mondo Chick"
+            or string.sub(mobName, 1, 14) == "Wild Windy Bee"
+            or string.sub(mobName, 1, 5) == "Windy"
+            or string.sub(mobName, 1, 9) == "Stick Bug"
+            or string.sub(mobName, 1, 8) == "Snowbear"
+            or string.sub(mobName, 1, 13) == "Rogue Vicious" then
             return 24.5
         elseif string.sub(mobName, 1, 8) == "Werewolf" then
             return 20.5
         elseif string.sub(mobName, 1, 6) == "Mantis"
             or string.sub(mobName, 1, 8) == "Scorpion"
             or string.sub(mobName, 1, 6) == "Spider"
-            or string.sub(mobName, 1, 7) == "Vicious" then
+            or string.sub(mobName, 1, 7) == "Vicious"
+            or string.sub(mobName, 1, 11) == "Stick Nymph"
+            or string.sub(mobName, 1, 8) == "Commando" then
             return 21.5
         elseif string.sub(mobName, 1, 7) == "Ladybug"
             or string.sub(mobName, 1, 5) == "Rhino" then
@@ -4057,8 +4072,8 @@ local function RetreatFromFieldIfLowHP(hum, fieldName, preemptPriority)
     local hasThreat = Farm.FindNearbyThreatInField(hrp.Position, fieldName) ~= nil
     if Farm.ShouldRetreatForHP(hpPct, hasThreat) then
         Farm.StopFieldAutoClick()
-        -- If same field forces >=2 HP retreats within 240s (e.g. twin Lv6 Scorpions in Rose Field), back off 180s to farm safe fields!
-        if type(fieldName) == "string" then
+        -- Only strike fieldName hazard window when player is ACTUALLY inside fieldName (never falsely blacklist Sunflower from off-field damage!)
+        if type(fieldName) == "string" and Nav.IsPointInField(hrp.Position, fieldName, -10) then
             local nowR = clock()
             local rec = Farm.FieldRetreatWindow[fieldName]
             if type(rec) == "table" and (nowR - rec.at) <= 240 then
@@ -4159,7 +4174,8 @@ function Farm.FarmFieldTick(fieldName, preemptPriority, maxBurstSec)
     if not Nav.CanAccessField(fieldName) then
         fieldName = "Sunflower Field"
     end
-    if fieldName == "Mountain Top Field" and BSS.Mobs and type(BSS.Mobs.IsMondoBlockingMountainTop) == "function" and BSS.Mobs.IsMondoBlockingMountainTop() then
+    if BSS.Mobs and ((type(BSS.Mobs.IsFieldBlockedByUnengagedBoss) == "function" and BSS.Mobs.IsFieldBlockedByUnengagedBoss(fieldName))
+        or (fieldName == "Mountain Top Field" and type(BSS.Mobs.IsMondoBlockingMountainTop) == "function" and BSS.Mobs.IsMondoBlockingMountainTop())) then
         Farm.StopFieldAutoClick()
         return false
     end
@@ -4218,7 +4234,8 @@ function Farm.FarmFieldTick(fieldName, preemptPriority, maxBurstSec)
         if RetreatFromFieldIfLowHP(hum2, fieldName, preemptPriority) then
             return true
         end
-        if fieldName == "Mountain Top Field" and BSS.Mobs and type(BSS.Mobs.IsMondoBlockingMountainTop) == "function" and BSS.Mobs.IsMondoBlockingMountainTop() then
+        if BSS.Mobs and ((type(BSS.Mobs.IsFieldBlockedByUnengagedBoss) == "function" and BSS.Mobs.IsFieldBlockedByUnengagedBoss(fieldName))
+            or (fieldName == "Mountain Top Field" and type(BSS.Mobs.IsMondoBlockingMountainTop) == "function" and BSS.Mobs.IsMondoBlockingMountainTop())) then
             Farm.StopFieldAutoClick()
             return false
         end
@@ -4760,10 +4777,13 @@ function Mobs.TryWaitForBabyLove(centerPos, maxWaitSec, preemptPriority)
     return false
 end
 
--- Never drag player into Stump Field (30M-HP Stump Snail) or Mondo-occupied Mountain Top (<30 bees) for Sprouts/Fireflies/Puffshrooms!
+-- Never drag player into Stump Field (30M-HP Stump Snail) or any field occupied by an unengaged World Boss (Mondo/Windy/Stick Bug/Snowbear)!
 function Mobs.IsSafeEventField(fieldName)
     if not Nav.CanAccessField(fieldName) then return false end
     if fieldName == "Stump Field" and not Config.AutoStumpSnail then
+        return false
+    end
+    if type(Mobs.IsFieldBlockedByUnengagedBoss) == "function" and Mobs.IsFieldBlockedByUnengagedBoss(fieldName) then
         return false
     end
     if fieldName == "Mountain Top Field" and type(Mobs.IsMondoBlockingMountainTop) == "function" and Mobs.IsMondoBlockingMountainTop() then
@@ -5310,6 +5330,45 @@ function Mobs.IsMondoChickReady(bees, avgLv, viciousLv, mondoHp, mondoMaxHp)
         return true, "ready"
     end
     return false, "under_level"
+end
+
+-- Pure unengaged world-boss field blocker classifier (unit-testable!):
+-- Flags Mondo Chick (when hive under-leveled), Wild Windy Bee (when hive fails IsWildWindyReady), Stick Bug, and Snowbear!
+function Mobs.IsUnengagedFieldBoss(mobName, bees, maxLv, avgLv, viciousLv)
+    if type(mobName) ~= "string" then return false end
+    if string.sub(mobName, 1, 11) == "Mondo Chick" then
+        return not Mobs.IsMondoChickReady(bees, avgLv, viciousLv, 300000, 300000)
+    elseif string.sub(mobName, 1, 14) == "Wild Windy Bee" then
+        local wLv = tonumber(string.match(mobName, "Lvl (%d+)")) or 0
+        return not Mobs.IsWildWindyReady(bees, maxLv, avgLv, wLv)
+    elseif string.sub(mobName, 1, 9) == "Stick Bug" or string.sub(mobName, 1, 8) == "Snowbear" then
+        return true
+    end
+    return false
+end
+
+-- Returns true when ANY unengaged/unfightable world boss currently occupies fieldName!
+function Mobs.IsFieldBlockedByUnengagedBoss(fieldName)
+    if type(fieldName) ~= "string" then return false end
+    local ws = Svc.Workspace
+    local mf = ws and ws:FindFirstChild("Monsters")
+    if not mf then return false end
+    local kids = mf:GetChildren()
+    if #kids == 0 then return false end
+    local bees, maxLv, _, vicLv, _, _, avgLv = Cache.CountBeesAndStats()
+    for i = 1, #kids do
+        local m = kids[i]
+        if Mobs.IsUnengagedFieldBoss(m.Name, bees, maxLv, avgLv, vicLv) then
+            local hum = m:FindFirstChildOfClass("Humanoid")
+            if not hum or hum.Health > 0 then
+                local root = m:FindFirstChild("HumanoidRootPart") or m:FindFirstChild("Torso") or m:FindFirstChildWhichIsA("BasePart")
+                if root and root:IsA("BasePart") and Nav.IsPointInField(root.Position, fieldName, -10) then
+                    return true
+                end
+            end
+        end
+    end
+    return false
 end
 
 -- Returns true when Mondo Chick is alive on Mountain Top Field and this hive should avoid Mountain Top until Mondo despawns/dies!
@@ -8581,12 +8640,13 @@ function Quests.ScoreBestField(overrideBees)
     local hazMap = BSS.Farm and BSS.Farm.FieldHazardBackoffUntil or nil
     local nowSc = clock()
     local mondoBlocksMT = (BSS.Mobs and type(BSS.Mobs.IsMondoBlockingMountainTop) == "function") and BSS.Mobs.IsMondoBlockingMountainTop() or false
+    local bossBlockFn = (BSS.Mobs and type(BSS.Mobs.IsFieldBlockedByUnengagedBoss) == "function") and BSS.Mobs.IsFieldBlockedByUnengagedBoss or nil
     for fn, sc in pairs(scores) do
         local effSc = sc
         if hazMap and hazMap[fn] and nowSc < hazMap[fn] then
             effSc = effSc - 2500
         end
-        if fn == "Mountain Top Field" and mondoBlocksMT then
+        if (fn == "Mountain Top Field" and mondoBlocksMT) or (bossBlockFn ~= nil and bossBlockFn(fn)) then
             effSc = effSc - 2500
         end
         if effSc > bestScore then
@@ -12740,17 +12800,17 @@ function Hive.PickQuestFruitFinisherCell(cells, questNeedLv)
 end
 
 -- Pure Pro Quest-Finisher Fruit Evaluator (unit-testable!):
--- If a bee is within <= 6000 Bond (<=120 favorite fruits) of a quest level target, use ONLY surplus favorite fruit ABOVE reserves
--- (+30 buffer for <=70 fruits, +150 Blender-craft buffer for 71..120 fruits) for 50 Bond/fruit + 0 Honey!
+-- If a bee is within <= 9000 Bond (<=180 favorite fruits) of a quest level target, use ONLY surplus favorite fruit ABOVE reserves
+-- (+30 buffer for <=70 fruits, +150 Blender-craft buffer for 71..120 fruits, +300 high-surplus buffer for 121..180 fruits) for 50 Bond/fruit + 0 Honey!
 function Hive.ComputeQuestFinishFruitFeed(beeName, bondNeeded, getEggFn, reserves)
     local needB = tonumber(bondNeeded) or 0
-    if needB <= 0 or needB > 6000 then return nil, 0 end
+    if needB <= 0 or needB > 9000 then return nil, 0 end
     local fruit = BEE_FAV_FRUIT[beeName]
     if not fruit then return nil, 0 end
     local needAmt = math.ceil(needB / 50)
-    if needAmt < 1 or needAmt > 120 then return nil, 0 end
+    if needAmt < 1 or needAmt > 180 then return nil, 0 end
     local have = tonumber(getEggFn(fruit)) or 0
-    local extraBuf = (needAmt > 70) and 150 or 30
+    local extraBuf = (needAmt > 120) and 300 or ((needAmt > 70) and 150 or 30)
     local keep = ((type(reserves) == "table" and tonumber(reserves[fruit])) or 0) + extraBuf
     if (have - needAmt) >= keep then
         return fruit, needAmt
@@ -12922,12 +12982,12 @@ function Hive.TickSmartFeeder(preemptPriority)
     local targetCell = Hive.PickFeederTargetCell(cells, qNeedLv, tonumber(Config.CoconutCrabMinViciousLv) or 12)
     if not targetCell then return didQFeed end
 
-    -- Pro Quest-Finisher Favorite-Fruit Shortcut: if a fruit-eating bee is <=6000 Bond away from quest level target,
+    -- Pro Quest-Finisher Favorite-Fruit Shortcut: if a fruit-eating bee is <=9000 Bond away from quest level target,
     -- spend surplus favorite fruit (50 Bond/fruit, 0 Honey, strictly above gear+Blender reserves) to finish instantly!
     local fruitCell = (qNeedLv > 0) and (Hive.PickQuestFruitFinisherCell(cells, qNeedLv) or targetCell) or nil
     if qNeedLv > 0 and fruitCell and fruitCell.lvl < qNeedLv and treats < 100 then
         local okQB, qBondNeed = Net.Call2("GetBondToLevel", fruitCell.x, fruitCell.y, 0.5)
-        if okQB and type(qBondNeed) == "number" and qBondNeed > 0 and qBondNeed <= 6000 then
+        if okQB and type(qBondNeed) == "number" and qBondNeed > 0 and qBondNeed <= 9000 then
             local resF = Hive.ComputeMaterialReserves(Cache.HasItem, Cache.GetEggCount, #cells, Cache.HasItem("Eggs", "ViciousBee"))
             local favFruit, favAmt = Hive.ComputeQuestFinishFruitFeed(fruitCell.bee, qBondNeed, Cache.GetEggCount, resF)
             if favFruit and favAmt >= 1 then
@@ -14171,6 +14231,7 @@ local function RunP5Quests()
     local now = clock()
     local hazMap = Farm.FieldHazardBackoffUntil
     local curHaz = (hazMap and hazMap[Arbiter.CurrentField] and now < hazMap[Arbiter.CurrentField])
+        or (Mobs and type(Mobs.IsFieldBlockedByUnengagedBoss) == "function" and Mobs.IsFieldBlockedByUnengagedBoss(Arbiter.CurrentField))
         or (Arbiter.CurrentField == "Mountain Top Field" and Mobs and type(Mobs.IsMondoBlockingMountainTop) == "function" and Mobs.IsMondoBlockingMountainTop())
     if (now - Arbiter.LastFieldScoreAt) >= 25.0 or curHaz then
         Arbiter.LastFieldScoreAt = now
