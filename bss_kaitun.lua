@@ -14246,14 +14246,7 @@ function Hive.ClaimStickerInboxBatch(maxClaim)
     if type(stkMod) ~= "table" or type(stkMod.PlayerStatsToFirstEmptyBookIndex) ~= "function" or type(stkMod.MoveStickerFromInboxToBook) ~= "function" then
         return 0
     end
-    local rs = Svc.ReplicatedStorage
-    local stkInst = rs and rs:FindFirstChild("Stickers")
-    local sfModInst = stkInst and stkInst:FindFirstChild("StickerFile")
-    local sfMod = nil
-    if sfModInst and sfModInst:IsA("ModuleScript") then
-        local okSF, resSF = BSS.CallAsGame1(require, sfModInst)
-        if okSF and type(resSF) == "table" then sfMod = resSF end
-    end
+    local sfMod = Cache.GetMod("Stickers.StickerFile")
     local claimed = 0
     local lim = mmax(1, tonumber(maxClaim) or 2)
     for _ = 1, lim do
