@@ -4155,7 +4155,7 @@ local function PulseEndgameFieldBuff(fieldName)
     end
 end
 
-function Farm.FarmFieldTick(fieldName, preemptPriority)
+function Farm.FarmFieldTick(fieldName, preemptPriority, maxBurstSec)
     if not Nav.CanAccessField(fieldName) then
         fieldName = "Sunflower Field"
     end
@@ -4192,8 +4192,10 @@ function Farm.FarmFieldTick(fieldName, preemptPriority)
     Farm.EnsureSprinklers(fieldName, preemptPriority)
     Farm.StartFieldAutoClick()
 
-    -- Smooth uninterrupted in-field session (~28.0s or until bag full / low HP / urgent world event)
-    local burstEnd = clock() + (Config.FocusBlueSpeedrun ~= false and 28.0 or 18.0)
+    -- Smooth uninterrupted in-field session (~28.0s default; caller-bounded e.g. 2.5-4.5s for RunSprout so pop explosions never despawn!)
+    local defaultBurst = Config.FocusBlueSpeedrun ~= false and 28.0 or 18.0
+    local burstDur = (type(maxBurstSec) == "number" and maxBurstSec > 0) and mmin(defaultBurst, maxBurstSec) or defaultBurst
+    local burstEnd = clock() + burstDur
     local maxSteps = Config.FocusBlueSpeedrun ~= false and 85 or 50
     local steps = 0
     while BSS.IsRunning() and clock() < burstEnd and steps < maxSteps do
@@ -5602,6 +5604,17 @@ function Mobs.ShouldAbortSproutEarly(elapsedSec, startRem, curRem, maxEtaSec)
     return eta > (tonumber(maxEtaSec) or 240)
 end
 
+-- Pure Sprout burst-slice duration selector (unit-testable!):
+-- Uses crisp 2.5s slices when <=80K pollen left (catches Sprout explosion BEFORE 8-10s token despawn!),
+-- and 4.5s slices otherwise (so streaming feasibility & 15s early bailout fire on time instead of blocking 28s!).
+function Mobs.ComputeSproutBurstSec(remPollen)
+    local rem = tonumber(remPollen)
+    if rem ~= nil and rem > 0 and rem <= 80000 then
+        return 2.5
+    end
+    return 4.5
+end
+
 function Mobs.RunSprout(preemptPriority)
     local fn, startPri, startRem, startMoon = Mobs.FindActiveSprout()
     if not fn then return false end
@@ -5656,12 +5669,13 @@ function Mobs.RunSprout(preemptPriority)
                 return false
             end
         end
-        local okFarm = Farm.FarmFieldTick(fn, preemptPriority)
+        local burstSlice = Mobs.ComputeSproutBurstSec(curRem or startRem)
+        local okFarm = Farm.FarmFieldTick(fn, preemptPriority, burstSlice)
         if not okFarm then
             twait(0.15)
             break
         end
-        twait(0.10)
+        twait(0.05)
     end
     Farm.StopFieldAutoClick()
     -- Live Sprout Progress Watchdog: if still alive after 45s with ETA > 4 minutes (or zero progress), back off 960s (>15m sprout lifetime) so we NEVER re-enter it!
