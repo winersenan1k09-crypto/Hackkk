@@ -3212,6 +3212,14 @@ function Farm.StopFieldAutoClick()
     return true
 end
 
+-- Pure server-aligned ToolCollect cadence calculator (unit-testable!):
+-- Fires strictly AFTER the server's collector cooldown expires (+0.02s jitter margin) so Golden Rake (0.60s),
+-- Porcelain Dipper / Petal Wand (0.70s), and Tide Popper (0.90s) NEVER drop every 2nd swing for arriving early!
+function Farm.ComputeToolCollectStep(collectorCd)
+    local cd = tonumber(collectorCd) or 0.55
+    return mmax(0.20, mmin(cd + 0.02, 1.25))
+end
+
 -- Strictly tool-only auto collect (native Collectors.LocalCollect / ToolCollect):
 -- NEVER sends mouse1click() or VirtualUser:ClickButton1() so user can freely adjust UI/camera/menus!
 function Farm.PulseFieldClick()
@@ -3244,9 +3252,9 @@ function Farm.PulseFieldClick()
         end
     end
     -- CRITICAL HEADLESS FIX: Under headless animation stripping / low FPS, LocalCollect.Run() can silently no-op (+0 tool pollen).
-    -- Always fire the authoritative ToolCollect RemoteEvent at exact collector cooldown cadence (zero mouse clicks, 47x live pollen fix)!
+    -- Always fire the authoritative ToolCollect RemoteEvent strictly after server cooldown (zero dropped swings, zero mouse clicks)!
     local cd = Farm.GetCollectorCooldown()
-    local tcStep = mmax(0.18, mmin(cd * 0.90, 0.55))
+    local tcStep = Farm.ComputeToolCollectStep(cd)
     if (now - Farm.LastToolAt) >= tcStep then
         Farm.LastToolAt = now
         Net.Call0("ToolCollect", tcStep * 0.85)
@@ -3259,7 +3267,7 @@ function Farm.SwingCollector()
     if not Config.AutoToolCollect then return false end
     local now = clock()
     local cd = Farm.GetCollectorCooldown()
-    local tcStep = mmax(0.18, mmin(cd * 0.90, 0.55))
+    local tcStep = Farm.ComputeToolCollectStep(cd)
     if (now - Farm.LastToolAt) < tcStep then return false end
     Farm.LastToolAt = now
     local lc = Cache.GetMod("Collectors.LocalCollect")
@@ -12527,6 +12535,13 @@ function Hive.ComputeFeederTargetLevel(phase, questNeedLv, hasGiftedPuppy, beeNa
     return wantLv
 end
 
+-- Pure Hive-visit dual-pass feeder guard (unit-testable!):
+-- When Priority 0 feeds quest Treats at Hive (e.g. Mother Bear's Midterm), continue in the SAME Hive visit
+-- to check the Quest-Finish favorite-fruit Lv8 shortcut instead of returning early and shadowing it!
+function Hive.ShouldContinueFeederToLevelShortcut(actedOnQFeed, qNeedLv, atHive)
+    return actedOnQFeed == true and (tonumber(qNeedLv) or 0) > 0 and atHive == true
+end
+
 function Hive.TickSmartFeeder(preemptPriority)
     if not Config.AutoSmartFeeder then return false end
     local now = clock()
@@ -12542,6 +12557,7 @@ function Hive.TickSmartFeeder(preemptPriority)
     local cells, _, giftedCounts = Hive.ParseHiveCells(st.Honeycomb)
     if #cells == 0 then return false end
 
+    local didQFeed = false
     -- Priority 0: Quest-required feed item (never interrupts mid-field every 15s for 1 Treat!)
     if type(qFeed) == "table" and type(qFeed.item) == "string" then
         local haveF = Cache.GetEggCount(qFeed.item)
@@ -12581,7 +12597,18 @@ function Hive.TickSmartFeeder(preemptPriority)
                 end
                 if okFed then
                     BSS.Log("INFO", "Quest fed " .. qFeed.item .. " x" .. tostring(amt) .. " to " .. c.bee)
-                    return true
+                    didQFeed = true
+                    if not Hive.ShouldContinueFeederToLevelShortcut(true, qNeedLv, atHive) then
+                        return true
+                    end
+                    -- Refresh honeycomb/eggs after Treat feed so the Quest-Finish fruit shortcut runs in this same Hive visit!
+                    Cache.MarkDirty("Honeycomb")
+                    Cache.MarkDirty("Eggs")
+                    local st2 = Cache.GetStats(true)
+                    if type(st2) == "table" and type(st2.Honeycomb) == "table" then
+                        st = st2
+                        cells, _, giftedCounts = Hive.ParseHiveCells(st.Honeycomb)
+                    end
                 end
             end
         end
@@ -12589,7 +12616,7 @@ function Hive.TickSmartFeeder(preemptPriority)
 
     local treats = Cache.GetEggCount("Treat")
     local targetCell = Hive.PickFeederTargetCell(cells, qNeedLv, tonumber(Config.CoconutCrabMinViciousLv) or 12)
-    if not targetCell then return false end
+    if not targetCell then return didQFeed end
 
     -- Pro Quest-Finisher Favorite-Fruit Shortcut: if a fruit-eating bee is <=6000 Bond away from quest level target,
     -- spend surplus favorite fruit (50 Bond/fruit, 0 Honey, strictly above gear+Blender reserves) to finish instantly!
@@ -12615,6 +12642,8 @@ function Hive.TickSmartFeeder(preemptPriority)
             end
         end
     end
+
+    if didQFeed then return true end
 
     if treats < 50 then
         -- Only buy quest-level Treats for cheap starter levels (<=4) or rich midgame (50M+); never drain early gear savings on Lv6+ (4M+/bee)!
