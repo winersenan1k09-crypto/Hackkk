@@ -10741,7 +10741,7 @@ local PURCHASE_DIRTY_KEYS = {
     Collector = { "Collectors", "EquippedCollector" },
     Sprinkler = { "Sprinklers", "EquippedSprinkler" },
     Parachute = { "Parachutes", "EquippedParachute" },
-    HiveSlot  = { "MaxBees", "Honeycomb" },
+    HiveSlot  = { "MaxBees", "UnlockedCells", "Honeycomb" },
 }
 
 function Hive.GetPurchaseDirtyKeys(cat)
@@ -11250,6 +11250,13 @@ function Hive.ComputeNextGoalSummary(bees, unlocked, hasItemFn)
         local skipGear = (g.speedrunSkip == true and Config.FocusBlueSpeedrun ~= false and Config.SkipHoneycombBelt ~= false)
             or (g.earlySkip == true and Config.FocusBlueSpeedrun ~= false)
         if not skipGear and b >= g.bees and not hasItemFn(g.cat, g.item) then
+            -- Between Silver Soakers (22.22M) & Bubble Mask (100M), Hive Slots #28..#30 (14.56M..30.8M) are the active immediate goal!
+            if b >= 25 and b == u and u < 30 and g.honey >= 100000000 and type(Cache.GetHiveSlotCost) == "function" then
+                local slotCost = Cache.GetHiveSlotCost(u + 1)
+                if slotCost > 0 and slotCost < g.honey then
+                    return "HiveSlot #" .. tostring(u + 1) .. " (" .. FormatGoalHoney(slotCost) .. ")"
+                end
+            end
             return g.item .. " (" .. FormatGoalHoney(g.honey) .. ")"
         end
     end
@@ -12898,15 +12905,19 @@ function Hive.ComputeQuestFinishFruitFeed(beeName, bondNeeded, getEggFn, reserve
 end
 
 -- Pure Quest-Treat Honey guard (unit-testable!):
--- Allows cheap tutorial quests (<= 25 Treats), NEVER siphons Honey away from immediate < 25M gear (Mondo Belt / Golden Rake / Porcelain)!
+-- Allows cheap tutorial quests (<= 25 Treats), fast post-Silver-Soakers quest finishers (<= 150 Treats at >=4M Honey when nextGear >= 100M & cost <= 25% Honey),
+-- and NEVER siphons Honey away from immediate < 25M gear (Mondo Belt / Golden Rake / Silver Soakers)!
 function Hive.ShouldBuyQuestTreatsNow(wantAmt, bees, honey, nextGearHoney)
     local w = tonumber(wantAmt) or 0
     if w <= 0 then return false end
     if w <= 25 then return true end
     local b = tonumber(bees) or 0
     local h = tonumber(honey) or 0
-    if b < 25 or h < 25000000 then return false end
     local ng = tonumber(nextGearHoney) or 1e18
+    if b >= 25 and w <= 150 and ng >= 100000000 and h >= 4000000 and (w * 10000) <= (h * 0.25) then
+        return true
+    end
+    if b < 25 or h < 25000000 then return false end
     return ng > h * 2.0
 end
 
@@ -12939,7 +12950,8 @@ function Hive.ComputeAffordableTreatBatch(maxWant, honey, singleTreatCost, batch
         return 0
     end
     local budget = mmax(600, h * 0.22)
-    local buyAmt = mmin(10, mmax(1, mfloor(tonumber(maxWant) or 1)))
+    local maxBatch = (h >= 4000000) and 100 or 10
+    local buyAmt = mmin(maxBatch, mmax(1, mfloor(tonumber(maxWant) or 1)))
     while buyAmt >= 1 do
         local costB = batchCostFn(buyAmt)
         if h >= costB and costB <= budget then
