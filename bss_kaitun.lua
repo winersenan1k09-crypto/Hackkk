@@ -7939,13 +7939,21 @@ function Quests.HasBlockedSideTask(tasks, progList)
 end
 
 -- Pure Pro-Human Gear-Sprint Blue Surge (unit-testable!):
--- When Honey is >=78% of an immediate major Collector/Container/Mask milestone (e.g. 18.47M/20M Golden Rake, 120M/150M Porcelain Dipper!)
+-- When Honey is >=78% of an immediate major Collector/Container/Mask/Sprinkler milestone OR 30/35-Bee Zone Gate Slot
 -- and all its non-honey material requirements are ALREADY met, boosts best accessible Blue home field (+680) to finish the buy in minutes!
-function Quests.ComputeGearSprintBonus(honey, bees, hasItemFn, getEggFn, speedrun)
+function Quests.ComputeGearSprintBonus(honey, bees, hasItemFn, getEggFn, speedrun, unlocked)
     if speedrun == false then return 0, nil end
     local b = tonumber(bees) or 0
     local h = tonumber(honey) or 0
     if b < 25 or h < 12000000 then return 0, nil end
+    -- Major Bee-Zone Gate Sprint (Slot #30 -> Onett/Free Diamond Egg/Nectar Pot, Slot #35 -> Spirit Bear/Coconut/Wind Shrine!)
+    local u = tonumber(unlocked)
+    if u ~= nil and b == u and (b == 29 or b == 34) and type(Cache.GetHiveSlotCost) == "function" then
+        local slotCost = Cache.GetHiveSlotCost(b + 1)
+        if slotCost > 0 and h >= (slotCost * 0.78) and h < slotCost then
+            return 680, "HiveSlot #" .. tostring(b + 1)
+        end
+    end
     local dag = BSS.Hive and BSS.Hive.GEAR_DAG or nil
     if type(dag) ~= "table" or type(hasItemFn) ~= "function" then return 0, nil end
     local eggFn = type(getEggFn) == "function" and getEggFn or Cache.GetEggCount
@@ -8429,8 +8437,8 @@ function Quests.ScoreBestField(overrideBees)
     end
     Quests.ActiveQuestCount = actionableCnt
 
-    -- Pro-Human Gear-Sprint Blue Surge: when >=78% of an immediate major Collector/Container/Mask (e.g. 18.5M/20M Golden Rake!), sprint Blue home field!
-    local sprintBonus = Quests.ComputeGearSprintBonus(Cache.GetHoney(), bees, Cache.HasItem, Cache.GetEggCount, Config.FocusBlueSpeedrun ~= false)
+    -- Pro-Human Gear-Sprint Blue Surge: when >=78% of an immediate major Collector/Container/Mask/Sprinkler or 30/35-Bee Gate Slot, sprint Blue home field!
+    local sprintBonus = Quests.ComputeGearSprintBonus(Cache.GetHoney(), bees, Cache.HasItem, Cache.GetEggCount, Config.FocusBlueSpeedrun ~= false, Cache.GetUnlockedCells())
     if sprintBonus > 0 then
         local blueSprintFields = { "Pine Tree Forest", "Bamboo Field", "Blue Flower Field" }
         for si = 1, #blueSprintFields do
@@ -10838,6 +10846,11 @@ function Hive.ShouldBuyRoyalJellyFromShop(rjCost, honey, rjCount, bees, holdingF
 
     if b < 35 then
         local missMats = tonumber(missingGearMatCount) or 0
+        -- Cheap Royal Jelly (<=350K at 25..34 bees): keep Blender topped to 12 RJ whenever >=10M Honey & not saving for immediate gear!
+        if missMats > 0 and rj < 12 and c <= 350000 and h >= 10000000 and c <= (h * 0.035) then
+            local batchCheap = mmin(5, mmin(12 - rj, mfloor((h * 0.08) / c)))
+            if batchCheap >= 1 then return true, batchCheap end
+        end
         if missMats > 0 and rj < 15 and h >= 20000000 and c <= (h * 0.05) then
             local batchM = mmin(5, mmin(15 - rj, mfloor((h * 0.10) / c)))
             if batchM >= 1 then return true, batchM end
