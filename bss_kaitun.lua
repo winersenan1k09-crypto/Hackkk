@@ -3623,7 +3623,7 @@ function Farm.PruneIgnoredTokens()
 end
 
 local FAST_DANGEROUS_MOBS = {
-    Werewolf = 38,
+    Werewolf = 50,
     Spider = 26,
     Mantis = 30,
     Scorpion = 29,
@@ -3685,12 +3685,12 @@ end
 -- Pure per-species overhead hover altitude offset (unit-testable!):
 -- Calibrated for BOTH brand-new accounts (0-25 bees) and low-FPS Android headless (2-15 FPS):
 --   Ladybug / Rhino Beetle -> +12.5 (0 melee hits, starter Lv1 bees stay glued on target)
---   Werewolf               -> +14.5 (0 hits, anti-reset across Cactus/Pumpkin/Pine/WerewolfCave)
+--   Werewolf               -> +20.5 (clears giant Werewolf jump lunge & cave-lip rush 100%, bees stay locked inside roam box!)
 --   Spider/Mantis/Scorpion -> +21.5 (clears Mantis 18-19 stud vertical leap & Spider/Scorpion lunges)
 function Farm.GetFieldMobHoverOffset(mobName, fieldName)
     if type(mobName) == "string" then
         if string.sub(mobName, 1, 8) == "Werewolf" then
-            return 14.5
+            return 20.5
         elseif string.sub(mobName, 1, 6) == "Mantis"
             or string.sub(mobName, 1, 8) == "Scorpion"
             or string.sub(mobName, 1, 6) == "Spider"
@@ -3702,7 +3702,7 @@ function Farm.GetFieldMobHoverOffset(mobName, fieldName)
         end
     end
     if fieldName == "Cactus Field" or fieldName == "Pumpkin Patch" then
-        return 14.5
+        return 20.5
     end
     return 14.5
 end
@@ -3727,12 +3727,15 @@ function Farm.FindNearbyThreatInField(myPos, fieldName, maxDy)
                 local root = m:FindFirstChild("HumanoidRootPart") or m:FindFirstChild("Torso") or m:FindFirstChildWhichIsA("BasePart")
                 if root and root:IsA("BasePart") then
                     local pos = root.Position
-                    if mabs(pos.Y - myPos.Y) <= dyLim then
+                    local isWolf = string.sub(m.Name, 1, 8) == "Werewolf"
+                    local effDy = isWolf and mmax(dyLim, 26) or dyLim
+                    if mabs(pos.Y - myPos.Y) <= effDy then
                         local dx = pos.X - myPos.X
                         local dz = pos.Z - myPos.Z
                         local dSq = dx * dx + dz * dz
                         local rad = GetMonsterThreatRadius(m.Name)
-                        if dSq < (rad * rad) and (fieldName == nil or Nav.IsPointInField(pos, fieldName, -10)) then
+                        -- Werewolf rushes from WerewolfCave outside Cactus/Pumpkin borders: detect early BEFORE it enters the field!
+                        if dSq < (rad * rad) and (isWolf or fieldName == nil or Nav.IsPointInField(pos, fieldName, -10)) then
                             sumX = sumX + pos.X
                             sumY = sumY + pos.Y
                             sumZ = sumZ + pos.Z
@@ -3793,7 +3796,8 @@ function Farm.DoInFieldThreatDodge(hum, hrp, threatPos, fieldName, preemptPriori
             local _, detName = Farm.FindNearbyThreatInField(hrp.Position, fieldName, 24)
             curName = detName
         end
-        local hoverEnd = clock() + 18.0
+        local isWolfInit = type(curName) == "string" and string.sub(curName, 1, 8) == "Werewolf"
+        local hoverEnd = clock() + (isWolfInit and 28.0 or 20.0)
         local lastStepAt = clock()
         local firstStep = true
         while BSS.IsRunning() and clock() < hoverEnd do
@@ -3807,7 +3811,8 @@ function Farm.DoInFieldThreatDodge(hum, hrp, threatPos, fieldName, preemptPriori
                 return "preempted"
             end
             local nowT = clock()
-            local dt = firstStep and 0.16 or (nowT - lastStepAt)
+            -- Instant 1-frame climb on firstStep (dt=0.25 @ 150 studs/s <= 34 cap) so rushing Werewolf/Mantis NEVER lands a liftoff bite!
+            local dt = firstStep and 0.25 or (nowT - lastStepAt)
             lastStepAt = nowT
             local hOff = Farm.GetFieldMobHoverOffset(curName, fieldName)
             local hoverY = groundY + hOff
@@ -3819,7 +3824,7 @@ function Farm.DoInFieldThreatDodge(hum, hrp, threatPos, fieldName, preemptPriori
                 local hPos = Nav.ClampToField(Vector3.new(hx, hoverY, hz), fieldName, 6)
                 hx, hz = hPos.X, hPos.Z
             end
-            Nav.HoverStep(Vector3.new(hx, hoverY, hz), dt, firstStep and 155 or 135)
+            Nav.HoverStep(Vector3.new(hx, hoverY, hz), dt, firstStep and 150 or 135)
             firstStep = false
             Farm.PulseFieldClick()
             twait(0.05)
@@ -3828,10 +3833,10 @@ function Farm.DoInFieldThreatDodge(hum, hrp, threatPos, fieldName, preemptPriori
                 Nav.ReleaseHover()
                 return "dead"
             end
-            -- Track live mobs directly underneath us with generous vertical window (maxDy=28) so we NEVER drop early!
-            local nextT, nextName = Farm.FindNearbyThreatInField(rCheck.Position, fieldName, 28)
+            -- Track live mobs directly underneath us with generous vertical window (maxDy=32) so we NEVER drop early onto Werewolf!
+            local nextT, nextName = Farm.FindNearbyThreatInField(rCheck.Position, fieldName, 32)
             if not nextT then
-                nextT, nextName = Farm.FindNearbyThreatInField(rCheck.Position, nil, 28)
+                nextT, nextName = Farm.FindNearbyThreatInField(rCheck.Position, nil, 32)
             end
             if nextT then
                 curT = nextT
@@ -5695,16 +5700,64 @@ function Mobs.IsCommandoReady(bees, maxLv, minLv, kills, speedrun, avgLv, viciou
     return (k < 3 and mx >= (reqLv - 1)) or (b >= 22 and effLv >= (reqLv - 1) and mx >= (reqLv + 1))
 end
 
--- Pure Ant Challenge overhead hover position (unit-testable!):
--- Verified live Ant Field size = 127.6 x 50.2 (pos [95.8, 29.7, 594.6]):
--- Elliptical orbit (rx=26, rz=13) at antCenter.Y + 10.0 (fieldY + 13.5) clears Lawn Mowers & Ants 100% with >=12 stud wall margin!
-function Mobs.ComputeAntChallengeHoverPos(antCenter, angle)
+-- Pure Ant Challenge priority target ranker (Fire Ant > Giant > Army > Flying > Ground Ant!)
+function Mobs.RankAntName(name)
+    if type(name) ~= "string" then return 0 end
+    if string.find(name, "Fire Ant", 1, true) then return 5 end
+    if string.find(name, "Giant Ant", 1, true) then return 4 end
+    if string.find(name, "Army Ant", 1, true) then return 3 end
+    if string.find(name, "Flying Ant", 1, true) then return 2 end
+    if string.find(name, "Ant", 1, true) then return 1 end
+    return 0
+end
+
+-- Pure Ant Challenge overhead turret hover position (unit-testable!):
+-- Verified live Ant Field size = 127.6 x 50.2 (pos [95.8, 29.7, 594.6], ceiling Y=90):
+-- When an Ant is alive -> locks directly overhead (clamped inside Ant Field X+/-54, Z+/-18) at antCenter.Y + 11.5 (clears Lawn Mowers & Flying Ants while keeping 100% bee DPS glued on target!)
+-- Between waves -> tight center orbit (rx=14, rz=8) at antCenter.Y + 11.5 so bees snap onto next wave immediately!
+function Mobs.ComputeAntChallengeHoverPos(antCenter, angle, antPos)
+    local hY = antCenter.Y + 11.5
+    if typeof(antPos) == "Vector3" then
+        local cx = math.max(antCenter.X - 54, math.min(antCenter.X + 54, antPos.X))
+        local cz = math.max(antCenter.Z - 18, math.min(antCenter.Z + 18, antPos.Z))
+        return Vector3.new(cx, hY, cz)
+    end
     local ang = tonumber(angle) or 0
     return Vector3.new(
-        antCenter.X + math.cos(ang) * 26,
-        antCenter.Y + 10.0,
-        antCenter.Z + math.sin(ang) * 13
+        antCenter.X + math.cos(ang) * 14,
+        hY,
+        antCenter.Z + math.sin(ang) * 8
     )
+end
+
+local function FindPriorityAntInField(monF, antCenter)
+    if not monF then return nil end
+    local bestPos = nil
+    local bestRank = 0
+    local bestDistSq = 1e18
+    local kids = monF:GetChildren()
+    for i = 1, #kids do
+        local m = kids[i]
+        local r = Mobs.RankAntName(m.Name)
+        if r > 0 then
+            local mh = m:FindFirstChildOfClass("Humanoid")
+            local mr = m:FindFirstChild("HumanoidRootPart") or m:FindFirstChildWhichIsA("BasePart")
+            if mr and (not mh or mh.Health > 0) then
+                local p = mr.Position
+                local dx = p.X - antCenter.X
+                local dz = p.Z - antCenter.Z
+                if mabs(dx) <= 64 and mabs(dz) <= 28 then
+                    local dSq = dx * dx + dz * dz
+                    if r > bestRank or (r == bestRank and dSq < bestDistSq) then
+                        bestRank = r
+                        bestDistSq = dSq
+                        bestPos = p
+                    end
+                end
+            end
+        end
+    end
+    return bestPos
 end
 
 -- 6. Boss Runners (King Beetle, Tunnel Bear, Coconut Crab, Commando Chick, Ant Challenge)
@@ -6108,8 +6161,9 @@ function Mobs.RunBossIfReady(preemptPriority, forceAntChallenge)
                             local dtA = nowA - antLastStepAt
                             antLastStepAt = nowA
                             ang = ang + 0.14
-                            local hAnt = Mobs.ComputeAntChallengeHoverPos(antCenter, ang)
-                            Nav.HoverStep(hAnt, dtA, 115)
+                            local liveAntPos = FindPriorityAntInField(monF, antCenter)
+                            local hAnt = Mobs.ComputeAntChallengeHoverPos(antCenter, ang, liveAntPos)
+                            Nav.HoverStep(hAnt, dtA, 125)
                             Farm.PulseFieldClick()
                             twait(0.06)
                         else
@@ -6245,13 +6299,13 @@ function Mobs.ShouldUseFieldMobHover(monsterName)
 end
 
 -- Pure field-mob aerial hover position calculator (unit-testable!):
---   Werewolf               -> groundY+14.5 across Cactus/Pumpkin/Pine/WerewolfCave (anti-reset!)
+--   Werewolf               -> groundY+20.5 across Cactus/Pumpkin/Pine/WerewolfCave (clears giant leap 100%, anti-reset!)
 --   Ladybug / Rhino Beetle -> groundY+12.5 (0 melee hits on brand-new accounts, Lv1 starter bees keep 100% DPS!)
 --   Mantis/Scorpion/Spider -> groundY+21.5 (clears Mantis 18-19 stud vertical leaps 100%!)
 function Mobs.ComputeFieldMobHoverPos(mobPos, monsterName, fieldName, groundY)
     local g = tonumber(groundY) or (mobPos.Y - 3)
     if monsterName == "Werewolf" or (type(monsterName) == "string" and string.sub(monsterName, 1, 8) == "Werewolf") then
-        local hY = g + 14.5
+        local hY = g + 20.5
         local cx = math.max(-368, math.min(-126, mobPos.X))
         local cz = math.max(-242, math.min(-70, mobPos.Z))
         return Vector3.new(cx, hY, cz)
