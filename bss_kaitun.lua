@@ -267,6 +267,7 @@ BSS = {
     StartClock = clock(),
     StartTime = os.time(),
     LastHeartbeatAt = clock(),
+    HeartbeatSeq = 0,
     LastStage = "init",
     Stopped = false,
     FS = FS,
@@ -318,6 +319,7 @@ end
 
 function BSS.TouchHeartbeat(stage)
     BSS.LastHeartbeatAt = clock()
+    BSS.HeartbeatSeq = (tonumber(BSS.HeartbeatSeq) or 0) + 1
     if type(stage) == "string" then
         BSS.LastStage = stage
     end
@@ -810,6 +812,23 @@ local function SyncReplicationFocusClean(wantDisable3D)
     end
 end
 
+-- Pure 3D-rendering guard (unit-testable!):
+-- NEVER clobber external DuckkyOpti headless_no_3d (__ONECLICK_HEADLESS_ACTIVE) or Roblox default on startup!
+-- Only turns 3D OFF when Config.Disable3D==true, and only restores 3D ON when WE previously disabled it
+-- (applied3D==true) and no external headless optimizer owns 3D rendering!
+function CPU.ShouldTouch3DRendering(wantDisable3D, applied3D, externalHeadlessActive)
+    if wantDisable3D == true then
+        if applied3D ~= true then
+            return true, false
+        end
+        return false, nil
+    end
+    if applied3D == true and externalHeadlessActive ~= true then
+        return true, true
+    end
+    return false, nil
+end
+
 function CPU.Sync()
     if not BSS.IsAlive() then return false end
     local now = clock()
@@ -845,10 +864,14 @@ function CPU.Sync()
     end
 
     local wantDisable3D = Config.Disable3D == true
+    local extHeadless = BSS.Genv.__ONECLICK_HEADLESS_ACTIVE == true
     local runSvc = Svc.RunService
-    if runSvc and CPU.Applied3D ~= wantDisable3D then
-        Set3DRenderingSafe(runSvc, not wantDisable3D)
-        CPU.Applied3D = wantDisable3D
+    local shouldTouch3D, enable3DVal = CPU.ShouldTouch3DRendering(wantDisable3D, CPU.Applied3D, extHeadless)
+    if runSvc and shouldTouch3D then
+        Set3DRenderingSafe(runSvc, enable3DVal)
+        CPU.Applied3D = (enable3DVal == false)
+    elseif not wantDisable3D and CPU.Applied3D == nil then
+        CPU.Applied3D = false
     end
     SyncReplicationFocusClean(wantDisable3D)
     return true
@@ -856,7 +879,7 @@ end
 
 local function RestoreCPUOnTeardown()
     local runSvc = Svc.RunService
-    if runSvc and CPU.Applied3D == true then
+    if runSvc and CPU.Applied3D == true and BSS.Genv.__ONECLICK_HEADLESS_ACTIVE ~= true then
         Set3DRenderingSafe(runSvc, true)
         CPU.Applied3D = false
     end
@@ -15259,6 +15282,8 @@ local Arbiter = {
     SupervisorCooldownUntil = 0,
     SupervisorBurstCount = 0,
     SupervisorBurstWindowAt = clock(),
+    SupervisorStaleFrames = 0,
+    LastSeenHeartbeatSeq = 0,
     LastSupervisorCheckAt = clock(),
     LastSupervisorBeatAt = clock(),
     LastFieldScoreAt = -1e9,
@@ -15868,8 +15893,10 @@ local function MainLoopRunner()
     if not Cache.WorldBuilt then Cache.BuildWorldIndexes() end
     if not Cache.TexBuilt then Cache.BuildTokenTextureMap() end
     -- Immediately populate Phase, AIPlan, TargetField & QuestFocus before first HUD frame (zero "Booting | Idle" / "AI: Init"!)
+    BSS.TouchHeartbeat("BootPhase")
     Farm.DetectPhase()
     BSS.Stats.AIPlan = Hive.ComputeNextGoalSummary(Cache.GetBeeCount(), Cache.GetUnlockedCells(), Cache.HasItem)
+    BSS.TouchHeartbeat("BootField")
     local initField = Quests.ScoreBestField()
     if initField and Nav.CanAccessField(initField) then
         Arbiter.CurrentField = initField
@@ -15877,6 +15904,7 @@ local function MainLoopRunner()
     end
     BSS.Stats.ArbiterTask = "Ready"
     CPU.Sync()
+    BSS.TouchHeartbeat("BootHUD")
     if HUD.Gui == nil then HUD.Mount() end
     HUD.BuildSnapshot()
     HUD.RefreshUI()
@@ -15915,15 +15943,26 @@ function Arbiter.CreditSuspendGap(lastBeatAt, frameGap, minSuspendSec)
     return beat, false
 end
 
-function Arbiter.IsTrueThreadHang(staleSec, lastFrameGap, thresholdSec)
+function Arbiter.IsTrueThreadHang(staleSec, lastFrameGap, thresholdSec, staleFrames, minStaleFrames)
     local stale = tonumber(staleSec) or 0
     local gap = math.max(0, tonumber(lastFrameGap) or 0)
     local thr = tonumber(thresholdSec) or 65
-    return (stale - gap) >= thr
+    if (stale - gap) < thr then
+        return false
+    end
+    -- Low-FPS Android background-throttle guard (0.4..1.3 FPS): require >=90 rendered engine Heartbeat frames
+    -- without progress so slow frame pacing NEVER false-kills an active MainLoopRunner!
+    if staleFrames ~= nil then
+        local minF = tonumber(minStaleFrames) or 90
+        if (tonumber(staleFrames) or 0) < minF then
+            return false
+        end
+    end
+    return true
 end
 
 -- External Heartbeat Supervisor: bounded exponential backoff + burst cap prevents restart storms!
-function Arbiter.SupervisorCheck(nowOverride, skipSpawn, frameGapOverride)
+function Arbiter.SupervisorCheck(nowOverride, skipSpawn, frameGapOverride, staleFramesOverride)
     if not BSS.IsAlive() or not Arbiter.Started then return false, "inactive" end
     local now = tonumber(nowOverride) or clock()
     if now < (tonumber(Arbiter.SupervisorCooldownUntil) or 0) then
@@ -15932,7 +15971,7 @@ function Arbiter.SupervisorCheck(nowOverride, skipSpawn, frameGapOverride)
     local th = Arbiter.MainThread
     local dead = (th ~= nil and coroutine.status(th) == "dead")
     local staleSec = now - (tonumber(BSS.LastHeartbeatAt) or now)
-    local hung = (th ~= nil and BSS.IsRunning() and Arbiter.IsTrueThreadHang(staleSec, frameGapOverride or 0, 65))
+    local hung = (th ~= nil and BSS.IsRunning() and Arbiter.IsTrueThreadHang(staleSec, frameGapOverride or 0, 65, staleFramesOverride, 90))
     if not dead and not hung then
         return false, "healthy"
     end
@@ -15953,6 +15992,7 @@ function Arbiter.SupervisorCheck(nowOverride, skipSpawn, frameGapOverride)
     Arbiter.SupervisorCooldownUntil = now + backoff
     local why = dead and ("thread_dead@" .. tostring(BSS.LastStage)) or ("hard_hang_" .. tostring(math.floor(staleSec)) .. "s@" .. tostring(BSS.LastStage))
     Arbiter.SupervisorRestarts = Arbiter.SupervisorRestarts + 1
+    Arbiter.SupervisorStaleFrames = 0
     BSS.TouchHeartbeat("SupervisorRestart")
     if hung and th ~= nil and type(task.cancel) == "function" then
         pcall(task.cancel, th)
@@ -15973,6 +16013,14 @@ local function OnSupervisorHeartbeat()
     local now = clock()
     local frameGap = now - (tonumber(Arbiter.LastSupervisorBeatAt) or now)
     Arbiter.LastSupervisorBeatAt = now
+    -- Track rendered engine Heartbeat frames since last TouchHeartbeat (eliminates 0.4-1.3 FPS false kills!)
+    local curSeq = tonumber(BSS.HeartbeatSeq) or 0
+    if curSeq ~= Arbiter.LastSeenHeartbeatSeq then
+        Arbiter.LastSeenHeartbeatSeq = curSeq
+        Arbiter.SupervisorStaleFrames = 0
+    else
+        Arbiter.SupervisorStaleFrames = Arbiter.SupervisorStaleFrames + 1
+    end
     -- Permanently credit >=8s OS window-suspend freezes so Frame 2 after resume NEVER false-kills MainLoopRunner!
     local creditedBeat, wasSuspend = Arbiter.CreditSuspendGap(BSS.LastHeartbeatAt, frameGap, 8.0)
     if wasSuspend then
@@ -15980,7 +16028,7 @@ local function OnSupervisorHeartbeat()
     end
     if (now - Arbiter.LastSupervisorCheckAt) < 2.0 then return end
     Arbiter.LastSupervisorCheckAt = now
-    Arbiter.SupervisorCheck(now, false, frameGap)
+    Arbiter.SupervisorCheck(now, false, frameGap, Arbiter.SupervisorStaleFrames)
 end
 
 function Arbiter.Start()
