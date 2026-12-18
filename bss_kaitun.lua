@@ -4667,7 +4667,7 @@ local function CollectLootInRadius(centerPos, radius, maxSec, preemptPriority)
             if p:IsA("BasePart") and p.Transparency <= maxTrans then
                 local pos = p.Position
                 local d = pos - centerPos
-                if (d.X * d.X + d.Z * d.Z) <= radSq and mabs(d.Y) <= 18 then
+                if (d.X * d.X + d.Z * d.Z) <= radSq and mabs(d.Y) <= 24 then
                     local qKey = mfloor(pos.X * 0.5) * 65536 + mfloor(pos.Z * 0.5)
                     if not triedKeys[qKey] then
                         local rx = pos.X - refP.X
@@ -4714,6 +4714,16 @@ local function CollectLootInRadius(centerPos, radius, maxSec, preemptPriority)
     return steps
 end
 Mobs.CollectLootInRadius = CollectLootInRadius
+
+-- Pure airborne boss death -> field ground Y normalizer (unit-testable!):
+-- Vicious Bee & Wild Windy Bee die +15..24 studs airborne; snapping Y to fieldCenter.Y ensures CollectLootInRadius NEVER drops ground Stingers/Vials!
+function Mobs.NormalizeLootCenterY(bossPos, fieldCenter)
+    if typeof(bossPos) ~= "Vector3" then return fieldCenter end
+    if typeof(fieldCenter) == "Vector3" then
+        return Vector3.new(bossPos.X, fieldCenter.Y, bossPos.Z)
+    end
+    return bossPos
+end
 
 -- Baby Love Last-Hit Sync (+50% Loot Luck on Bosses / Vicious / Mondo)
 function Mobs.TryWaitForBabyLove(centerPos, maxWaitSec, preemptPriority)
@@ -5044,7 +5054,9 @@ function Mobs.RunVicious(preemptPriority)
             mon, mHrp, mHum = FindMonsterByPrefix("Vicious Bee")
             if not mon or not mHrp then
                 Nav.ReleaseHover()
-                CollectLootInRadius(pos, 40, 4.5, preemptPriority)
+                twait(0.30)
+                local lootC = Mobs.NormalizeLootCenterY(pos, Nav.GetFieldCenter(fieldName))
+                CollectLootInRadius(lootC, 46, 5.5, preemptPriority)
                 BSS.Stats.MobsKilled = BSS.Stats.MobsKilled + 1
                 return true
             end
@@ -5170,7 +5182,9 @@ function Mobs.RunWildWindy(preemptPriority)
             m2, r2 = FindMonsterByPrefix("Wild Windy Bee")
             if not m2 or not r2 then
                 Nav.ReleaseHover()
-                CollectLootInRadius(lastPos, 46, 5.0, preemptPriority)
+                twait(0.30)
+                local lootW = Mobs.NormalizeLootCenterY(lastPos, Nav.GetFieldCenter(curField))
+                CollectLootInRadius(lootW, 50, 5.5, preemptPriority)
                 BSS.Stats.MobsKilled = BSS.Stats.MobsKilled + 1
                 return true
             end
@@ -5498,16 +5512,34 @@ local function ReadSproutRemainingPollen(sproutInst)
     return nil
 end
 
--- 3. Sprouts & Night Moon Sprouts (ignores sibling "Spotlight", parses live Gui pollen & MeshPart.Color rarity!)
-function Mobs.FindActiveSprout()
-    if not Config.AutoSprouts then return nil, nil, nil end
+local function HasRawSproutInField(fieldName)
     local ws = Svc.Workspace
     local sf = ws and ws:FindFirstChild("Sprouts")
-    if not sf then return nil, nil, nil end
+    if not sf then return false end
+    local kids = sf:GetChildren()
+    for i = 1, #kids do
+        local s = kids[i]
+        if s.Name ~= "Spotlight" then
+            local p = Nav.GetInstPosition(s)
+            if p and Nav.FindFieldAtPosition(p) == fieldName then
+                return true
+            end
+        end
+    end
+    return false
+end
+
+-- 3. Sprouts & Night Moon Sprouts (ignores sibling "Spotlight", parses live Gui pollen & MeshPart.Color rarity!)
+function Mobs.FindActiveSprout()
+    if not Config.AutoSprouts then return nil, nil, nil, false end
+    local ws = Svc.Workspace
+    local sf = ws and ws:FindFirstChild("Sprouts")
+    if not sf then return nil, nil, nil, false end
     local kids = sf:GetChildren()
     local bestField = nil
     local bestPri = -1
     local bestRem = nil
+    local bestMoon = false
     local focusSr = Config.FocusBlueSpeedrun ~= false
     local bees = Cache.GetBeeCount()
     local bagCap = Cache.GetCapacity()
@@ -5546,20 +5578,35 @@ function Mobs.FindActiveSprout()
                         bestPri = pri
                         bestField = fn
                         bestRem = remPol
+                        bestMoon = isMoon
                     end
                 end
             end
         end
     end
-    return bestField, bestPri, bestRem
+    return bestField, bestPri, bestRem, bestMoon
+end
+
+-- Pure 15s Early Stalled-Sprout Bailout Evaluator (unit-testable!):
+-- Bails out at 15s (saving 30s vs 45s timeout!) whenever a Sprout has 0 progress OR measured ETA > maxEtaSec (default 240s).
+function Mobs.ShouldAbortSproutEarly(elapsedSec, startRem, curRem, maxEtaSec)
+    local el = tonumber(elapsedSec) or 0
+    local sR = tonumber(startRem) or 0
+    local cR = tonumber(curRem) or 0
+    if el < 15 or sR <= 0 or cR <= 0 then return false end
+    local delta = sR - cR
+    if delta <= 0 then return true end
+    local eta = (cR / delta) * el
+    return eta > (tonumber(maxEtaSec) or 240)
 end
 
 function Mobs.RunSprout(preemptPriority)
-    local fn, _, startRem = Mobs.FindActiveSprout()
+    local fn, startPri, startRem, startMoon = Mobs.FindActiveSprout()
     if not fn then return false end
     Mobs.LastEventName = "Sprout(" .. fn .. ")"
     local startedAt = clock()
     local deadline = startedAt + 45
+    local arrivedChecked = false
     while BSS.IsRunning() and clock() < deadline do
         BSS.TouchHeartbeat("P2_Sprout")
         if BSS.HUD and type(BSS.HUD.Tick) == "function" then
@@ -5569,14 +5616,43 @@ function Mobs.RunSprout(preemptPriority)
             Farm.StopFieldAutoClick()
             return false
         end
-        local still = Mobs.FindActiveSprout()
+        local still, curPri, curRem, curMoon = Mobs.FindActiveSprout()
         if still ~= fn then
             Farm.StopFieldAutoClick()
-            -- Wait 0.35s for Sprout explosion tokens to finish landing, then atomic full-field Token-Link-first sweep (74 studs, 11.5s)!
+            -- If the Sprout STILL exists in fn (rejected once Gui streamed in as infeasible!), back off 960s without wasting 11.5s looting!
+            if HasRawSproutInField(fn) then
+                Mobs.SproutBackoffUntil[fn] = clock() + 960
+                BSS.LogThrottled("sprout_infeas_" .. fn, 120, "INFO", "Sprout in " .. fn .. " infeasible after streaming -> 960s backoff")
+                return false
+            end
+            -- Genuine pop! Wait 0.35s for Sprout explosion tokens to finish landing, then atomic full-field Token-Link-first sweep (74 studs, 11.5s)!
             twait(0.35)
             local c = Nav.GetFieldCenter(fn)
             if c then CollectLootInRadius(c, 74, 11.5, nil) end
             return true
+        end
+        -- StreamingEnabled post-arrival check: if remPollen was nil from across the map, capture real remPollen once streamed in & check feasibility!
+        if type(curRem) == "number" and curRem > 0 then
+            if type(startRem) ~= "number" or startRem <= 0 then
+                startRem = curRem
+                startedAt = clock()
+            end
+            if not arrivedChecked then
+                arrivedChecked = true
+                local okFeas = Mobs.IsSproutFeasible(fn, curRem, Cache.GetCapacity(), Cache.GetBeeCount(), Config.FocusBlueSpeedrun ~= false, curMoon or startMoon, curPri or startPri, false)
+                if not okFeas then
+                    Farm.StopFieldAutoClick()
+                    Mobs.SproutBackoffUntil[fn] = clock() + 960
+                    BSS.LogThrottled("sprout_infeas_" .. fn, 120, "INFO", "Sprout in " .. fn .. " infeasible after streaming (rem=" .. tostring(curRem) .. ") -> 960s backoff")
+                    return false
+                end
+            end
+            if Mobs.ShouldAbortSproutEarly(clock() - startedAt, startRem, curRem, 240) then
+                Farm.StopFieldAutoClick()
+                Mobs.SproutBackoffUntil[fn] = clock() + 960
+                BSS.LogThrottled("sprout_slow_" .. fn, 120, "INFO", "Sprout in " .. fn .. " slow/stalled early (rem=" .. tostring(curRem) .. ") -> 960s backoff")
+                return false
+            end
         end
         local okFarm = Farm.FarmFieldTick(fn, preemptPriority)
         if not okFarm then
