@@ -3042,6 +3042,7 @@ function Farm.ShouldConvert()
             if nearCap or hasBoost or hasSprout then
                 local okM2 = Net.Call1("PlayerActivesCommand", { Name = "Micro-Converter" }, 4.0)
                 if okM2 then
+                    Cache.MarkDirty("Eggs")
                     BSS.Log("INFO", nearCap and "Micro-Converter >= 13/15 cap -> used to prevent overflow" or "Boosted field / Sprout active at full bag -> used Micro-Converter")
                     return false
                 end
@@ -3052,6 +3053,7 @@ function Farm.ShouldConvert()
     if act == "use_micro" then
         local okM = Net.Call1("PlayerActivesCommand", { Name = "Micro-Converter" }, 4.0)
         if okM then
+            Cache.MarkDirty("Eggs")
             Farm.PopStarWaitSince = 0
             BSS.Log("INFO", "Pop Star active at full bag -> used Micro-Converter")
             return false
@@ -5675,31 +5677,103 @@ function Mobs.RunSprout(preemptPriority)
     return true
 end
 
+-- Pure Puffshroom Level/Rarity/Pollen Parser (unit-testable!):
+-- Extracts (level, rarityRank 1..5, remPollen) from Puffshroom model Name and optional BillboardGui TextLabel.
+function Mobs.ParsePuffshroomInfo(nameStr, guiText)
+    local combined = tostring(nameStr or "") .. " " .. tostring(guiText or "")
+    local lvl = tonumber(string.match(combined, "[Ll]vl%.?%s*(%d+)")) or tonumber(string.match(combined, "[Ll]evel%s*(%d+)")) or 1
+    local low = string.lower(combined)
+    local rarity = 1
+    if string.find(low, "mythic", 1, true) then
+        rarity = 5
+    elseif string.find(low, "legendary", 1, true) then
+        rarity = 4
+    elseif string.find(low, "epic", 1, true) then
+        rarity = 3
+    elseif string.find(low, "rare", 1, true) then
+        rarity = 2
+    end
+    local remPol = nil
+    if type(guiText) == "string" and guiText ~= "" then
+        -- Strip "Lvl X" prefix before parsing remaining pollen so level digits never get read as pollen!
+        local noLvl = string.gsub(guiText, "[Ll]vl%.?%s*%d+", "")
+        noLvl = string.gsub(noLvl, "[Ll]evel%s*%d+", "")
+        remPol = Mobs.ParseSproutRemainingPollen(noLvl)
+    end
+    return lvl, rarity, remPol
+end
+
+-- Pure Pro Puffshroom Feasibility & Priority Scorer (unit-testable!):
+-- Skips unpoppable high-level Puffshrooms (> maxBeeLv+3 when <35 bees unless <=250K snipe),
+-- prioritizes feasible Rare/Epic/Legendary/Mythic + fast-pop low-level + unvisited + Blue fields!
+function Mobs.ScorePuffshroomCandidate(fieldName, level, rarityRank, remPollen, bees, maxBeeLv, alreadyVisited)
+    local b = tonumber(bees) or 0
+    local mx = mmax(1, tonumber(maxBeeLv) or 7)
+    local lv = mmax(1, tonumber(level) or 1)
+    local rar = mmax(1, tonumber(rarityRank) or 1)
+    local rem = tonumber(remPollen)
+    if b < 35 and lv > (mx + 3) and not (rem ~= nil and rem > 0 and rem <= 250000) then
+        return nil, "too_high_level"
+    end
+    local sc = 100
+    if not alreadyVisited then sc = sc + 45 end
+    if BLUE_SPROUT_FIELDS[fieldName] then sc = sc + 30 end
+    if lv <= (mx + 2) or b >= 35 then
+        sc = sc + (rar - 1) * 28
+    end
+    sc = sc - (lv * 9)
+    if rem ~= nil and rem > 0 and rem <= 100000 then
+        sc = sc + 55
+    end
+    return sc, "ok"
+end
+
+local function ReadPuffshroomGuiText(puffInst)
+    if not puffInst then return nil end
+    local bb = puffInst:FindFirstChildWhichIsA("BillboardGui", true)
+    if not bb then return nil end
+    local lbl = bb:FindFirstChildWhichIsA("TextLabel", true)
+    if lbl and lbl:IsA("TextLabel") and type(lbl.Text) == "string" and lbl.Text ~= "" then
+        return lbl.Text
+    end
+    return nil
+end
+
 -- 4. Puffshrooms (in FocusBlueSpeedrun mode: ONLY engage when Dapper Bear quest needs Puffshrooms or 30+ bees!)
 function Mobs.FindActivePuffshroom()
     if not Config.AutoPuffshrooms then return nil, nil end
-    if Config.FocusBlueSpeedrun ~= false then
-        local qPuff = BSS.Quests and BSS.Quests.QuestNeedsPuffshrooms == true
-        if not qPuff and Cache.GetBeeCount() < 30 then
-            return nil, nil
-        end
-    end
     local ws = Svc.Workspace
     local hap = ws and ws:FindFirstChild("Happenings")
     local pf = hap and hap:FindFirstChild("Puffshrooms")
     if not pf then return nil, nil end
     local kids = pf:GetChildren()
+    if #kids == 0 then
+        -- Wave ended: reset visited field tracking so the next :15 / :45 wave gets fresh chaining bonuses!
+        if next(Mobs.VisitedPuffFields) ~= nil then
+            table.clear(Mobs.VisitedPuffFields)
+        end
+        return nil, nil
+    end
+    local bees, maxLv = Cache.CountBeesAndStats()
+    if Config.FocusBlueSpeedrun ~= false then
+        local qPuff = BSS.Quests and BSS.Quests.QuestNeedsPuffshrooms == true
+        if not qPuff and bees < 30 then
+            return nil, nil
+        end
+    end
     local bestPos = nil
     local bestField = nil
-    local bestScore = -1
+    local bestScore = -1e9
     for i = 1, #kids do
         local m = kids[i]
         local part = m:FindFirstChildWhichIsA("BasePart")
         if part then
             local fn = Nav.FindFieldAtPosition(part.Position)
             if fn and Mobs.IsSafeEventField(fn) then
-                local sc = Mobs.VisitedPuffFields[fn] and 10 or 50
-                if sc > bestScore then
+                local guiTxt = ReadPuffshroomGuiText(m)
+                local pLv, pRar, pRem = Mobs.ParsePuffshroomInfo(m.Name, guiTxt)
+                local sc = Mobs.ScorePuffshroomCandidate(fn, pLv, pRar, pRem, bees, maxLv, Mobs.VisitedPuffFields[fn] == true)
+                if sc ~= nil and sc > bestScore then
                     bestScore = sc
                     bestPos = part.Position
                     bestField = fn
