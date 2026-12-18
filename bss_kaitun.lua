@@ -69,7 +69,7 @@ local BSS_DEFAULTS = {
     AutoRedeemPromoCodes = true,
     AutoCollectMapPickups = true,
     AutoHiddenStickers = true,
-    AutoStickerStack = false,
+    AutoStickerStack = true,
     AllowTicketStickerRefresh = false,
     Translator1Target = "Bucko Bee",
     Translator2Target = "Stick Bug",
@@ -10681,6 +10681,7 @@ local Hive = {
     AmuletHandledAt = {},
     LastPromoAt = -1e9,
     LastBeequipAt = -1e9,
+    LastStickerInboxAt = -1e9,
     LastStickerStackAt = -1e9,
     PromosDone = false,
     TriedPromos = {},
@@ -14175,8 +14176,181 @@ function Hive.TickBeequipsAndStickers()
         end
     end
 
-    -- Hard guard: StickerStackActivate ALWAYS costs 25 Tickets (ReplicatedStorage.StickerStack.BOOST_TICKET_COST = 25)
-    -- and st.Stickers contains metadata numbers (BookSize, SpreadID, SpreadEpoch). NEVER call StickerStackActivate!
+    -- Hard guard: TickBeequipsAndStickers NEVER calls StickerStackActivate (zero-travel upkeep only; preserves Inv15!).
+    -- Zero-travel Auto Sticker Inbox Claimer: rescues expiring Inbox stickers into empty Sticker Book slots automatically!
+    if Config.AutoHiddenStickers ~= false and (now - Hive.LastStickerInboxAt) >= 60 then
+        Hive.LastStickerInboxAt = now
+        Hive.ClaimStickerInboxBatch(4)
+    end
+    return false
+end
+
+-- Strict high-value/tradable sticker blacklist (NEVER stack Star Signs, Skins, Vouchers, Stamps, Event/Endgame rares!)
+local PROTECTED_STICKER_SUBSTRS = {
+    "star sign", "aries", "taurus", "gemini", "cancer", "leo", "virgo",
+    "libra", "scorpio", "sagittarius", "capricorn", "aquarius", "pisces",
+    "voucher", "cub", "hive", "stamp", "bee bear", "nectar", "mythic",
+    "gifted", "festive", "windy", "vicious", "digital", "tabby", "photon",
+    "cobalt", "crimson", "puppy", "gummy", "stick bug", "stick nymph",
+    "tunnel", "coconut", "stump", "mondo", "tide popper", "dark scythe",
+    "gummyballer", "petal", "black diamond", "cluster", "diamond", "golden",
+    "crown", "trophy", "ribbon", "wreath", "ornament", "gingerbread",
+    "beesmas", "bbm", "onett", "spirit", "black bear", "mother bear",
+    "science bear", "panda bear", "brown bear", "polar bear", "dapper bear",
+    "robo bear", "sun bear", "honey bee", "moai", "auryn", "snow",
+}
+
+local HIGH_VALUE_STACK_REWARDS = {
+    BlueExtract = true, RedExtract = true, Glue = true, Oil = true, Enzymes = true,
+    Glitter = true, Gumdrops = true, CloudVial = true, Neonberry = true,
+    Bitterberry = true, MoonCharm = true, MagicBean = true, Stinger = true,
+    RoyalJelly = true, MicroConverter = true,
+}
+
+-- Pure Safe Common-Sticker Filter (unit-testable!):
+-- STRICTLY requires cosmeticType == "Sticker" and rejects ALL Star Signs / Vouchers / Skins / Stamps / Event / Endgame rares!
+function Hive.IsSafeStickerToStack(name, cosmeticType)
+    if cosmeticType ~= "Sticker" then return false end
+    if type(name) ~= "string" or name == "" then return false end
+    local low = string.lower(name)
+    for i = 1, #PROTECTED_STICKER_SUBSTRS do
+        if string.find(low, PROTECTED_STICKER_SUBSTRS[i], 1, true) ~= nil then
+            return false
+        end
+    end
+    return true
+end
+
+-- Pure Free Sticker Stack Candidate Scorer (unit-testable!):
+-- Prioritizes +5 Ticket Leaves (600) > BlueExtract/Glue/Gumdrops/Neonberry mats (300+) > other safe common stickers (150+); protected/non-Sticker = 0!
+function Hive.ScoreStickerStackCandidate(name, cosmeticType, rewardType, rewardAmt)
+    if not Hive.IsSafeStickerToStack(name, cosmeticType) then return 0 end
+    local amt = mmax(1, tonumber(rewardAmt) or 1)
+    if rewardType == "Ticket" then
+        return 500 + amt * 20
+    end
+    if HIGH_VALUE_STACK_REWARDS[tostring(rewardType or "")] then
+        return 300 + amt * 4
+    end
+    return 150 + amt
+end
+
+-- Zero-travel Sticker Inbox rescuer (verified live Gui.StickerMenus.StickerInbox L345-351):
+-- Moves up to maxClaim waiting Inbox stickers into free Book slots so 48h Inbox drops never expire!
+function Hive.ClaimStickerInboxBatch(maxClaim)
+    local st = Cache.GetStats(false)
+    if not st or type(st.Stickers) ~= "table" or type(st.Stickers.Inbox) ~= "table" or #st.Stickers.Inbox == 0 then
+        return 0
+    end
+    local stkMod = Cache.GetMod("Stickers")
+    if type(stkMod) ~= "table" or type(stkMod.PlayerStatsToFirstEmptyBookIndex) ~= "function" or type(stkMod.MoveStickerFromInboxToBook) ~= "function" then
+        return 0
+    end
+    local rs = Svc.ReplicatedStorage
+    local stkInst = rs and rs:FindFirstChild("Stickers")
+    local sfModInst = stkInst and stkInst:FindFirstChild("StickerFile")
+    local sfMod = nil
+    if sfModInst and sfModInst:IsA("ModuleScript") then
+        local okSF, resSF = BSS.CallAsGame1(require, sfModInst)
+        if okSF and type(resSF) == "table" then sfMod = resSF end
+    end
+    local claimed = 0
+    local lim = mmax(1, tonumber(maxClaim) or 2)
+    for _ = 1, lim do
+        if type(st.Stickers.Inbox) ~= "table" or #st.Stickers.Inbox == 0 then break end
+        local okE, emptyIdx = BSS.CallAsGame1(stkMod.PlayerStatsToFirstEmptyBookIndex, st)
+        if not okE or type(emptyIdx) ~= "number" or emptyIdx < 1 then break end
+        local rawEntry = st.Stickers.Inbox[1]
+        if rawEntry == nil then break end
+        local sf = rawEntry
+        if type(sf) == "table" and type(sf.GetTypeDef) ~= "function" and sfMod and type(sfMod.FromData) == "function" then
+            local okF, wrapped = BSS.CallAsGame1(sfMod.FromData, rawEntry)
+            if okF and type(wrapped) == "table" then sf = wrapped end
+        end
+        local okM, moved = BSS.CallAsGame3(stkMod.MoveStickerFromInboxToBook, st, sf, emptyIdx)
+        if not okM or not moved then break end
+        local okC = Net.Call1("StickerClaimFromInbox", sf, 1.0)
+        if not okC then break end
+        claimed = claimed + 1
+        BSS.Log("INFO", "Claimed Sticker from Inbox into Book slot #" .. tostring(emptyIdx))
+    end
+    if claimed > 0 then
+        Cache.MarkDirty("Stickers")
+    end
+    return claimed
+end
+
+-- Pro 0-Ticket Free Unique Common Sticker Stacker (verified live ReplicatedStorage.StickerStack.StickerStackMachine L112/169-210):
+-- Donates ONLY verified safe common StickerFile objects (NEVER passes string "Tickets" = 0 Ticket cost!),
+-- immediately collecting +3..+5 FREE Tickets / mats + permanent cumulative Pollen/Capacity/Convert buff + 15m+ Stack Boost!
+function Hive.TickFreeStickerStack(preemptPriority)
+    if Config.AutoStickerStack ~= true then return false end
+    local now = clock()
+    if (now - Hive.LastStickerStackAt) < 90 then return false end
+    Hive.LastStickerStackAt = now
+
+    local bees = Cache.GetBeeCount()
+    if bees < 15 then return false end
+    local st = Cache.GetStats(false)
+    if not st or type(st.Stickers) ~= "table" then return false end
+
+    local ssMod = Cache.GetMod("StickerStack")
+    if type(ssMod) ~= "table" or type(ssMod.GetDonatableStickerFiles) ~= "function" or type(ssMod.IsOffCooldown) ~= "function" then
+        return false
+    end
+    local okCd, offCd = BSS.CallAsGame1(ssMod.IsOffCooldown, st)
+    if not okCd or offCd ~= true then return false end
+
+    local okDon, donList = BSS.CallAsGame1(ssMod.GetDonatableStickerFiles, st)
+    if not okDon or type(donList) ~= "table" or #donList == 0 then return false end
+
+    local bestSf = nil
+    local bestScore = 0
+    local bestName = ""
+    local bestRwDesc = ""
+    for i = 1, #donList do
+        local sf = donList[i]
+        if type(sf) == "table" and type(sf.GetTypeDef) == "function" and type(sf.GetCosmeticType) == "function" then
+            local okCos, cosType = BSS.CallAsGame1(sf.GetCosmeticType, sf)
+            local okTd, td = BSS.CallAsGame1(sf.GetTypeDef, sf)
+            if okCos and okTd and type(td) == "table" then
+                local nm = tostring(td.Name or "")
+                local rw = type(td.StackReward) == "table" and td.StackReward or nil
+                local rwType = rw and tostring(rw.Type or "") or "Ticket"
+                local rwAmt = rw and (tonumber(rw.Amount) or 1) or 1
+                local sc = Hive.ScoreStickerStackCandidate(nm, cosType, rwType, rwAmt)
+                if sc > bestScore then
+                    bestScore = sc
+                    bestSf = sf
+                    bestName = nm
+                    bestRwDesc = rwType .. " x" .. tostring(rwAmt)
+                end
+            end
+        end
+    end
+
+    -- HARD 0-TICKET LOCK: strictly requires a verified StickerFile table (NEVER passes string "Tickets"!)
+    if type(bestSf) ~= "table" or bestScore <= 0 then
+        return false
+    end
+
+    local toyRec = Cache.Toys["Sticker Stack"]
+    local stackPos = (toyRec and toyRec.pos) or Vector3.new(-418, 107, -151)
+    if not Nav.CanAccessPoint(stackPos, bees) then return false end
+    local okNav = Nav.TravelTo(stackPos + Vector3.new(0, 3, 0), 16, preemptPriority)
+    if not okNav then return false end
+
+    local okAct = Net.Call1("StickerStackActivate", bestSf, 5.0)
+    if okAct then
+        Cache.MarkDirty("Stickers")
+        Cache.MarkDirty("Eggs")
+        BSS.Log("INFO", "Stacked FREE common sticker: " .. bestName .. " (reward: " .. bestRwDesc .. ")")
+        -- Immediately rescue 1 waiting Inbox sticker into the newly freed Book slot!
+        task.wait(0.35)
+        Cache.GetStats(true)
+        Hive.ClaimStickerInboxBatch(1)
+        return true
+    end
     return false
 end
 end
@@ -15114,6 +15288,9 @@ local function RunP3Upkeep()
         acted = true
     elseif Hive.TickBuyAmulets(3) then
         BSS.Stats.ArbiterTask = "P3_Amulets"
+        acted = true
+    elseif type(Hive.TickFreeStickerStack) == "function" and Hive.TickFreeStickerStack(3) then
+        BSS.Stats.ArbiterTask = "P3_StickerStack"
         acted = true
     end
     BSS.ReleaseLease("P3_Upkeep")
