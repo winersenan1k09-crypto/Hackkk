@@ -10576,7 +10576,7 @@ end
 -- Pro-human Ticket Dispenser evaluator: buy cheap Tickets toward Tabby/Cobalt/Festive/Puppy/Photon
 -- NEVER drains Phase 1 / Early Phase 2 gear savings (Mondo Belt / Blue Port-O-Hive / Golden Rake / empty Hive Slots)!
 -- Requires: no empty Hive Slot, nextGear >= 50M, ticketCost <= 5% of current Honey, AND <= 4 min of Honey/hr income!
-function Hive.ShouldBuyTicketNow(ticketCost, honey, honeyPerHour, tickets, missingEventBee, holdingForGear, nextGearHoney, bees, unlocked)
+function Hive.ShouldBuyTicketNow(ticketCost, honey, honeyPerHour, tickets, missingEventBee, holdingForGear, nextGearHoney, bees, unlocked, savingEventTag)
     if not Config.AutoTicketDispenser then return false end
     if holdingForGear then return false end
     local cost = tonumber(ticketCost) or 0
@@ -10587,12 +10587,16 @@ function Hive.ShouldBuyTicketNow(ticketCost, honey, honeyPerHour, tickets, missi
     local nextG = tonumber(nextGearHoney) or 0
     if cost <= 0 or b < u then return false end
     if not missingEventBee and tix >= 1000 then return false end
-    -- Tabby Bee Finish Bridge: when within 15 Tickets of Tabby Bee (485..499) and Ticket is affordable (<=8% Honey @ 490+, <=5% @ 485+), unlock Tabby immediately!
+    -- Event Finish Bridges: unlock core Event Bees / Tabby Star Treat immediately when within final ~15 cheap Tickets!
     local tabbyCap = tix >= 490 and 0.08 or 0.05
     local tabbyBridge = missingEventBee and b >= 25 and tix >= 485 and tix < 500 and cost <= (h * tabbyCap)
-    -- Hard protection: never buy Honey->Tickets before Golden Rake / Blue Port-O-Hive tier (nextGear >= 50M), except Tabby Bridge!
-    if not tabbyBridge and (b < 25 or (nextG > 0 and nextG < 50000000)) then return false end
-    if tabbyBridge then
+    local cobaltCap = tix >= 242 and 0.08 or 0.07
+    local cobaltBridge = (savingEventTag == "saving_CobaltBee") and b >= 25 and tix >= 235 and tix < 250 and cost <= (h * cobaltCap) and cost <= 650000
+    local starBridge = (savingEventTag == "saving_StarTreat_Tabby") and b >= 30 and tix >= 988 and tix < 1000 and cost <= (h * 0.06)
+    local anyBridge = tabbyBridge or cobaltBridge or starBridge
+    -- Hard protection: never buy Honey->Tickets before Golden Rake / Blue Port-O-Hive tier (nextGear >= 50M), except Finish Bridges!
+    if not anyBridge and (b < 25 or (nextG > 0 and nextG < 50000000)) then return false end
+    if anyBridge then
         return true
     end
     -- Never spend more than 5% of current Honey on a single Ticket (prevents trapping Honey below next gear cost!)
@@ -10907,6 +10911,7 @@ function Hive.TickShopDAG()
 
     -- 6. Pro End-Blue Ticket Tent Event Bees & Star Treat Buyer (Tabby -> Cobalt -> Festive -> StarTreat(Tabby*) -> Puppy -> StarTreats -> Photon!)
     local missingEventBee = false
+    local savingEventTag = nil
     if Config.AutoEventBeeTickets then
         local tickets = Cache.GetEggCount("Ticket")
         local cellsT, _, giftedCountsT = Hive.ParseHiveCells(st and st.Honeycomb)
@@ -10915,6 +10920,7 @@ function Hive.TickShopDAG()
         )
         if buyWhy ~= "done" then
             missingEventBee = true
+            savingEventTag = buyWhy
         end
         if buyEgg ~= nil then
             if Hive.TryBuyItem("Eggs", buyEgg, 1) then
@@ -10926,10 +10932,14 @@ function Hive.TickShopDAG()
 
     -- 7. Ticket Dispenser (buy cheap Honey->Tickets ONLY when it never slows down upcoming gear or empty Hive Slots!)
     local curTix = Cache.GetEggCount("Ticket")
-    local nearTabby = missingEventBee and curTix >= 485 and curTix < 500
-    local savingForGear = holdForCol or wantBasicEgg or ((not nearTabby) and nextUnownedGearHoney <= honey * 2.5)
+    local nearEventBridge = missingEventBee and (
+        (curTix >= 485 and curTix < 500)
+        or (savingEventTag == "saving_CobaltBee" and curTix >= 235 and curTix < 250)
+        or (savingEventTag == "saving_StarTreat_Tabby" and curTix >= 988 and curTix < 1000)
+    )
+    local savingForGear = holdForCol or wantBasicEgg or ((not nearEventBridge) and nextUnownedGearHoney <= honey * 2.5)
     local tixCost = Hive.GetEggHoneyCost("Ticket", st)
-    if Hive.ShouldBuyTicketNow(tixCost, honey, BSS.Stats.HoneyPerHour, curTix, missingEventBee, savingForGear, nextUnownedGearHoney, bees, unlocked) then
+    if Hive.ShouldBuyTicketNow(tixCost, honey, BSS.Stats.HoneyPerHour, curTix, missingEventBee, savingForGear, nextUnownedGearHoney, bees, unlocked, savingEventTag) then
         if Hive.CanAffordItem("Eggs", "Ticket", tixCost, nil) then
             if Hive.TryBuyItem("Eggs", "Ticket", 1) then
                 BSS.Log("INFO", "Ticket Dispenser bought +1 Ticket (" .. FormatGoalHoney(tixCost) .. " Honey)")
