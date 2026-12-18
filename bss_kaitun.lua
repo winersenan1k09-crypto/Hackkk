@@ -12043,15 +12043,16 @@ function Hive.HasDiscoveredBee(st, beeName)
 end
 
 -- Pure Imminent Hive-Slot Shop Hold (unit-testable!):
--- When >=68% of the Honey needed for Hive Slots #26..#35 (e.g. Slot #28 14.56M / #29 21.2M / #30 30.8M),
--- briefly pause non-essential RJ/BulkTreat/BasicEgg shop spends so Honey finishes the slot cleanly without ping-pong!
+-- Pauses non-essential RJ/BulkTreat/BasicEgg shop spends at >=68% for normal Slots #26..#34,
+-- and >=50% specifically for Major Bee-Zone Gate Slots (#30 -> Onett + Free Diamond Egg, #35 -> Spirit Bear + Wind Shrine)!
 function Hive.ShouldHoldShopForNextSlot(honey, bees, unlocked, nextSlotCost)
     local h = tonumber(honey) or 0
     local b = tonumber(bees) or 0
     local u = tonumber(unlocked) or b
     local cost = tonumber(nextSlotCost) or 0
     if b < u or u >= 35 or cost <= 0 then return false end
-    return h >= (cost * 0.68) and h < cost
+    local frac = (u == 29 or u == 34) and 0.50 or 0.68
+    return h >= (cost * frac) and h < cost
 end
 
 -- Pro-human Phase-Aware Royal Jelly Shop Evaluator (unit-testable!):
@@ -12078,8 +12079,10 @@ function Hive.ShouldBuyRoyalJellyFromShop(rjCost, honey, rjCount, bees, holdingF
             local batchCheap = mmin(5, mmin(12 - rj, mfloor((h * 0.08) / c)))
             if batchCheap >= 1 then return true, batchCheap end
         end
-        if missMats > 0 and rj < 15 and h >= 20000000 and c <= (h * 0.05) then
-            local batchM = mmin(5, mmin(15 - rj, mfloor((h * 0.10) / c)))
+        -- Expensive 1M-Honey RJ Blender unblocker (25..34 bees): ONLY buy up to 11 RJ (10 craft + 1 floor) when rj < 11!
+        -- NEVER buy 1M RJ at rj=11..14 (eliminates infinite Buy-RJ <-> HiveArchitect-Roll Honey burn loop!)
+        if missMats > 0 and rj < 11 and h >= 20000000 and c <= (h * 0.05) then
+            local batchM = mmin(5, mmin(11 - rj, mfloor((h * 0.10) / c)))
             if batchM >= 1 then return true, batchM end
         end
         if h >= 25000000 and rj < 45 and c <= (h * 0.04) then
