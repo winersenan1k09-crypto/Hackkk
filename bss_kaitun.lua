@@ -7425,6 +7425,7 @@ local Quests = {
     ShareBeanWaitSince = 0,
     PlanterBonusCount = {},
     PlanterBonusLastAt = {},
+    PlanterBonusLoaded = false,
 }
 BSS.Quests = Quests
 
@@ -9087,9 +9088,26 @@ local function GetToyRequirements(toyName)
     return fb
 end
 
+-- Pure Pro Gummy Lair Glue Dispenser eligibility check (unit-testable!):
+-- Pro BSS Trick: players do NOT need Gummy Mask to enter Gummy Lair & claim +3..+5 daily free Glue!
+-- Requires: 20+ bees, Goo Badge >= 2 (Hotshot), bagPct <= 0.05 (0 pollen loss on exit), AND (Gummy Mask owned OR >=1 Gumdrop)!
+function Quests.CanEnterGummyLairForGlue(bees, st, hasGummyMask, gumdrops, bagPct)
+    local b = tonumber(bees) or 0
+    if b < 20 then return false, "bee_gate" end
+    local badges = type(st) == "table" and type(st.Badges) == "table" and st.Badges or nil
+    local gooTier = (badges and tonumber(badges.Goo)) or 0
+    if gooTier < 2 then return false, "need_goo_hotshot_badge" end
+    if (tonumber(bagPct) or 0) > 0.05 then return false, "bag_not_empty" end
+    if hasGummyMask ~= true and (tonumber(gumdrops) or 0) < 1 then
+        return false, "need_gumdrop"
+    end
+    return true, "ok"
+end
+
 function Quests.IsToyEligible(toyName, bees, st)
-    if toyName == "Glue Dispenser" and not Cache.HasItem("Accessory", "Gummy Mask") then
-        return false, "gummy_lair_portal"
+    if toyName == "Glue Dispenser" then
+        local bagP = (BSS.Farm and type(BSS.Farm.GetBagPct) == "function") and BSS.Farm.GetBagPct() or 0
+        return Quests.CanEnterGummyLairForGlue(bees, st or Cache.GetStats(false), Cache.HasItem("Accessory", "Gummy Mask"), Cache.GetEggCount("Gumdrops"), bagP)
     end
     local reqList = GetToyRequirements(toyName)
     if not reqList then return true, "no_reqs" end
@@ -9170,6 +9188,70 @@ function Quests.TickToys(preemptPriority)
                     BSS.Log("INFO", "Activated Quest Toy: " .. qToy)
                     return true
                 end
+            end
+        end
+    end
+
+    -- Priority 0b: Pro Daily Free Glue Dispenser via 20-Bee Gummy Bee Statue (1 Gumdrop -> Gummy Lair Y=25250 -> +3..+5 Free Glue/22h, NO Gummy Mask needed!)
+    if Config.AutoDispensers ~= false and bees >= 20 and now >= (Quests.ToyRetryAt["Glue Dispenser"] or 0) and Quests.IsToyReady("Glue Dispenser", 79200, false) then
+        local bagP = (BSS.Farm and type(BSS.Farm.GetBagPct) == "function") and BSS.Farm.GetBagPct() or 0
+        local okGlueElig = Quests.CanEnterGummyLairForGlue(bees, stCur, Cache.HasItem("Accessory", "Gummy Mask"), Cache.GetEggCount("Gumdrops"), bagP)
+        local gStatue = Cache.Toys["Gummy Bee Claimer"]
+        local gDisp = Cache.Toys["Glue Dispenser"]
+        if okGlueElig and gStatue and gStatue.pos and gDisp and gDisp.pos and Nav.CanAccessPoint(gStatue.pos, bees) then
+            local _, _, hrpG = Nav.GetCharParts()
+            local inLair = hrpG and hrpG.Position.Y > 10000
+            if not inLair then
+                if Nav.TravelTo(gStatue.pos + Vector3.new(0, 4, 0), 16, preemptPriority) then
+                    twait(0.25)
+                    Net.Call1("PlayerActivesCommand", { Name = "Gumdrops" }, 1.0)
+                    local waitUntil = clock() + 4.0
+                    while BSS.IsRunning() and clock() < waitUntil do
+                        local _, _, rCheck = Nav.GetCharParts()
+                        if rCheck and rCheck.Position.Y > 10000 then
+                            inLair = true
+                            break
+                        end
+                        twait(0.25)
+                    end
+                end
+            end
+            if inLair then
+                -- Walk directly across Gummy Lair floor (~24 studs from PortPos to Glue Dispenser platform)
+                Nav.WalkTo(gDisp.pos + Vector3.new(0, 3, 0), 9.0, 5.0, nil, nil, true)
+                local stBeforeG = Cache.GetStats(false)
+                local beforeTsG = (stBeforeG and type(stBeforeG.ToyTimes) == "table" and tonumber(stBeforeG.ToyTimes["Glue Dispenser"])) or 0
+                Net.Call1("ToyEvent", "Glue Dispenser", 1.0)
+                twait(0.45)
+                Cache.MarkDirty("ToyTimes")
+                Cache.MarkDirty("Eggs")
+                local stAfterG = Cache.GetStats(true)
+                local afterTsG = (stAfterG and type(stAfterG.ToyTimes) == "table" and tonumber(stAfterG.ToyTimes["Glue Dispenser"])) or 0
+                if afterTsG > beforeTsG then
+                    Quests.ToyFailStreak["Glue Dispenser"] = 0
+                    Quests.ToyRetryAt["Glue Dispenser"] = clock() + 3600
+                    BSS.Log("INFO", "Claimed Daily Free Glue Dispenser in Gummy Lair!")
+                else
+                    Quests.ToyRetryAt["Glue Dispenser"] = clock() + 1800
+                end
+                -- Clean Gummy Lair exit: use surplus Whirligig if available, else clean respawn at <=5% empty bag!
+                if Cache.GetEggCount("Whirligig") > (tonumber(Config.WhirligigMinReserve) or 3) then
+                    Net.Call1("PlayerActivesCommand", { Name = "Whirligig" }, 1.0)
+                    twait(1.8)
+                end
+                local _, humExit, hrpExit = Nav.GetCharParts()
+                if hrpExit and hrpExit.Position.Y > 10000 and humExit then
+                    humExit.Health = 0
+                    local respUntil = clock() + 6.5
+                    while BSS.IsRunning() and clock() < respUntil do
+                        local _, _, rNew = Nav.GetCharParts()
+                        if rNew and rNew.Position.Y < 1000 then break end
+                        twait(0.30)
+                    end
+                end
+                return true
+            else
+                Quests.ToyRetryAt["Glue Dispenser"] = clock() + 1800
             end
         end
     end
@@ -9486,41 +9568,118 @@ local function PickBestPlanterForField(ownedPlanters, targetField)
     return nil
 end
 
--- Pro 2025/2026 Guaranteed Planter Bonus Drops (100% growth -> free Glue, Swirled Wax & Caustic Wax!):
---  - Candy Planter @ Stump Field (3x -> +10 Glue, 7d CD)
---  - Red Clay Planter @ Pine Tree Forest (1x Swirled Wax + Comforting Nectar, 7d CD)
---  - Plastic Planter @ Rose Field (1x Caustic Wax, 30d CD)
---  - Blue Clay Planter @ Spider Field (1x Swirled Wax + Motivating Nectar, 30d CD)
---  - Plastic Planter @ Coconut Field (1x Swirled Wax, 30d CD, 35+ bees)
+-- Pro 2025/2026 Guaranteed Planter Bonus Drops (100% growth -> ALL 14 verified free Glue, Swirled Wax, Caustic Wax & Loaded Dice drops!):
+--  - Candy Planter @ Stump Field (3 consecutive harvests -> +10 Glue, then 7d CD!)
+--  - Red Clay Planter @ Pine Tree Forest (Swirled Wax + Comforting Nectar, 7d CD!)
+--  - Plastic Planter @ Rose Field (Caustic Wax, 30d CD) / @ Coconut Field (Swirled Wax, 30d CD)
+--  - Candy Planter @ Cactus Field (Swirled Wax, 36d CD) / @ Mountain Top Field (Caustic Wax, 36d CD)
+--  - Red Clay Planter @ Sunflower Field (Swirled Wax, 30d CD) / @ Clover Field (Caustic Wax, 30d CD)
+--  - Blue Clay Planter @ Spider Field (Swirled Wax + Micros, 30d CD) / @ Clover Field (Caustic Wax, 30d CD)
+--  - Tacky Planter @ Pumpkin Patch (Swirled Wax, 30d CD) / @ Bamboo Field (Caustic Wax, 30d CD) / @ Mountain Top (Loaded Dice, 30d CD)
+--  - Pesticide Planter @ Strawberry Field (Swirled Wax, 36d CD)
 local PLANTER_BONUS_COMBOS = {
-    { planter = "Candy Planter",     field = "Stump Field",      bees = 10, cd = 0,       needComf = 14400 },
-    { planter = "Red Clay Planter",  field = "Pine Tree Forest", bees = 15, cd = 604800,  needComf = 0     },
-    { planter = "Plastic Planter",   field = "Rose Field",       bees = 15, cd = 2592000, needComf = 14400 },
-    { planter = "Blue Clay Planter", field = "Spider Field",     bees = 10, cd = 2592000, needComf = 14400 },
-    { planter = "Plastic Planter",   field = "Coconut Field",    bees = 35, cd = 2592000, needComf = 14400 },
+    { planter = "Candy Planter",     field = "Stump Field",        bees = 10, cd = 604800,  repeatCount = 3, needComf = 14400 },
+    { planter = "Red Clay Planter",  field = "Pine Tree Forest",   bees = 15, cd = 604800,  repeatCount = 1, needComf = 0     },
+    { planter = "Plastic Planter",   field = "Rose Field",         bees = 15, cd = 2592000, repeatCount = 1, needComf = 14400 },
+    { planter = "Blue Clay Planter", field = "Spider Field",       bees = 10, cd = 2592000, repeatCount = 1, needComf = 14400 },
+    { planter = "Plastic Planter",   field = "Coconut Field",      bees = 35, cd = 2592000, repeatCount = 1, needComf = 14400 },
+    { planter = "Candy Planter",     field = "Cactus Field",       bees = 15, cd = 3110400, repeatCount = 1, needComf = 14400 },
+    { planter = "Candy Planter",     field = "Mountain Top Field", bees = 25, cd = 3110400, repeatCount = 1, needComf = 14400 },
+    { planter = "Red Clay Planter",  field = "Sunflower Field",    bees = 15, cd = 2592000, repeatCount = 1, needComf = 14400 },
+    { planter = "Red Clay Planter",  field = "Clover Field",       bees = 15, cd = 2592000, repeatCount = 1, needComf = 14400 },
+    { planter = "Blue Clay Planter", field = "Clover Field",       bees = 15, cd = 2592000, repeatCount = 1, needComf = 14400 },
+    { planter = "Tacky Planter",     field = "Pumpkin Patch",      bees = 15, cd = 2592000, repeatCount = 1, needComf = 14400 },
+    { planter = "Tacky Planter",     field = "Bamboo Field",       bees = 15, cd = 2592000, repeatCount = 1, needComf = 14400 },
+    { planter = "Tacky Planter",     field = "Mountain Top Field", bees = 25, cd = 2592000, repeatCount = 1, needComf = 14400 },
+    { planter = "Pesticide Planter", field = "Strawberry Field",   bees = 20, cd = 3110400, repeatCount = 1, needComf = 14400 },
 }
 
-local function IsBonusCombo(planterName, fieldName)
+local function FindBonusCombo(planterName, fieldName)
     for i = 1, #PLANTER_BONUS_COMBOS do
         local c = PLANTER_BONUS_COMBOS[i]
         if c.planter == planterName and c.field == fieldName then
-            return true
+            return c
         end
     end
-    return false
+    return nil
 end
 
-function Quests.PickPlanterBonusDrop(ownedPlanters, activeFields, nectarSecs, bees, lastMap, nowSec)
+local function IsBonusCombo(planterName, fieldName)
+    return FindBonusCombo(planterName, fieldName) ~= nil
+end
+
+local function GetPlanterBonusFilePath()
+    local uid = (BSS.LP and tostring(BSS.LP.UserId)) or "local"
+    return "bss_planter_bonuses_" .. uid .. ".json"
+end
+
+local function LoadPlanterBonusState()
+    if Quests.PlanterBonusLoaded then return end
+    Quests.PlanterBonusLoaded = true
+    local fs = BSS.FS
+    local hs = Svc.HttpService
+    if not fs or not fs.CanRead() or not hs then return end
+    local raw = fs.ReadFile(GetPlanterBonusFilePath())
+    if type(raw) ~= "string" or raw == "" then return end
+    local ok, dec = pcall(hs.JSONDecode, hs, raw)
+    if ok and type(dec) == "table" then
+        if type(dec.lastAt) == "table" then Quests.PlanterBonusLastAt = dec.lastAt end
+        if type(dec.count) == "table" then Quests.PlanterBonusCount = dec.count end
+    end
+end
+
+local function SavePlanterBonusState()
+    local fs = BSS.FS
+    local hs = Svc.HttpService
+    if not fs or not fs.CanWrite() or not hs then return end
+    local ok, enc = pcall(hs.JSONEncode, hs, { lastAt = Quests.PlanterBonusLastAt, count = Quests.PlanterBonusCount })
+    if ok and type(enc) == "string" then
+        fs.WriteFile(GetPlanterBonusFilePath(), enc)
+    end
+end
+
+-- Pure Planter Bonus Harvest Recorder (unit-testable!):
+-- Properly tracks multi-harvest chains (Candy@Stump 3/3 -> +10 Glue -> 7d CD!) so Candy Planter NEVER loops Stump Field forever!
+function Quests.RecordPlanterBonusHarvest(planterName, fieldName, nowSec, lastMap, countMap)
+    local combo = FindBonusCombo(planterName, fieldName)
+    if not combo then return false, 0 end
+    local lm = type(lastMap) == "table" and lastMap or Quests.PlanterBonusLastAt
+    local cm = type(countMap) == "table" and countMap or Quests.PlanterBonusCount
+    local bKey = planterName .. "|" .. fieldName
+    local reqReps = tonumber(combo.repeatCount) or 1
+    local curCnt = (tonumber(cm[bKey]) or 0) + 1
+    if curCnt >= reqReps then
+        cm[bKey] = 0
+        lm[bKey] = tonumber(nowSec) or Cache.GetOsTime()
+        if lm == Quests.PlanterBonusLastAt then
+            SavePlanterBonusState()
+        end
+        return true, 0
+    end
+    cm[bKey] = curCnt
+    if lm == Quests.PlanterBonusLastAt then
+        SavePlanterBonusState()
+    end
+    return false, curCnt
+end
+
+function Quests.PickPlanterBonusDrop(ownedPlanters, activeFields, nectarSecs, bees, lastMap, nowSec, countMap)
     if not Config.PlanterBonusDropMode then return nil, nil end
+    if lastMap == nil then
+        LoadPlanterBonusState()
+    end
     local comf = tonumber(nectarSecs and nectarSecs.Comforting) or 0
     local lm = type(lastMap) == "table" and lastMap or Quests.PlanterBonusLastAt
+    local cm = type(countMap) == "table" and countMap or Quests.PlanterBonusCount
     local nowT = tonumber(nowSec) or Cache.GetOsTime()
     for i = 1, #PLANTER_BONUS_COMBOS do
         local c = PLANTER_BONUS_COMBOS[i]
         if bees >= c.bees and ownedPlanters[c.planter] and not activeFields[c.field] and comf >= c.needComf and Nav.CanAccessField(c.field, bees) then
             local bKey = c.planter .. "|" .. c.field
             local prev = tonumber(lm[bKey]) or 0
-            if c.cd <= 0 or prev <= 0 or (nowT - prev) >= c.cd then
+            local repCnt = tonumber(cm[bKey]) or 0
+            local reqReps = tonumber(c.repeatCount) or 1
+            if (repCnt > 0 and repCnt < reqReps) or c.cd <= 0 or prev <= 0 or (nowT - prev) >= c.cd then
                 return c.planter, c.field
             end
         end
@@ -9871,7 +10030,7 @@ function Quests.TickPlantersAndNectars(preemptPriority)
             if okH then
                 BSS.Stats.PlantersHarvested = BSS.Stats.PlantersHarvested + 1
                 if isBonus and growth >= 1.0 then
-                    Quests.PlanterBonusLastAt[pType .. "|" .. fName] = Cache.GetOsTime()
+                    Quests.RecordPlanterBonusHarvest(pType, fName, Cache.GetOsTime())
                 end
                 Cache.MarkDirty("Modifiers")
                 Cache.MarkDirty()
@@ -13604,25 +13763,26 @@ end
 
 -- 8. Beequip Auto-Equiper (Ranked Blue Priority + highest Potential/level bee!) & Sticker Stacker
 local BLUE_BEEQUIP_PRIORITY = {
-    Pinecone = 100, ["Elf Cap"] = 95, ["Candy Ring"] = 92, ["Lip Balm"] = 90,
+    Pinecone = 100, ["Elf Cap"] = 95, ["Candy Ring"] = 92, ["Lip Balm"] = 90, ["Camphor Lip Balm"] = 90,
     ["Bubble Light"] = 88, ["Festive Wreath"] = 94, ["Reindeer Antlers"] = 93,
-    Snowglobe = 86, Tiara = 85, ["Toy Horn"] = 84, Whistle = 82, Kazoo = 80,
+    Snowglobe = 86, Tiara = 85, ["Snow Tiara"] = 85, ["Toy Horn"] = 84, ["Toy Drum"] = 84, Whistle = 82, Kazoo = 80,
     Icicles = 78, ["Paper Angel"] = 76, Beret = 74, ["Camphor Lotion"] = 72,
     ["Bead Lizard"] = 70, ["Paperclip"] = 60, ["Smiley Sticker"] = 55,
 }
 
--- Pro 2025/2026 Blue Beequip -> Exact Target Bee Pairings (Pinecone->Bear/Frosty/Bumble, Elf Cap->Tabby/Gummy, Lip Balm->Bubble/Tadpole, Antlers->Puppy, Wreath->Festive!)
+-- Pro 2025/2026 Meta-Bee Blue Beequip -> Exact Target Bee Pairings (Pinecone->Bear/Frosty/Bumble, Elf Cap->Tabby/Diamond/Gummy, Lip Balm->Bubble/Tadpole, Candy Ring->Gummy, Toy Drum/Kazoo->Buoyant/Music!)
 local BEEQUIP_HOST_PREFS = {
     Pinecone = { "Bear", "Frosty", "Bumble", "Buoyant" },
-    ["Elf Cap"] = { "Tabby", "Gummy", "Buoyant", "Honey" },
+    ["Elf Cap"] = { "Tabby", "Diamond", "Gummy", "Buoyant", "Honey" },
     ["Lip Balm"] = { "Bubble", "Tadpole", "Buoyant" },
     ["Camphor Lip Balm"] = { "Bubble", "Tadpole", "Buoyant" },
     ["Reindeer Antlers"] = { "Puppy" },
     ["Festive Wreath"] = { "Festive" },
     Tiara = { "Diamond", "Frosty", "Buoyant" },
     ["Snow Tiara"] = { "Diamond", "Frosty", "Buoyant" },
-    ["Candy Ring"] = { "Music", "Tabby", "Gummy", "Buoyant" },
-    Kazoo = { "Music", "Commander", "Shocked", "Bucko" },
+    ["Candy Ring"] = { "Gummy", "Music", "Tabby", "Buoyant" },
+    ["Toy Drum"] = { "Buoyant", "Bucko", "Shocked", "Music" },
+    Kazoo = { "Music", "Buoyant", "Commander", "Shocked", "Bucko" },
     ["Toy Horn"] = { "Music", "Commander", "Bucko" },
     Whistle = { "Music", "Commander", "Looker", "Shocked" },
     Icicles = { "Vicious", "Tadpole", "Buoyant", "Bucko" },
