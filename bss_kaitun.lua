@@ -4294,6 +4294,7 @@ local Nav = BSS.Nav
 local Farm = BSS.Farm
 local clock = os.clock
 local mabs = math.abs
+local mmax = math.max
 local twait = task.wait
 
 local Mobs = {
@@ -4308,6 +4309,7 @@ local Mobs = {
     RetreatCooldownUntil = 0,
     ViciousBackoffUntil = 0,
     SpawnerBackoffUntil = {},
+    SproutBackoffUntil = {},
     TriedPickupKeys = {},
     BossSpawnGraceSec = 4.5,
     LastEventName = "",
@@ -5326,6 +5328,76 @@ local BLUE_SPROUT_FIELDS = {
     ["Blue Flower Field"] = true,
 }
 
+local RED_SPROUT_FIELDS = {
+    ["Rose Field"] = true,
+    ["Strawberry Field"] = true,
+    ["Mushroom Field"] = true,
+    ["Pepper Patch"] = true,
+}
+
+-- Pure live BSS Sprout BillboardGui pollen parser (verified live: "🌸32,693", "🌸2,500,000", "🌸12.5M", "🌸500K"!)
+function Mobs.ParseSproutRemainingPollen(text)
+    if type(text) ~= "string" or text == "" then return nil end
+    local clean = string.gsub(text, ",", "")
+    local numStr, suf = string.match(clean, "(%d+%.?%d*)%s*([KkMmBb]?)")
+    local val = tonumber(numStr)
+    if not val then return nil end
+    if suf == "K" or suf == "k" then
+        val = val * 1000
+    elseif suf == "M" or suf == "m" then
+        val = val * 1000000
+    elseif suf == "B" or suf == "b" then
+        val = val * 1000000000
+    end
+    return math.floor(val + 0.5)
+end
+
+-- Pure live BSS Sprout MeshPart.Color rarity classifier (live BSS names ALL sprouts "Sprout"; Color encodes rarity!)
+function Mobs.ClassifySproutColor(r, g, b)
+    local cr = tonumber(r) or 0
+    local cg = tonumber(g) or 0
+    local cb = tonumber(b) or 0
+    if cr > 1 or cg > 1 or cb > 1 then
+        cr = cr / 255; cg = cg / 255; cb = cb / 255
+    end
+    if cg > (cr + 0.12) and cg > (cb + 0.12) then
+        return 1, false -- Normal Green
+    elseif cr >= 0.92 and cg >= 0.92 and cb >= 0.92 then
+        return 8, false -- Supreme
+    elseif cr >= 0.62 and cg >= 0.62 and cb >= 0.62 and mabs(cr - cg) < 0.12 and mabs(cg - cb) < 0.12 then
+        return 3, false -- Rare Silver (live-verified [180, 190, 186])
+    elseif cr >= 0.78 and cg >= 0.65 and cb <= 0.45 then
+        return 4, false -- Epic Gold
+    elseif cb >= 0.75 and cr <= 0.45 and cg >= 0.45 then
+        return 5, false -- Legendary Cyan/Blue
+    elseif cr >= 0.35 and cb >= 0.65 and cg <= 0.45 then
+        return 4, true -- Moon Purple
+    elseif cr >= 0.75 and cb >= 0.55 and cg <= 0.55 then
+        return 6, false -- Gummy / Festive Pink
+    end
+    return 1, false
+end
+
+-- Pure Sprout Solo-Feasibility Guard (unit-testable!):
+-- Blocks unpoppable giant Red/off-color Sprouts (e.g. 10M-50M Red Sprout on a 27-bee Bubble Wand account!) from locking P2_WorldEvent for hours!
+function Mobs.IsSproutFeasible(fieldName, remPollen, bagCap, bees, focusSpeedrun, isMoon, pri)
+    if remPollen == nil or remPollen <= 0 then return true end
+    local b = tonumber(bees) or 0
+    local cap = mmax(100000, tonumber(bagCap) or 250000)
+    if b >= 35 then return true end
+    if focusSpeedrun ~= false and RED_SPROUT_FIELDS[fieldName] and not isMoon then
+        local redCap = mmax(1200000, cap * 2.5)
+        if remPollen > redCap then
+            return false, "offcolor_too_huge"
+        end
+    end
+    local maxAny = ((tonumber(pri) or 1) >= 5 or isMoon) and mmax(5000000, cap * 8.0) or mmax(3500000, cap * 6.0)
+    if remPollen > maxAny then
+        return false, "giant_sprout_wall"
+    end
+    return true, "ok"
+end
+
 function Mobs.ShouldChaseSprout(fieldName, pri, isMoon, focusSpeedrun, bees, questNeedsSprouts)
     if not fieldName then return false end
     if questNeedsSprouts == true then return true end
@@ -5338,49 +5410,76 @@ function Mobs.ShouldChaseSprout(fieldName, pri, isMoon, focusSpeedrun, bees, que
     return false
 end
 
--- 3. Sprouts & Night Moon Sprouts
+local function ReadSproutRemainingPollen(sproutInst)
+    if not sproutInst then return nil end
+    local gui = sproutInst:FindFirstChild("Gui")
+    local frame = gui and gui:FindFirstChild("Frame")
+    local lbl = frame and frame:FindFirstChild("TextLabel")
+    if lbl and lbl:IsA("TextLabel") then
+        return Mobs.ParseSproutRemainingPollen(lbl.Text)
+    end
+    return nil
+end
+
+-- 3. Sprouts & Night Moon Sprouts (ignores sibling "Spotlight", parses live Gui pollen & MeshPart.Color rarity!)
 function Mobs.FindActiveSprout()
-    if not Config.AutoSprouts then return nil, nil end
+    if not Config.AutoSprouts then return nil, nil, nil end
     local ws = Svc.Workspace
     local sf = ws and ws:FindFirstChild("Sprouts")
-    if not sf then return nil, nil end
+    if not sf then return nil, nil, nil end
     local kids = sf:GetChildren()
     local bestField = nil
     local bestPri = -1
+    local bestRem = nil
     local focusSr = Config.FocusBlueSpeedrun ~= false
     local bees = Cache.GetBeeCount()
+    local bagCap = Cache.GetCapacity()
+    local nowS = clock()
     for i = 1, #kids do
         local s = kids[i]
-        local p = Nav.GetInstPosition(s)
-        if p then
-            local fn = Nav.FindFieldAtPosition(p)
-            if fn and Mobs.IsSafeEventField(fn) then
-                local sName = s.Name
-                local isMoon = string.find(sName, "Moon", 1, true) ~= nil
-                local pri = 1
-                for tag, val in pairs(SPROUT_RARITY_SCORES) do
-                    if string.find(sName, tag, 1, true) ~= nil and val > pri then
-                        pri = val
+        local sName = s.Name
+        -- Live Workspace.Sprouts also contains a sibling "Spotlight" Part — strictly skip non-Sprout helpers!
+        if sName ~= "Spotlight" then
+            local p = Nav.GetInstPosition(s)
+            if p then
+                local fn = Nav.FindFieldAtPosition(p)
+                if fn and Mobs.IsSafeEventField(fn) and nowS >= (Mobs.SproutBackoffUntil[fn] or 0) then
+                    local isMoon = string.find(sName, "Moon", 1, true) ~= nil
+                    local pri = 1
+                    for tag, val in pairs(SPROUT_RARITY_SCORES) do
+                        if string.find(sName, tag, 1, true) ~= nil and val > pri then
+                            pri = val
+                        end
                     end
-                end
-                local qNeedSpr = BSS.Quests and BSS.Quests.QuestNeedsSprouts == true
-                if (not isMoon or Config.AutoMoonSprouts)
-                    and Mobs.ShouldChaseSprout(fn, pri, isMoon, focusSr, bees, qNeedSpr)
-                    and pri > bestPri then
-                    bestPri = pri
-                    bestField = fn
+                    -- Live BSS names all sprouts "Sprout": infer real rarity/Moon from MeshPart.Color!
+                    if pri == 1 and not isMoon and s:IsA("BasePart") and typeof(s.Color) == "Color3" then
+                        local cPri, cMoon = Mobs.ClassifySproutColor(s.Color.R, s.Color.G, s.Color.B)
+                        if cPri > pri then pri = cPri end
+                        if cMoon then isMoon = true end
+                    end
+                    local remPol = ReadSproutRemainingPollen(s)
+                    local qNeedSpr = BSS.Quests and BSS.Quests.QuestNeedsSprouts == true
+                    if (not isMoon or Config.AutoMoonSprouts)
+                        and Mobs.ShouldChaseSprout(fn, pri, isMoon, focusSr, bees, qNeedSpr)
+                        and Mobs.IsSproutFeasible(fn, remPol, bagCap, bees, focusSr, isMoon, pri)
+                        and pri > bestPri then
+                        bestPri = pri
+                        bestField = fn
+                        bestRem = remPol
+                    end
                 end
             end
         end
     end
-    return bestField, bestPri
+    return bestField, bestPri, bestRem
 end
 
 function Mobs.RunSprout(preemptPriority)
-    local fn = Mobs.FindActiveSprout()
+    local fn, _, startRem = Mobs.FindActiveSprout()
     if not fn then return false end
     Mobs.LastEventName = "Sprout(" .. fn .. ")"
-    local deadline = clock() + 45
+    local startedAt = clock()
+    local deadline = startedAt + 45
     while BSS.IsRunning() and clock() < deadline do
         BSS.TouchHeartbeat("P2_Sprout")
         if BSS.HUD and type(BSS.HUD.Tick) == "function" then
@@ -5407,6 +5506,16 @@ function Mobs.RunSprout(preemptPriority)
         twait(0.10)
     end
     Farm.StopFieldAutoClick()
+    -- Live Sprout Progress Watchdog: if still alive after 45s with ETA > 4 minutes (or zero progress), back off 240s so P3_Upkeep & Pine Tree never starve!
+    local stillEnd, _, endRem = Mobs.FindActiveSprout()
+    if stillEnd == fn and type(startRem) == "number" and startRem > 0 and type(endRem) == "number" and endRem > 0 then
+        local elapsed = mmax(10, clock() - startedAt)
+        local delta = startRem - endRem
+        if delta <= 0 or ((endRem / delta) * elapsed) > 240 then
+            Mobs.SproutBackoffUntil[fn] = clock() + 240
+            BSS.LogThrottled("sprout_slow_" .. fn, 120, "INFO", "Sprout in " .. fn .. " slow/stalled (rem=" .. tostring(endRem) .. ") -> 240s backoff")
+        end
+    end
     return true
 end
 
@@ -13690,6 +13799,13 @@ local function PruneOvernightCaches()
             end
         end
     end
+    if Mobs and type(Mobs.SproutBackoffUntil) == "table" then
+        for k, exp in pairs(Mobs.SproutBackoffUntil) do
+            if type(exp) == "number" and now >= exp then
+                Mobs.SproutBackoffUntil[k] = nil
+            end
+        end
+    end
     if Mobs and type(Mobs.VisitedPuffFields) == "table" then
         local cnt = 0
         for _ in pairs(Mobs.VisitedPuffFields) do cnt = cnt + 1 end
@@ -13726,6 +13842,9 @@ function Arbiter.StepOnce()
     -- Global Pop Star Shield: NEVER leave Pine Tree Forest for NPC talk, Toys, Planters, Blender, or Mobs while Pop Star is active!
     local popStarShield = Config.ProtectPopStarOnConvert ~= false and Cache.IsPopStarActive()
     if not popStarShield then
+        -- Zero-travel remote gear buy & auto-equip runs BEFORE P2_WorldEvent so Golden Rake / Porcelain Dipper / Cobalt Bee equip IMMEDIATELY mid-Sprout!
+        Hive.TickAutoEquipBestGear()
+        Hive.TickShopDAG()
         BSS.TouchHeartbeat("P2")
         if RunP2WorldEvents() then return true end
         -- Ensure starter quests are accepted & target field scored before non-urgent mob/pickup loops
