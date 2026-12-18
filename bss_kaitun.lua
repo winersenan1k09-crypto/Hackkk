@@ -1053,19 +1053,39 @@ function Cache.GetStats(force)
         return Cache.Stats
     end
     -- Targeted single-key refresh via csc:Update(key) avoids full-reset u14 lock & UI callback crashes!
+    -- Time-budgeted (<=10s) + TouchHeartbeat around each yielding InvokeServer so 0-1 FPS Android background frames NEVER hang P5 for 66s!
     if (force or Cache.NeedsServerRefresh) and (now - Cache.LastServerRefreshAt) >= 0.8 then
         Cache.NeedsServerRefresh = false
         Cache.LastServerRefreshAt = now
         if type(csc.Update) == "function" then
+            local syncStart = clock()
             local hasAny = false
+            local budgetHit = false
             for k in pairs(Cache.DirtyKeys) do
+                if hasAny and (clock() - syncStart) >= 10.0 then
+                    budgetHit = true
+                    break
+                end
                 Cache.DirtyKeys[k] = nil
                 hasAny = true
+                BSS.TouchHeartbeat("Cache.Sync")
                 BSS.CallAsGame2(csc.Update, csc, k)
+                BSS.TouchHeartbeat("Cache.Sync")
             end
-            if not hasAny and force then
+            if budgetHit then
+                Cache.NeedsServerRefresh = true
+            elseif not hasAny and force then
                 for i = 1, #DEFAULT_REFRESH_KEYS do
+                    if i > 1 and (clock() - syncStart) >= 10.0 then
+                        for ri = i, #DEFAULT_REFRESH_KEYS do
+                            Cache.DirtyKeys[DEFAULT_REFRESH_KEYS[ri]] = true
+                        end
+                        Cache.NeedsServerRefresh = true
+                        break
+                    end
+                    BSS.TouchHeartbeat("Cache.Sync")
                     BSS.CallAsGame2(csc.Update, csc, DEFAULT_REFRESH_KEYS[i])
+                    BSS.TouchHeartbeat("Cache.Sync")
                 end
             end
         end
@@ -3127,6 +3147,7 @@ function Farm.DoConvertCycle(preemptPriority)
     local lastToggleAt = -1e9
     local lastPollen = Cache.GetPollen()
     local lastProgressAt = clock()
+    local noProgTicks = 0
 
     while BSS.IsRunning() and clock() < deadline do
         BSS.TouchHeartbeat("P1_Convert")
@@ -3148,10 +3169,14 @@ function Farm.DoConvertCycle(preemptPriority)
         if curPollen < (lastPollen - 1) or hasBal then
             lastPollen = curPollen
             lastProgressAt = clock()
-        elseif (clock() - lastProgressAt) >= 28 then
-            -- Only break if completely stuck for 28s with zero pollen decrease
-            BSS.LogThrottled("conv_stall", 30, "WARN", "Convert stalled 28s with no pollen change -> re-syncing")
-            break
+            noProgTicks = 0
+        else
+            noProgTicks = noProgTicks + 1
+            if noProgTicks >= 4 and (clock() - lastProgressAt) >= 28 then
+                -- Only break if genuinely stuck across >=4 loop ticks & 28s (never false-abort on a single OS-paused 0-FPS frame!)
+                BSS.LogThrottled("conv_stall", 30, "WARN", "Convert stalled 28s with no pollen change -> re-syncing")
+                break
+            end
         end
 
         -- Keep player standing calmly on own Hive Platform (tight 8-stud radius, never preempted!)
@@ -7413,6 +7438,7 @@ function Quests.TickQuestTalkAndTurnIn(preemptPriority)
     local activeList = type(qState) == "table" and qState.Active or nil
     if type(activeList) == "table" then
         for i = 1, #activeList do
+            BSS.TouchHeartbeat("P5_Quests")
             local entry = activeList[i]
             local qName = type(entry) == "table" and entry.Name or entry
             if type(qName) == "string" and qName ~= "" then
@@ -7507,6 +7533,7 @@ function Quests.TickQuestTalkAndTurnIn(preemptPriority)
     local curPhase = BSS.Stats.Phase
     local hasTideAcc = Cache.HasItem("Collector", "Tide Popper")
     for i = 1, #QUEST_NPCS do
+        BSS.TouchHeartbeat("P5_Quests")
         local spec = QUEST_NPCS[i]
         if bees >= spec.gate then
             local doneCnt = 0
@@ -7845,10 +7872,25 @@ function Quests.ExtractPlanterQuestField(tag, displayAsFrom)
     return false, nil
 end
 
+-- Pure Blue-Boost Red-Quest Dampener (unit-testable!):
+-- During an active 15-minute Pine Tree / Bamboo Blue Field Boost in End-Blue Speedrun, dampen <85% off-color Red field/fruit
+-- quest weights (0.45x) so we milk the 2x-4x Blue Boost first, while still allowing >=85% almost-done Red finishers!
+function Quests.ComputeBlueBoostRedDampener(isRed, hasBlueBoostActive, speedrun, taskPct)
+    if isRed ~= true or hasBlueBoostActive ~= true or speedrun == false then
+        return 1.0
+    end
+    if (tonumber(taskPct) or 0) >= 0.85 then
+        return 1.0
+    end
+    return 0.45
+end
+
 local function ApplyTaskToScores(taskDef, prog, weight, scores, bees, progRow, suppressSideHints, bagCap, unfinishedCount, hasBlueBoostActive, totalTasks, questBlockedRed)
     if type(taskDef) ~= "table" then return end
     if type(prog) == "number" and prog >= 1 then return end
     local tType = tostring(taskDef.Type or "")
+    local srNow = Config.FocusBlueSpeedrun ~= false
+    local taskPct = type(prog) == "number" and prog or ((type(progRow) == "table" and tonumber(progRow[1])) or 0)
 
     -- Specific Field Pollen / Goo / Bubbles / Tokens (ETA & Quick-Finish aware!)
     if type(taskDef.Zone) == "string" and scores[taskDef.Zone] ~= nil then
@@ -7856,8 +7898,9 @@ local function ApplyTaskToScores(taskDef, prog, weight, scores, bees, progRow, s
         local isRed = fDef ~= nil and fDef.color == "Red"
         local isBlue = fDef ~= nil and fDef.color == "Blue"
         local urg = Quests.ComputeTaskUrgency(progRow, bagCap, unfinishedCount, isRed, hasBlueBoostActive, totalTasks)
-        local redDamp = (isRed and questBlockedRed and Config.FocusBlueSpeedrun ~= false) and 0.45 or 1.0
-        local blueSyn = (isBlue and Config.FocusBlueSpeedrun ~= false) and 45 or 0
+        local redDamp = (isRed and questBlockedRed and srNow) and 0.45 or 1.0
+        redDamp = redDamp * Quests.ComputeBlueBoostRedDampener(isRed, hasBlueBoostActive, srNow, taskPct)
+        local blueSyn = (isBlue and srNow) and 45 or 0
         scores[taskDef.Zone] = scores[taskDef.Zone] + (180 * weight * urg * redDamp) + blueSyn
         if not suppressSideHints and string.find(tType, "Goo", 1, true) then
             Quests.QuestNeedsGooField = taskDef.Zone
@@ -7870,7 +7913,8 @@ local function ApplyTaskToScores(taskDef, prog, weight, scores, bees, progRow, s
         local wantCol = taskDef.Color
         local isRed = wantCol == "Red"
         local urg = Quests.ComputeTaskUrgency(progRow, bagCap, unfinishedCount, isRed, hasBlueBoostActive, totalTasks)
-        local redDamp = (isRed and questBlockedRed and Config.FocusBlueSpeedrun ~= false) and 0.45 or 1.0
+        local redDamp = (isRed and questBlockedRed and srNow) and 0.45 or 1.0
+        redDamp = redDamp * Quests.ComputeBlueBoostRedDampener(isRed, hasBlueBoostActive, srNow, taskPct)
         for fn, sc in pairs(scores) do
             local fDef = Cache.Fields[fn]
             if fDef and (fDef.color == wantCol or fDef.color == "Mixed") then
@@ -7947,7 +7991,9 @@ local function ApplyTaskToScores(taskDef, prog, weight, scores, bees, progRow, s
             for fi = 1, #fList do
                 local fn = fList[fi]
                 if scores[fn] ~= nil then
-                    scores[fn] = scores[fn] + (fi == 1 and 165 or 125) * weight
+                    local fDefT = Cache.Fields[fn]
+                    local dampT = Quests.ComputeBlueBoostRedDampener(fDefT ~= nil and fDefT.color == "Red", hasBlueBoostActive, srNow, taskPct)
+                    scores[fn] = scores[fn] + (fi == 1 and 165 or 125) * weight * dampT
                 end
             end
             return
@@ -8253,8 +8299,8 @@ function Quests.ScoreBestField(overrideBees)
     for fn, cnt in pairs(overlapCount) do
         if cnt >= 2 and scores[fn] then
             local fDefOv = Cache.Fields[fn]
-            -- During an active Blue Field Boost (Pine Tree / Bamboo), dampen off-color Red multi-quest overlap so we milk the 15m 2x/3x Blue Boost first!
-            local ovPer = (hasBlueBoostActive and Config.FocusBlueSpeedrun ~= false and fDefOv and fDefOv.color == "Red") and 140 or 420
+            -- During an active Blue Field Boost (Pine Tree / Bamboo), suppress off-color Red multi-quest overlap so we milk the 15m 2x/3x Blue Boost first!
+            local ovPer = (hasBlueBoostActive and Config.FocusBlueSpeedrun ~= false and fDefOv and fDefOv.color == "Red") and 0 or 420
             scores[fn] = scores[fn] + (cnt - 1) * ovPer
         end
     end
@@ -13573,6 +13619,7 @@ local Arbiter = {
     SupervisorBurstCount = 0,
     SupervisorBurstWindowAt = clock(),
     LastSupervisorCheckAt = clock(),
+    LastSupervisorBeatAt = clock(),
     LastFieldScoreAt = -1e9,
     FieldLockedUntil = 0,
     LastConfigPollAt = -1e9,
@@ -14198,8 +14245,18 @@ local function MainLoopRunner()
     end
 end
 
+-- Pure OS-Suspend-Aware Thread Hang Detector (unit-testable!):
+-- On Android multi-window background throttling (0 FPS), the OS suspends BOTH MainLoopRunner AND RunService.Heartbeat together.
+-- Subtracting the current Heartbeat frame gap prevents false kills on wake while still catching genuine script freezes immediately!
+function Arbiter.IsTrueThreadHang(staleSec, lastFrameGap, thresholdSec)
+    local stale = tonumber(staleSec) or 0
+    local gap = math.max(0, tonumber(lastFrameGap) or 0)
+    local thr = tonumber(thresholdSec) or 65
+    return (stale - gap) >= thr
+end
+
 -- External Heartbeat Supervisor: bounded exponential backoff + burst cap prevents restart storms!
-function Arbiter.SupervisorCheck(nowOverride, skipSpawn)
+function Arbiter.SupervisorCheck(nowOverride, skipSpawn, frameGapOverride)
     if not BSS.IsAlive() or not Arbiter.Started then return false, "inactive" end
     local now = tonumber(nowOverride) or clock()
     if now < (tonumber(Arbiter.SupervisorCooldownUntil) or 0) then
@@ -14208,7 +14265,7 @@ function Arbiter.SupervisorCheck(nowOverride, skipSpawn)
     local th = Arbiter.MainThread
     local dead = (th ~= nil and coroutine.status(th) == "dead")
     local staleSec = now - (tonumber(BSS.LastHeartbeatAt) or now)
-    local hung = (th ~= nil and BSS.IsRunning() and staleSec >= 65)
+    local hung = (th ~= nil and BSS.IsRunning() and Arbiter.IsTrueThreadHang(staleSec, frameGapOverride or 0, 65))
     if not dead and not hung then
         return false, "healthy"
     end
@@ -14247,9 +14304,11 @@ end
 local function OnSupervisorHeartbeat()
     if not BSS.IsAlive() then return end
     local now = clock()
+    local frameGap = now - (tonumber(Arbiter.LastSupervisorBeatAt) or now)
+    Arbiter.LastSupervisorBeatAt = now
     if (now - Arbiter.LastSupervisorCheckAt) < 2.0 then return end
     Arbiter.LastSupervisorCheckAt = now
-    Arbiter.SupervisorCheck(now, false)
+    Arbiter.SupervisorCheck(now, false, frameGap)
 end
 
 function Arbiter.Start()
