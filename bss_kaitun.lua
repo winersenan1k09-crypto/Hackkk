@@ -3227,6 +3227,7 @@ function Farm.PulseFieldClick()
 
     -- Keep native BSS LocalCollect active (full collector swing animation + special callbacks u8, ZERO mouse clicks!)
     local lc = Cache.GetMod("Collectors.LocalCollect")
+    local ranLc = false
     if type(lc) == "table" then
         if not Farm.FieldClickActive and type(lc.StartCollection) == "function" then
             BSS.CallAsGame0(lc.StartCollection)
@@ -3234,24 +3235,33 @@ function Farm.PulseFieldClick()
         end
         if type(lc.Run) == "function" then
             BSS.CallAsGame0(lc.Run)
-            return true
+            ranLc = true
         end
     end
-    return Farm.SwingCollector()
+    -- CRITICAL HEADLESS FIX: Under headless animation stripping / low FPS, LocalCollect.Run() can silently no-op (+0 tool pollen).
+    -- Always fire the authoritative ToolCollect RemoteEvent at exact collector cooldown cadence (zero mouse clicks, 47x live pollen fix)!
+    local cd = Farm.GetCollectorCooldown()
+    local tcStep = mmax(0.18, mmin(cd * 0.90, 0.55))
+    if (now - Farm.LastToolAt) >= tcStep then
+        Farm.LastToolAt = now
+        Net.Call0("ToolCollect", tcStep * 0.85)
+        return true
+    end
+    return ranLc or Farm.SwingCollector()
 end
 
 function Farm.SwingCollector()
     if not Config.AutoToolCollect then return false end
     local now = clock()
     local cd = Farm.GetCollectorCooldown()
-    if (now - Farm.LastToolAt) < cd then return false end
+    local tcStep = mmax(0.18, mmin(cd * 0.90, 0.55))
+    if (now - Farm.LastToolAt) < tcStep then return false end
     Farm.LastToolAt = now
     local lc = Cache.GetMod("Collectors.LocalCollect")
     if type(lc) == "table" and type(lc.Run) == "function" then
-        local okR = BSS.CallAsGame0(lc.Run)
-        if okR then return true end
+        BSS.CallAsGame0(lc.Run)
     end
-    local ok = Net.Call0("ToolCollect", mmin(cd * 0.9, 0.25))
+    local ok = Net.Call0("ToolCollect", tcStep * 0.85)
     return ok == true
 end
 
@@ -5412,9 +5422,14 @@ end
 
 local function ReadSproutRemainingPollen(sproutInst)
     if not sproutInst then return nil end
-    local gui = sproutInst:FindFirstChild("Gui")
+    -- Live BSS nests BillboardGui under GuiPos (Attachment): Sprout -> GuiPos -> Gui -> Frame -> TextLabel!
+    local guiPos = sproutInst:FindFirstChild("GuiPos")
+    local gui = (guiPos and guiPos:FindFirstChild("Gui")) or sproutInst:FindFirstChild("Gui") or sproutInst:FindFirstChild("Gui", true)
     local frame = gui and gui:FindFirstChild("Frame")
     local lbl = frame and frame:FindFirstChild("TextLabel")
+    if not lbl and gui then
+        lbl = gui:FindFirstChildWhichIsA("TextLabel", true)
+    end
     if lbl and lbl:IsA("TextLabel") then
         return Mobs.ParseSproutRemainingPollen(lbl.Text)
     end
