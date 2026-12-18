@@ -5594,6 +5594,17 @@ function Mobs.IsCommandoReady(bees, maxLv, minLv, kills, speedrun, avgLv, viciou
     return (k < 3 and mx >= (reqLv - 1)) or (b >= 22 and effLv >= (reqLv - 1) and mx >= (reqLv + 1))
 end
 
+-- Pure Ant Challenge overhead hover position (unit-testable!):
+-- Orbits cleanly inside Ant Field (radius 18) at antCenter.Y + 10.0 (fieldY + 13.5: clears Lawn Mowers & Ants 100%, stays inside Ant Field vertical bounds!)
+function Mobs.ComputeAntChallengeHoverPos(antCenter, angle)
+    local ang = tonumber(angle) or 0
+    return Vector3.new(
+        antCenter.X + math.cos(ang) * 18,
+        antCenter.Y + 10.0,
+        antCenter.Z + math.sin(ang) * 18
+    )
+end
+
 -- 6. Boss Runners (King Beetle, Tunnel Bear, Coconut Crab, Commando Chick, Ant Challenge)
 function Mobs.RunBossIfReady(preemptPriority, forceAntChallenge)
     if not Config.AutoBosses then return false end
@@ -5935,7 +5946,7 @@ function Mobs.RunBossIfReady(preemptPriority, forceAntChallenge)
     local hasAntAm = antAm ~= nil
     local hasSupremeAnt = type(antAm) == "table" and tostring(antAm.Type or "") == "Supreme Ant Amulet"
     local antWanted = forceAntChallenge or (Config.FocusBlueSpeedrun == false) or (not hasAntAm) or (bees >= 30 and not hasSupremeAnt)
-    if Config.AutoAntChallenge and bees >= 20 and antWanted and (forceAntChallenge or (clock() - Mobs.LastAntRunAt) > 3600) then
+    if Config.AutoAntChallenge and bees >= 20 and antWanted and ((forceAntChallenge and (clock() - Mobs.LastAntRunAt) >= 35) or (clock() - Mobs.LastAntRunAt) > 3600) then
         if Cache.GetEggCount("AntPass") > 0 then
             local toy = Cache.Toys["Ant Challenge"]
             if toy and toy.pos then
@@ -5953,80 +5964,97 @@ function Mobs.RunBossIfReady(preemptPriority, forceAntChallenge)
                     local monF = wsA and wsA:FindFirstChild("Monsters")
                     local deadline = clock() + 140
                     local ang = 0
+                    local antLastStepAt = clock()
                     Farm.StartFieldAutoClick()
                     while BSS.IsRunning() and clock() < deadline do
                         BSS.TouchHeartbeat("P4_AntChallenge")
+                        if BSS.HUD and type(BSS.HUD.Tick) == "function" then BSS.HUD.Tick() end
                         local _, humA, hrp = Nav.GetCharParts()
                         if not humA or not hrp or (hrp.Position - antCenter).Magnitude > 110 then
                             break
                         end
-                        local curP = hrp.Position
-                        local moved = false
-                        -- 1. Pro Ant Challenge: evade moving Lawn Mowers & close Ants (< 15 studs) with Speed 42 + Jump!
-                        local dangerPos = nil
-                        if obsFolder then
-                            local oKids = obsFolder:GetChildren()
-                            for oi = 1, #oKids do
-                                local ob = oKids[oi]
-                                local op = ob:IsA("BasePart") and ob or ob:FindFirstChildWhichIsA("BasePart")
-                                if op and (op.Position - curP).Magnitude < 16 then
-                                    dangerPos = op.Position
-                                    break
+                        if useHover and type(Nav.HoverStep) == "function" then
+                            local nowA = clock()
+                            local dtA = nowA - antLastStepAt
+                            antLastStepAt = nowA
+                            ang = ang + 0.14
+                            local hAnt = Mobs.ComputeAntChallengeHoverPos(antCenter, ang)
+                            Nav.HoverStep(hAnt, dtA, 115)
+                            Farm.PulseFieldClick()
+                            twait(0.06)
+                        else
+                            local curP = hrp.Position
+                            local moved = false
+                            -- 1. Pro Ant Challenge: evade moving Lawn Mowers & close Ants (< 15 studs) with Speed 42 + Jump!
+                            local dangerPos = nil
+                            if obsFolder then
+                                local oKids = obsFolder:GetChildren()
+                                for oi = 1, #oKids do
+                                    local ob = oKids[oi]
+                                    local op = ob:IsA("BasePart") and ob or ob:FindFirstChildWhichIsA("BasePart")
+                                    if op and (op.Position - curP).Magnitude < 16 then
+                                        dangerPos = op.Position
+                                        break
+                                    end
                                 end
                             end
-                        end
-                        if not dangerPos and monF then
-                            local mKids = monF:GetChildren()
-                            for mi = 1, #mKids do
-                                local m = mKids[mi]
-                                local mr = m:FindFirstChild("HumanoidRootPart") or m:FindFirstChildWhichIsA("BasePart")
-                                local mh = m:FindFirstChildOfClass("Humanoid")
-                                if mr and (not mh or mh.Health > 0) and (mr.Position - curP).Magnitude < 13 then
-                                    dangerPos = mr.Position
-                                    break
+                            if not dangerPos and monF then
+                                local mKids = monF:GetChildren()
+                                for mi = 1, #mKids do
+                                    local m = mKids[mi]
+                                    local mr = m:FindFirstChild("HumanoidRootPart") or m:FindFirstChildWhichIsA("BasePart")
+                                    local mh = m:FindFirstChildOfClass("Humanoid")
+                                    if mr and (not mh or mh.Health > 0) and (mr.Position - curP).Magnitude < 13 then
+                                        dangerPos = mr.Position
+                                        break
+                                    end
                                 end
                             end
-                        end
-                        if dangerPos then
-                            local off = curP - dangerPos
-                            local dm = math.sqrt(off.X * off.X + off.Z * off.Z)
-                            local ux = dm > 0.1 and (off.X / dm) or 1
-                            local uz = dm > 0.1 and (off.Z / dm) or 0
-                            local tx = curP.X + ux * 22
-                            local tz = curP.Z + uz * 22
-                            local dxC, dzC = tx - antCenter.X, tz - antCenter.Z
-                            local distC = math.sqrt(dxC * dxC + dzC * dzC)
-                            if distC > 34 and distC > 0.1 then
-                                tx = antCenter.X + (dxC / distC) * 30
-                                tz = antCenter.Z + (dzC / distC) * 30
-                            end
-                            Nav.EnsureUpright()
-                            Nav.ApplySafeWalkSpeed()
-                            humA.Jump = true
-                            humA:MoveTo(Vector3.new(tx, antCenter.Y, tz))
-                            moved = true
-                        elseif colF then
-                            -- 2. Grab combat/ability tokens (Rage/Focus/Melody/Token Link) dropped inside Ant Field!
-                            local cKids = colF:GetChildren()
-                            for ci = 1, #cKids do
-                                local cp = cKids[ci]
-                                if cp:IsA("BasePart") and cp.Transparency <= 0.65 and (cp.Position - antCenter).Magnitude <= 36 then
-                                    Nav.EnsureUpright()
-                                    Nav.ApplySafeWalkSpeed()
-                                    humA:MoveTo(cp.Position)
-                                    moved = true
-                                    break
+                            if dangerPos then
+                                local off = curP - dangerPos
+                                local dm = math.sqrt(off.X * off.X + off.Z * off.Z)
+                                local ux = dm > 0.1 and (off.X / dm) or 1
+                                local uz = dm > 0.1 and (off.Z / dm) or 0
+                                local tx = curP.X + ux * 22
+                                local tz = curP.Z + uz * 22
+                                local dxC, dzC = tx - antCenter.X, tz - antCenter.Z
+                                local distC = math.sqrt(dxC * dxC + dzC * dzC)
+                                if distC > 34 and distC > 0.1 then
+                                    tx = antCenter.X + (dxC / distC) * 30
+                                    tz = antCenter.Z + (dzC / distC) * 30
+                                end
+                                Nav.EnsureUpright()
+                                Nav.ApplySafeWalkSpeed()
+                                humA.Jump = true
+                                humA:MoveTo(Vector3.new(tx, antCenter.Y, tz))
+                                moved = true
+                            elseif colF then
+                                -- 2. Grab combat/ability tokens (Rage/Focus/Melody/Token Link) dropped inside Ant Field!
+                                local cKids = colF:GetChildren()
+                                for ci = 1, #cKids do
+                                    local cp = cKids[ci]
+                                    if cp:IsA("BasePart") and cp.Transparency <= 0.65 and (cp.Position - antCenter).Magnitude <= 36 then
+                                        Nav.EnsureUpright()
+                                        Nav.ApplySafeWalkSpeed()
+                                        humA:MoveTo(cp.Position)
+                                        moved = true
+                                        break
+                                    end
                                 end
                             end
+                            if not moved then
+                                ang = ang + 0.45
+                                Nav.KiteStep(antCenter, 22, ang, true, true)
+                            end
+                            Farm.PulseFieldClick()
+                            twait(0.14)
                         end
-                        if not moved then
-                            ang = ang + 0.45
-                            Nav.KiteStep(antCenter, 22, ang, true, true)
-                        end
-                        Farm.PulseFieldClick()
-                        twait(0.14)
                     end
+                    Nav.ReleaseHover()
                     Farm.StopFieldAutoClick()
+                    Cache.MarkDirty("Quests")
+                    Cache.MarkDirty("Eggs")
+                    Cache.MarkDirty("Amulets")
                     return true
                 end
             end
@@ -6563,6 +6591,7 @@ local Quests = {
     QuestNeedsWildWindy = false,
     QuestNeededTokenTags = {},
     QuestNeedsPlanterTokens = false,
+    QuestNeedsPlanterFullHarvest = false,
     QuestNeedsPlanterFields = {},
     LastQuestActiveItemAt = -1e9,
     QuestMonsterSet = {},
@@ -7091,6 +7120,7 @@ local function ResetQuestHints()
     Quests.QuestNeedsWildWindy = false
     table.clear(Quests.QuestNeededTokenTags)
     Quests.QuestNeedsPlanterTokens = false
+    Quests.QuestNeedsPlanterFullHarvest = false
     table.clear(Quests.QuestNeedsPlanterFields)
     Quests.QuestFocusName = ""
     Quests.QuestFocusPct = 0
@@ -7186,6 +7216,8 @@ function Quests.ComputeTaskUrgency(progRow, bagCapacity, unfinishedCount, isRedF
         local bags = rem / cap
         if bags <= 1.25 then
             mult = mult * 1.55
+        elseif bags <= 2.20 then
+            mult = mult * 1.28
         elseif isRedField and hasBlueBoostActive and bags > 3.0 then
             mult = mult * 0.65
         end
@@ -7354,12 +7386,14 @@ local function ApplyTaskToScores(taskDef, prog, weight, scores, bees, progRow, s
             end
             return
         end
-        -- Generic ability/honey/boost tokens -> favor high-pollen accessible fields
+        -- Generic bee-ability/boost/honey tokens spawn in ANY field!
+        -- Apply ONLY a light +18 tie-breaker so they NEVER override or fake-overlap a real field-specific story quest
+        -- (e.g. Science Bear "Blue Boost" double-dips inside Black Bear "Pumpkin Patch" instead of forcing Pine Tree alone!)
         local highTok = { "Pine Tree Forest", "Mountain Top Field", "Pumpkin Patch", "Bamboo Field", "Blue Flower Field" }
         for fi = 1, #highTok do
             local fn = highTok[fi]
             if scores[fn] ~= nil then
-                scores[fn] = scores[fn] + 55 * weight
+                scores[fn] = scores[fn] + 18
                 break
             end
         end
@@ -7399,7 +7433,8 @@ local function ApplyTaskToScores(taskDef, prog, weight, scores, bees, progRow, s
                 end
             end
         elseif taskDef.Item == "SoftWax" or taskDef.Item == "HardWax" or taskDef.Item == "Neonberry" then
-            Quests.QuestNeedsPlanterTokens = true
+            -- Wax & Neonberry drop primarily from 100% full-grown planters (NEVER early-burn Paper Planter at 25%!)
+            Quests.QuestNeedsPlanterFullHarvest = true
         end
     elseif tType == "Earn Badges" then
         local bField = type(taskDef.Set) == "string" and BADGE_SET_TO_FIELD[taskDef.Set] or nil
@@ -7471,6 +7506,7 @@ local function ApplyTaskToScores(taskDef, prog, weight, scores, bees, progRow, s
         if bees >= 20 then Quests.QuestNeedsAntChallenge = true end
     elseif string.find(tType, "Puffshroom", 1, true) then
         Quests.QuestNeedsPuffshrooms = true
+        Quests.QuestNeedsPlanterFullHarvest = true
     elseif string.find(tType, "Jelly", 1, true) or string.find(tType, "Share", 1, true) then
         Quests.QuestNeedsShareBeans = true
     elseif string.find(tType, "Beequip", 1, true) then
@@ -7550,6 +7586,7 @@ function Quests.ScoreBestField(overrideBees)
     local qm = Cache.GetMod("Quests")
     local st = Cache.GetStats(false)
     local activeCnt = 0
+    local actionableCnt = 0
     local overlapCount = {}
     local beforeSnap = {}
     local isMock = type(qm) == "table" and qm._isMock == true
@@ -7603,6 +7640,7 @@ function Quests.ScoreBestField(overrideBees)
                         unfinishedCount = nTasks
                     end
                     if weight > 0 then
+                        actionableCnt = actionableCnt + 1
                         local fScore = weight * (1.0 + avgPct)
                         if not suppressHints and unfinishedCount > 0 and fScore > bestFocusScore then
                             bestFocusScore = fScore
@@ -7617,7 +7655,8 @@ function Quests.ScoreBestField(overrideBees)
                         end
                         if not skipOverlap then
                             for fn, sc in pairs(scores) do
-                                if sc > (beforeSnap[fn] or 0) then
+                                -- Ignore light +18 generic any-field token tie-breaker so only genuine field/color tasks count as overlap!
+                                if (sc - (beforeSnap[fn] or 0)) >= 30 then
                                     overlapCount[fn] = (overlapCount[fn] or 0) + 1
                                 end
                             end
@@ -7632,7 +7671,7 @@ function Quests.ScoreBestField(overrideBees)
             scores[fn] = scores[fn] + (cnt - 1) * 420
         end
     end
-    Quests.ActiveQuestCount = activeCnt
+    Quests.ActiveQuestCount = actionableCnt
 
     -- Midgame Raw-Fruit Deficit Bias: if an immediate unowned gear item (e.g. Mondo Belt Bag 150 SunflowerSeed / Beekeeper's Boots 5 Oil)
     -- is missing a raw fruit or fruit-backed craftable, add a modest +115 gather bias to its native field!
@@ -8452,8 +8491,18 @@ function Quests.SelectNextPlanterPlacement(ownedPlanters, activeFields, nectarSe
         end
     end
 
-    -- 1. Pick highest priority Nectar needed (Quest Nectar > lowest of 4 Blue Nectars)
+    -- 1. Pick highest priority Nectar needed (Quest Nectar for slot #1; once >=1 planter is already growing questNectar,
+    --    route slots #2/#3 to the lowest Blue Nectar so Comforting [+50% Blue Pollen + 2x Convert Rate] stays active simultaneously!)
     local wantNectar = questNectar
+    if wantNectar and NECTAR_FIELDS[wantNectar] and type(activeFields) == "table" then
+        local qNecFields = NECTAR_FIELDS[wantNectar]
+        for qni = 1, #qNecFields do
+            if activeFields[qNecFields[qni]] then
+                wantNectar = nil
+                break
+            end
+        end
+    end
     if not wantNectar or not NECTAR_FIELDS[wantNectar] then
         local lowestSec = 1e9
         wantNectar = "Comforting"
@@ -8517,20 +8566,29 @@ function Quests.SelectNextPlanterPlacement(ownedPlanters, activeFields, nectarSe
     return nil, nil, false
 end
 
-function Quests.ShouldHarvestPlanter(growthPct, isSmoking, isBonusSlot, minBlueNectarSec, isFastPlanter, isQuestPlanterField, hasPendingQuestPlanterField)
+function Quests.ShouldHarvestPlanter(growthPct, isSmoking, isBonusSlot, minBlueNectarSec, isFastPlanter, isQuestPlanterField, hasPendingQuestPlanterField, needsFullHarvest, planterName)
     if isSmoking and Quests.QuestNeedsPuffshrooms then return true end
     if growthPct >= 1.0 then return true end
-    -- Fast finish for Dapper Bear "Collect Tokens from Planters" (in required quest field at >=25%, or rotate non-quest Paper Planter at >=20%!)
+    local fullOnly = (needsFullHarvest == true)
+    -- Fast finish ONLY for literal Dapper Bear "Collect Tokens from Planters" (DBQuest1/2) — NEVER burn Paper Planter at 25% when quest needs SoftWax/Puffshrooms!
     if not isBonusSlot and isFastPlanter == true then
-        if Quests.QuestNeedsPlanterTokens and (isQuestPlanterField == true or not hasPendingQuestPlanterField) and growthPct >= 0.25 then
+        if Quests.QuestNeedsPlanterTokens and not fullOnly and (isQuestPlanterField == true or not hasPendingQuestPlanterField) and growthPct >= 0.25 then
             return true
         end
         if hasPendingQuestPlanterField == true and isQuestPlanterField ~= true and growthPct >= 0.20 then
             return true
         end
+        -- Consumable Paper Planter (1h growth): NEVER destroy at 45% for partial Nectar! Always wait for 100% full yield.
+        return false
+    end
+    -- When a quest needs Puffshrooms or Wax/Neonberry, wait for 100% full growth (or Smoking) on ALL planters!
+    if fullOnly then
+        return false
     end
     local partialThr = tonumber(Config.PlanterPartialHarvestNectarSec) or 21600
-    if not isBonusSlot and minBlueNectarSec < partialThr and growthPct >= 0.45 then
+    -- Short 2h Plastic Planter drops Soft Wax / Magic Beans / Puffshrooms at full growth -> only partial-harvest >= 85% if starving!
+    local minPartial = (planterName == "Plastic Planter") and 0.85 or 0.45
+    if not isBonusSlot and minBlueNectarSec < partialThr and growthPct >= minPartial then
         return true
     end
     return false
@@ -8658,7 +8716,7 @@ function Quests.TickPlantersAndNectars(preemptPriority)
         end
 
         local isQPlanterField = (fName ~= "" and qPlanterFields[fName] == true)
-        if Quests.ShouldHarvestPlanter(growth, smoking, isBonus, minNectar, pType == "Paper Planter", isQPlanterField, hasPendingQField) then
+        if Quests.ShouldHarvestPlanter(growth, smoking, isBonus, minNectar, pType == "Paper Planter", isQPlanterField, hasPendingQField, Quests.QuestNeedsPlanterFullHarvest or Quests.QuestNeedsPuffshrooms, pType) then
             local lootPos = (typeof(v.Pos) == "Vector3" and v.Pos) or (fName ~= "" and Nav.GetFieldCenter(fName)) or nil
             if typeof(v.Pos) == "Vector3" and Nav.CanAccessPoint(v.Pos, bees) then
                 Nav.TravelTo(v.Pos + Vector3.new(0, 3, 0), 16, preemptPriority)
