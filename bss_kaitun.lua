@@ -1968,6 +1968,7 @@ local msin = math.sin
 local mmax = math.max
 local mmin = math.min
 local mabs = math.abs
+local msqrt = math.sqrt
 local twait = task.wait
 
 local Nav = {
@@ -2306,6 +2307,34 @@ function Nav.ComputeTravelCruiseY(curY, targetY, dist, targetX, targetZ, clearY)
     return topY
 end
 
+-- Pure low-FPS in-field walk assist (unit-testable!):
+-- At >= 8 FPS (frameDt < 0.125): returns nil (100% pure native Humanoid:MoveTo).
+-- At 2..7 FPS on multi-window Android cloud phones where Roblox physics throttles MoveTo to ~3-5 studs/s:
+-- steps smoothly across flat flower fields at safe WalkSpeed (<=52 studs/s, capped at <=18 studs/frame, well under 34-stud anti-cheat ceiling)!
+function Nav.ComputeLowFpsWalkStep(curPos, destPos, frameDt, walkSpeed, fieldY)
+    local dt = tonumber(frameDt) or 0
+    if dt < 0.125 then
+        return nil, false
+    end
+    local dx = destPos.X - curPos.X
+    local dz = destPos.Z - curPos.Z
+    local hDist = msqrt(dx * dx + dz * dz)
+    if hDist < 0.25 then
+        return nil, true
+    end
+    local spd = mmin(52.0, mmax(28.0, tonumber(walkSpeed) or 36.0))
+    local step = mmin(18.0, spd * mmin(0.45, dt))
+    local safeY = curPos.Y
+    if type(fieldY) == "number" then
+        safeY = mmax(fieldY + 2.2, mmin(fieldY + 5.2, curPos.Y))
+    end
+    if hDist <= step then
+        return Vector3.new(destPos.X, safeY, destPos.Z), true
+    end
+    local scale = step / hDist
+    return Vector3.new(curPos.X + dx * scale, safeY, curPos.Z + dz * scale), false
+end
+
 function Nav.WalkTo(targetPos, maxSec, arriveDist, preemptPriority, clampField, ignoreThreat, targetInst)
     if typeof(targetPos) ~= "Vector3" then return "invalid" end
     local dest = clampField and Nav.ClampToField(targetPos, clampField, 2) or targetPos
@@ -2331,6 +2360,11 @@ function Nav.WalkTo(targetPos, maxSec, arriveDist, preemptPriority, clampField, 
     local lastCheckAt = lastStepAt
     local stuckSince = 0
     local nextMoveAt = lastCheckAt + 0.24
+    local fieldCenterY = nil
+    if clampField ~= nil then
+        local fcW = Nav.GetFieldCenter(clampField)
+        if fcW then fieldCenterY = fcW.Y - 3.0 end
+    end
 
     while BSS.IsRunning() do
         local now = clock()
@@ -2370,7 +2404,20 @@ function Nav.WalkTo(targetPos, maxSec, arriveDist, preemptPriority, clampField, 
         local cur = r2.Position
         local frameDt = now - lastStepAt
         lastStepAt = now
-        local effReach = (frameDt >= 0.14) and mmax(reach, 5.8) or reach
+        -- Low-FPS Android cloud-phone assist (<8 FPS, flat open field only): prevents 3 studs/s MoveTo crawl while staying Anchored=false for Touched pickups!
+        local didLowFpsAssist = false
+        if clampField ~= nil and not Nav.ActiveHover and frameDt >= 0.125 then
+            local assistPos = Nav.ComputeLowFpsWalkStep(cur, dest, frameDt, h2.WalkSpeed, fieldCenterY)
+            if assistPos then
+                assistPos = Nav.ClampToField(assistPos, clampField, 2)
+                r2.Anchored = false
+                r2.CFrame = CFrame.new(assistPos)
+                r2.AssemblyLinearVelocity = Vector3.zero
+                cur = assistPos
+                didLowFpsAssist = true
+            end
+        end
+        local effReach = didLowFpsAssist and mmin(reach, 3.8) or ((frameDt >= 0.14) and mmax(reach, 5.8) or reach)
         local dx = dest.X - cur.X
         local dz = dest.Z - cur.Z
         local dy = dest.Y - cur.Y
@@ -4519,6 +4566,7 @@ local function CollectLootInRadius(centerPos, radius, maxSec, preemptPriority)
     local deadline = clock() + (tonumber(maxSec) or 5.5)
     local maxTrans = tonumber(Config.TokenMaxTransparency) or 0.65
     local radSq = radius * radius
+    local lootField = Nav.FindFieldAtPosition(centerPos)
     local triedKeys = {}
     local steps = 0
 
@@ -4567,8 +4615,8 @@ local function CollectLootInRadius(centerPos, radius, maxSec, preemptPriority)
         triedKeys[LootKeyArr[pick]] = true
         local foundPos = Vector3.new(LootPosX[pick], LootPosY[pick], LootPosZ[pick])
         local foundInst = LootInstArr[pick]
-        -- Pass live foundInst so WalkTo zero-overshoot pivots immediately when Token Link / another player collects it!
-        local st = Nav.WalkTo(foundPos, 1.6, 4.6, preemptPriority, nil, false, foundInst)
+        -- Pass live foundInst + lootField so WalkTo zero-overshoot pivots immediately & uses Low-FPS assist inside fields!
+        local st = Nav.WalkTo(foundPos, 1.6, 4.6, preemptPriority, lootField, true, foundInst)
         if st == "preempted" or st == "stopped" or st == "dead" then
             break
         end
@@ -9293,8 +9341,8 @@ function Quests.ComputeNextCraftOrder(getEggFn, reserves, missingCrafted, questC
                 local have = tonumber(getEggFn(m.mat)) or 0
                 local deficit = (tonumber(m.need) or 0) - have
                 if deficit >= 1 then
-                    -- Keep >= 5 RJ reserve before 35 bees (unblocks immediate Oil/Enzymes gear crafting!), >= 8 RJ at 35+ bees!
-                    local gearRjFloor = (b < 35) and 5 or 8
+                    -- Keep >=5 RJ below 25 bees, >=1 RJ at 25..34 bees (breaks 11-RJ Blender deadlock vs HiveArchitect!), >=8 RJ at 35+ bees!
+                    local gearRjFloor = (b < 25) and 5 or ((b < 35) and 1 or 8)
                     local batch = ComputeMaxCraftBatch(m.mat, getEggFn, reserves, false, 0, gearRjFloor, mmin(10, deficit))
                     if batch >= 1 then
                         return m.mat, batch, tostring(m.forItem or "Gear")
