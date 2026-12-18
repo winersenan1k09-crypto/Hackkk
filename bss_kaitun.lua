@@ -3670,6 +3670,9 @@ function Farm.ComputeTargetScore(baseScore, dist, isPopStar, kind, fieldTokCount
     if kind == "StarShower" then
         -- Binary-verified Star Shower Guide ring (+25%..+150% Capacity + Inspire stacks for Pop+Shower Blue Hives!)
         sc = 1250
+    elseif kind == "FriendlyCoconut" then
+        -- Binary-verified LocalFX.FallingCoconut green friendly coconut (FREE Instant Convert + Coconut Haste!)
+        sc = 1050
     elseif kind == "GoldenBubble" then
         sc = isPopStar and 1390 or 940
         if bloatLow == true then sc = sc + 140 end
@@ -3831,6 +3834,12 @@ function Farm.ScanFieldTargets(fieldName, myPos)
             local part = nil
             if pName == "Star Shower Guide" then
                 pKind = "StarShower"; pBase = 1250
+            elseif pName == "WarningDisk" and p:IsA("BasePart") then
+                local colW = p.Color
+                if colW and colW.G >= 0.75 and colW.B <= 0.55 and colW.R <= 0.65 then
+                    -- Binary-verified LocalFX.FallingCoconut friendly green disk (50,255,50 or 135,255,99); strictly rejects hostile red!
+                    part = p; pKind = "FriendlyCoconut"; pBase = 1050
+                end
             elseif Config.AutoPopBubbles and (pName == "Bubble" or pName == "GoldenBubble" or pName == "GoldBubble") then
                 part = p:IsA("BasePart") and p or p:FindFirstChildWhichIsA("BasePart")
                 local colP = part and part.Color or nil
@@ -6238,14 +6247,55 @@ function Mobs.ShouldHuntFireflies(focusSpeedrun, questNeedsSparkles)
     return focusSpeedrun == false
 end
 
--- 5. Fireflies (Night Moon Charms + Quest Sparkles!), Wild Windy Bee, Public Meteor Showers
+-- Pure binary-verified WarningDisk color classifier (LocalFX.MythicMeteor & LocalFX.FallingCoconut!):
+-- MythicMeteor = Color3.fromRGB(95, 57, 239) [Purple], FriendlyCoconut = (50,255,50)/(135,255,99) [Green],
+-- Hostile Coconut Crab = default Red (NEVER walk into hostile red disks!)
+function Mobs.ClassifyWarningDisk(r, g, b)
+    local cr = tonumber(r) or 0
+    local cg = tonumber(g) or 0
+    local cb = tonumber(b) or 0
+    if cb >= 0.72 and cr >= 0.18 and cr <= 0.60 and cg <= 0.45 then
+        return "MythicMeteor"
+    end
+    if cg >= 0.75 and cb <= 0.55 and cr <= 0.65 then
+        return "FriendlyCoconut"
+    end
+    return "Hostile"
+end
+
+-- 5. Fireflies (Night Moon Charms + Quest Sparkles!), Wild Windy Bee, Public & Self Mythic Meteor Showers
 function Mobs.RunWorldMiniEvents(preemptPriority)
     local focusSr = Config.FocusBlueSpeedrun ~= false
     local qSpark = BSS.Quests and BSS.Quests.QuestNeedsSparkles == true
     local allowFireflies = Mobs.ShouldHuntFireflies(focusSr, qSpark)
-    if focusSr and not allowFireflies then return false end
     local ws = Svc.Workspace
     if not ws then return false end
+
+    -- Public & Self Mythic Meteor Shower (ACTIVE even in FocusBlueSpeedrun! Strict purple color guard -> FREE Tickets/Glitter/Extracts/StarJelly/SoftWax!)
+    if Config.AutoMeteorShower and Mobs.CanEngageCombat(1) then
+        local partF = ws:FindFirstChild("Particles")
+        if partF then
+            local kids = partF:GetChildren()
+            for i = 1, #kids do
+                local p = kids[i]
+                if p.Name == "WarningDisk" and p:IsA("BasePart") then
+                    local col = p.Color
+                    if col and Mobs.ClassifyWarningDisk(col.R, col.G, col.B) == "MythicMeteor" then
+                        local fn = Nav.FindFieldAtPosition(p.Position)
+                        if fn and Mobs.IsSafeEventField(fn) then
+                            Mobs.LastEventName = "Meteor(" .. fn .. ")"
+                            Nav.TravelTo(p.Position + Vector3.new(0, 2, 0), 10, preemptPriority)
+                            twait(1.6)
+                            CollectLootInRadius(p.Position, 26, 3.0, preemptPriority)
+                            return true
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    if focusSr and not allowFireflies then return false end
 
     -- Wild Windy Bee (handled by dedicated aerial RunWildWindy in Speedrun)
     if not focusSr and Config.AutoWindyBee then
@@ -6276,27 +6326,6 @@ function Mobs.RunWorldMiniEvents(preemptPriority)
                         Mobs.LastEventName = "Fireflies(" .. fn .. ")"
                         Nav.TravelTo(b.Position + Vector3.new(0, 2, 0), 12, preemptPriority)
                         CollectLootInRadius(b.Position, 28, 3.0, preemptPriority)
-                        return true
-                    end
-                end
-            end
-        end
-    end
-
-    -- Public Meteor Shower (skip in Speedrun)
-    if not focusSr and Config.AutoMeteorShower then
-        local partF = ws:FindFirstChild("Particles")
-        if partF then
-            local kids = partF:GetChildren()
-            for i = 1, #kids do
-                local p = kids[i]
-                if p.Name == "WarningDisk" and p:IsA("BasePart") then
-                    local fn = Nav.FindFieldAtPosition(p.Position)
-                    if fn and Mobs.IsSafeEventField(fn) then
-                        Mobs.LastEventName = "Meteor(" .. fn .. ")"
-                        Nav.TravelTo(p.Position + Vector3.new(0, 2, 0), 10, preemptPriority)
-                        twait(1.2)
-                        CollectLootInRadius(p.Position, 24, 3.0, preemptPriority)
                         return true
                     end
                 end
@@ -9316,6 +9345,7 @@ local TOY_TARGETS = {
     { name = "Glue Dispenser",            gate = 20, cd = 79200, playtime = false, cfg = "AutoDispensers" },
     { name = "Field Booster",             gate = 25, cd = 2700,  playtime = false, cfg = "AutoFieldBoosters" },
     { name = "Sprout Summoner",           gate = 0,  cd = 57600, playtime = false, cfg = "AutoDispensers" },
+    { name = "Mythic Meteor Shower",      gate = 15, cd = 79200, playtime = false, cfg = "AutoMeteorShower" },
 }
 
 local BEE_COLOR_MAP = {
@@ -9350,6 +9380,10 @@ local TOY_FALLBACK_REQS = {
     },
     ["Sprout Summoner"]            = {
         { Type = "Discover Bees", Rarity = "Legendary", Amount = 8 },
+    },
+    ["Mythic Meteor Shower"]       = {
+        { Type = "Discover Bees", Rarity = "Mythic", Amount = 3 },
+        { Type = "During Robo Bear Challenge Round", Negate = true },
     },
 }
 
@@ -9403,6 +9437,7 @@ function Quests.EvaluateToyReqList(reqList, ctx)
         if type(req) == "table" then
             local rType = tostring(req.Type or "")
             local pass = true
+            local known = true
             if rType == "Join Group" then
                 pass = (ctx.inGroup == true)
             elseif rType == "Discover Bees" then
@@ -9420,6 +9455,8 @@ function Quests.EvaluateToyReqList(reqList, ctx)
                 local badges = type(st.Badges) == "table" and st.Badges or nil
                 local tier = (badges and type(req.Set) == "string" and tonumber(badges[req.Set])) or 0
                 pass = tier >= need
+            elseif rType == "During Robo Bear Challenge Round" then
+                pass = (ctx.inRoboRound == true)
             elseif rType == "Have Items" and type(req.Items) == "table" then
                 local hasAll = true
                 local eggs = type(st.Eggs) == "table" and st.Eggs or nil
@@ -9438,8 +9475,10 @@ function Quests.EvaluateToyReqList(reqList, ctx)
                     end
                 end
                 pass = hasAll
+            else
+                known = false
             end
-            if req.Negate == true then
+            if known and req.Negate == true then
                 pass = not pass
             end
             if not pass then
@@ -9669,8 +9708,9 @@ function Quests.TickToys(preemptPriority)
         if allowSr and now >= retryAt and Config[t.cfg] ~= false and bees >= t.gate and Quests.IsToyReady(t.name, t.cd, t.playtime) then
             local rec = Cache.Toys[t.name]
             if rec and rec.pos and Nav.CanAccessPoint(rec.pos, bees) then
-                -- Hard pre-travel eligibility gate: NEVER walk/fly to a dispenser/booster the player does not qualify for!
-                local eligible = Quests.IsToyEligible(t.name, bees, stCur)
+                -- Hard pre-travel eligibility gate: NEVER walk/fly to a dispenser/booster the player does not qualify for (or when Busy)!
+                local busyObj = rec.inst and rec.inst:FindFirstChild("Busy") or nil
+                local eligible = not (busyObj and busyObj.Value == true) and Quests.IsToyEligible(t.name, bees, stCur)
                 if eligible then
                     local ok = Nav.TravelTo(rec.pos + Vector3.new(0, 3, 0), 16, preemptPriority)
                     if ok then
