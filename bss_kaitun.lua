@@ -9319,10 +9319,25 @@ function Quests.GetActivePlanterSnapshot()
     return #list, byName
 end
 
+function Quests.HasHarvestablePlanterReady(listOverride)
+    local list = type(listOverride) == "table" and listOverride or CollectActivePlanters(Cache.GetMod("LocalPlanters"))
+    for i = 1, #list do
+        local v = list[i]
+        if type(v) == "table" and v.Active ~= false and v.IsMine ~= false then
+            local growth = tonumber(v.GrowthPercent) or 0
+            if growth >= 1.0 or (v.Puffshroom == true and Quests.QuestNeedsPuffshrooms == true) then
+                return true
+            end
+        end
+    end
+    return false
+end
+
 function Quests.TickPlantersAndNectars(preemptPriority)
     if not Config.AutoPlanters then return false end
     local now = clock()
-    if (now - Quests.LastPlanterAt) < 40 then return false end
+    local minPlanterGap = Quests.HasHarvestablePlanterReady() and 8 or 40
+    if (now - Quests.LastPlanterAt) < minPlanterGap then return false end
     Quests.LastPlanterAt = now
 
     local bees = Cache.GetBeeCount()
@@ -12387,17 +12402,44 @@ function Hive.PickFeederTargetForItem(cells, feedItem, questNeedLv, minViciousLv
     return Hive.PickFeederTargetCell(cells, questNeedLv, minViciousLv)
 end
 
+-- Pure Pro Quest-Finisher Fruit Target Selector (unit-testable!):
+-- Picks the highest (lvl, bond) bee below questNeedLv that ACTUALLY has a favorite fruit (never shadowed by Tabby/Cobalt Event Bees!).
+function Hive.PickQuestFruitFinisherCell(cells, questNeedLv)
+    if type(cells) ~= "table" or #cells == 0 then return nil end
+    local qLv = tonumber(questNeedLv) or 0
+    if qLv <= 0 then return nil end
+    local best = nil
+    local bestLv = -1
+    local bestScore = -1
+    for i = 1, #cells do
+        local c = cells[i]
+        if type(c) == "table" and c.lvl < qLv and BEE_FAV_FRUIT[c.bee] ~= nil then
+            local bnd = tonumber(c.bond) or 0
+            local ungiftedTie = c.gifted and 0 or 50
+            local eff = bnd + ungiftedTie
+            if c.lvl > bestLv or (c.lvl == bestLv and eff > bestScore) then
+                bestLv = c.lvl
+                bestScore = eff
+                best = c
+            end
+        end
+    end
+    return best
+end
+
 -- Pure Pro Quest-Finisher Fruit Evaluator (unit-testable!):
--- If a bee is within <= 3500 Bond of a quest level target, use ONLY surplus favorite fruit ABOVE reserves (+30 safety buffer) for 50 Bond/fruit + 0 Honey!
+-- If a bee is within <= 6000 Bond (<=120 favorite fruits) of a quest level target, use ONLY surplus favorite fruit ABOVE reserves
+-- (+30 buffer for <=70 fruits, +150 Blender-craft buffer for 71..120 fruits) for 50 Bond/fruit + 0 Honey!
 function Hive.ComputeQuestFinishFruitFeed(beeName, bondNeeded, getEggFn, reserves)
     local needB = tonumber(bondNeeded) or 0
-    if needB <= 0 or needB > 3500 then return nil, 0 end
+    if needB <= 0 or needB > 6000 then return nil, 0 end
     local fruit = BEE_FAV_FRUIT[beeName]
     if not fruit then return nil, 0 end
     local needAmt = math.ceil(needB / 50)
-    if needAmt < 1 or needAmt > 70 then return nil, 0 end
+    if needAmt < 1 or needAmt > 120 then return nil, 0 end
     local have = tonumber(getEggFn(fruit)) or 0
-    local keep = ((type(reserves) == "table" and tonumber(reserves[fruit])) or 0) + 30
+    local extraBuf = (needAmt > 70) and 150 or 30
+    local keep = ((type(reserves) == "table" and tonumber(reserves[fruit])) or 0) + extraBuf
     if (have - needAmt) >= keep then
         return fruit, needAmt
     end
@@ -12549,23 +12591,24 @@ function Hive.TickSmartFeeder(preemptPriority)
     local targetCell = Hive.PickFeederTargetCell(cells, qNeedLv, tonumber(Config.CoconutCrabMinViciousLv) or 12)
     if not targetCell then return false end
 
-    -- Pro Quest-Finisher Favorite-Fruit Shortcut: if bee is <=3500 Bond away from quest level target,
-    -- spend surplus favorite fruit (50 Bond/fruit, 0 Honey, strictly above gear reserves + 30 buffer) to finish instantly!
-    if qNeedLv > 0 and targetCell.lvl < qNeedLv and treats < 100 then
-        local okQB, qBondNeed = Net.Call2("GetBondToLevel", targetCell.x, targetCell.y, 0.5)
-        if okQB and type(qBondNeed) == "number" and qBondNeed > 0 and qBondNeed <= 3500 then
+    -- Pro Quest-Finisher Favorite-Fruit Shortcut: if a fruit-eating bee is <=6000 Bond away from quest level target,
+    -- spend surplus favorite fruit (50 Bond/fruit, 0 Honey, strictly above gear+Blender reserves) to finish instantly!
+    local fruitCell = (qNeedLv > 0) and (Hive.PickQuestFruitFinisherCell(cells, qNeedLv) or targetCell) or nil
+    if qNeedLv > 0 and fruitCell and fruitCell.lvl < qNeedLv and treats < 100 then
+        local okQB, qBondNeed = Net.Call2("GetBondToLevel", fruitCell.x, fruitCell.y, 0.5)
+        if okQB and type(qBondNeed) == "number" and qBondNeed > 0 and qBondNeed <= 6000 then
             local resF = Hive.ComputeMaterialReserves(Cache.HasItem, Cache.GetEggCount, #cells, Cache.HasItem("Eggs", "ViciousBee"))
-            local favFruit, favAmt = Hive.ComputeQuestFinishFruitFeed(targetCell.bee, qBondNeed, Cache.GetEggCount, resF)
+            local favFruit, favAmt = Hive.ComputeQuestFinishFruitFeed(fruitCell.bee, qBondNeed, Cache.GetEggCount, resF)
             if favFruit and favAmt >= 1 then
                 local okRetF = Nav.ReturnToHive(false, preemptPriority)
                 if okRetF then
-                    local okFF = Net.ConstructHiveCell(targetCell.x, targetCell.y, favFruit, favAmt, false, nil)
+                    local okFF = Net.ConstructHiveCell(fruitCell.x, fruitCell.y, favFruit, favAmt, false, nil)
                     if not okFF then
                         task.wait(0.30)
-                        okFF = Net.ConstructHiveCell(targetCell.x, targetCell.y, favFruit, favAmt, false, nil)
+                        okFF = Net.ConstructHiveCell(fruitCell.x, fruitCell.y, favFruit, favAmt, false, nil)
                     end
                     if okFF then
-                        BSS.Log("INFO", "Quest-finish fed surplus " .. favFruit .. " x" .. tostring(favAmt) .. " to " .. targetCell.bee .. " (need " .. tostring(qBondNeed) .. " bond -> Lv" .. tostring(qNeedLv) .. ")")
+                        BSS.Log("INFO", "Quest-finish fed surplus " .. favFruit .. " x" .. tostring(favAmt) .. " to " .. fruitCell.bee .. " (need " .. tostring(qBondNeed) .. " bond -> Lv" .. tostring(qNeedLv) .. ")")
                         return true
                     end
                 end
@@ -13505,6 +13548,7 @@ local Arbiter = {
     FieldLockedUntil = 0,
     LastConfigPollAt = -1e9,
     LastClaimTryAt = -1e9,
+    LastUrgentHatchTryAt = -1e9,
     LastPruneAt = clock(),
     LastProgressAt = clock(),
     LastProgressSig = 0,
@@ -13630,10 +13674,25 @@ function Arbiter.ShouldDeferSproutForQuests(nowClock, lastQuestTalkAt, hasHigher
     return (nowClock - (tonumber(lastQuestTalkAt) or -1e9)) >= 60
 end
 
--- Never leave Planter slots empty (0-1 active while idle planters sit in bag!) just to chase a Sprout!
-function Arbiter.ShouldDeferSproutForPlanters(activePlanters, hasIdlePlanterInBag, hasHigherEvent)
+-- Never leave Planter slots empty (0-1 active while idle planters sit in bag!) OR leave a 100%-grown Planter unharvested just to chase a Sprout!
+function Arbiter.ShouldDeferSproutForPlanters(activePlanters, hasIdlePlanterInBag, hasHigherEvent, hasReadyHarvest)
     if hasHigherEvent then return false end
+    if hasReadyHarvest == true then return true end
     return (tonumber(activePlanters) or 0) < 2 and hasIdlePlanterInBag == true
+end
+
+local URGENT_HIVE_EGGS = {
+    "StarTreat", "TabbyBee", "CobaltBee", "FestiveBee", "PuppyBee", "PhotonBee", "ViciousBee", "GummyBee",
+}
+
+function Arbiter.HasUrgentHiveEventEgg(getEggFn)
+    local fn = type(getEggFn) == "function" and getEggFn or Cache.GetEggCount
+    for i = 1, #URGENT_HIVE_EGGS do
+        if (tonumber(fn(URGENT_HIVE_EGGS[i])) or 0) > 0 then
+            return true, URGENT_HIVE_EGGS[i]
+        end
+    end
+    return false, nil
 end
 
 local IDLE_PLANTER_KEYS = {
@@ -13668,9 +13727,10 @@ local function RunP2WorldEvents()
         end
     end
     local hasHigherEv = hasVic or hasWin or hasPuf or hasMondo
-    -- Never let a long-running Sprout starve P5_Quests turn-ins (>60s) or empty Planter replants!
+    -- Never let a long-running Sprout starve P5_Quests turn-ins (>60s), empty Planter replants, or 100%-ready Planter harvests!
+    local hasReadyPlanter = Config.AutoPlanters and type(Quests.HasHarvestablePlanterReady) == "function" and Quests.HasHarvestablePlanterReady() or false
     if hasSpr and (Arbiter.ShouldDeferSproutForQuests(clock(), Quests.LastTalkAt, hasHigherEv)
-        or (Config.AutoPlanters and Arbiter.ShouldDeferSproutForPlanters(Quests.ActivePlanterCount, HasIdlePlanterInInventory(), hasHigherEv))) then
+        or (Config.AutoPlanters and Arbiter.ShouldDeferSproutForPlanters(Quests.ActivePlanterCount, HasIdlePlanterInInventory(), hasHigherEv, hasReadyPlanter))) then
         return false
     end
     if not (hasVic or hasWin or hasSpr or hasPuf or hasMondo) then
@@ -13968,6 +14028,22 @@ function Arbiter.StepOnce()
         -- Zero-travel remote gear buy & auto-equip runs BEFORE P2_WorldEvent so Golden Rake / Porcelain Dipper / Cobalt Bee equip IMMEDIATELY mid-Sprout!
         Hive.TickAutoEquipBestGear()
         Hive.TickShopDAG()
+        -- Immediate Event Bee / Star Treat hatch preemption: never leave newly bought Cobalt/Tabby/Festive/Vicious/StarTreat idle in bag during Sprouts!
+        local nowH = clock()
+        if Config.AutoHiveBrain and Cache.HasOwnHive() and Farm.GetBagPct() < 0.75
+            and (nowH - Arbiter.LastUrgentHatchTryAt) >= 25
+            and Arbiter.HasUrgentHiveEventEgg(Cache.GetEggCount) then
+            Arbiter.LastUrgentHatchTryAt = nowH
+            if BSS.TryAcquireLease("P2_HatchEvent", 2, 25) then
+                Hive.LastBrainAt = -1e9
+                local hatchedEv = Hive.TickHiveBrain(2)
+                BSS.ReleaseLease("P2_HatchEvent")
+                if hatchedEv then
+                    BSS.Stats.ArbiterTask = "P2_HatchEvent"
+                    return true
+                end
+            end
+        end
         BSS.TouchHeartbeat("P2")
         if RunP2WorldEvents() then return true end
         -- Ensure starter quests are accepted & target field scored before non-urgent mob/pickup loops
