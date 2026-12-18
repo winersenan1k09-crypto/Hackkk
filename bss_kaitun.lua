@@ -8104,6 +8104,20 @@ function Quests.ComputeBlueBoostRedDampener(isRed, hasBlueBoostActive, speedrun,
     return 0.45
 end
 
+-- Pure BSS field flower-color support check (unit-testable!):
+-- Mountain Top Field has ONLY Red + Blue flowers (0% White!), whereas Clover & Cactus have Red + Blue + White.
+function Quests.FieldSupportsPollenColor(fieldName, fieldColor, wantCol)
+    if type(wantCol) ~= "string" or wantCol == "" then return false, false end
+    if fieldColor == wantCol then return true, true end
+    if fieldColor == "Mixed" then
+        if fieldName == "Mountain Top Field" and wantCol == "White" then
+            return false, false
+        end
+        return true, false
+    end
+    return false, false
+end
+
 local function ApplyTaskToScores(taskDef, prog, weight, scores, bees, progRow, suppressSideHints, bagCap, unfinishedCount, hasBlueBoostActive, totalTasks, questBlockedRed)
     if type(taskDef) ~= "table" then return end
     if type(prog) == "number" and prog >= 1 then return end
@@ -8136,8 +8150,11 @@ local function ApplyTaskToScores(taskDef, prog, weight, scores, bees, progRow, s
         redDamp = redDamp * Quests.ComputeBlueBoostRedDampener(isRed, hasBlueBoostActive, srNow, taskPct)
         for fn, sc in pairs(scores) do
             local fDef = Cache.Fields[fn]
-            if fDef and (fDef.color == wantCol or fDef.color == "Mixed") then
-                scores[fn] = sc + (fDef.color == wantCol and 95 or 45) * weight * urg * redDamp
+            if fDef then
+                local okCol, isPrimary = Quests.FieldSupportsPollenColor(fn, fDef.color, wantCol)
+                if okCol then
+                    scores[fn] = sc + (isPrimary and 95 or 45) * weight * urg * redDamp
+                end
             end
         end
         if not suppressSideHints and string.find(tType, "Goo", 1, true) then
@@ -8738,7 +8755,7 @@ function Quests.ExecuteSpecialHandlers(preemptPriority)
                 elseif Quests.QuestNeedsGooColor then
                     local cf = Nav.FindFieldAtPosition(hrp.Position)
                     local fDef = cf and Cache.Fields[cf] or nil
-                    if fDef and (fDef.color == Quests.QuestNeedsGooColor or fDef.color == "Mixed") then
+                    if fDef and Quests.FieldSupportsPollenColor(cf, fDef.color, Quests.QuestNeedsGooColor) then
                         inMatch = true
                     end
                 end
@@ -10581,15 +10598,32 @@ function Hive.CanAffordItem(cat, itemName, fallbackHoney, fallbackMats)
     return honey >= (tonumber(fallbackHoney) or 0) and HasMats(fallbackMats)
 end
 
+local PURCHASE_DIRTY_KEYS = {
+    Accessory = { "Accessories", "EquippedAccessories" },
+    Collector = { "Collectors", "EquippedCollector" },
+    Sprinkler = { "Sprinklers", "EquippedSprinkler" },
+    Parachute = { "Parachutes", "EquippedParachute" },
+    HiveSlot  = { "MaxBees", "Honeycomb" },
+}
+
+function Hive.GetPurchaseDirtyKeys(cat)
+    return PURCHASE_DIRTY_KEYS[tostring(cat or "")]
+end
+
 function Hive.TryBuyItem(cat, itemName, amount)
     local ok, res = Net.Call2("ItemPackageEvent", "Purchase", { Category = cat, Type = itemName, Amount = amount or 1 }, 0.6)
     if ok and res ~= false then
         BSS.Stats.Purchases = BSS.Stats.Purchases + 1
         Cache.MarkDirty()
-        if cat == "Accessory" then
-            Cache.MarkDirty("EquippedAccessories")
-        elseif cat == "Collector" then
-            Cache.MarkDirty("EquippedCollector")
+        local extraKeys = Hive.GetPurchaseDirtyKeys(cat)
+        if extraKeys then
+            for i = 1, #extraKeys do
+                Cache.MarkDirty(extraKeys[i])
+            end
+        end
+        if cat == "Sprinkler" and BSS.Farm then
+            BSS.Farm.LastSprinklerCheck = -1e9
+            BSS.Farm.OwnSprinklerPlacedAt = -1e9
         end
         if cat ~= "Eggs" and cat ~= "HiveSlot" then
             Net.Call2("ItemPackageEvent", "Equip", { Category = cat, Type = itemName }, 0.4)
