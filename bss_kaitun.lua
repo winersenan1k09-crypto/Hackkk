@@ -909,6 +909,7 @@ local Cache = {
     BuffSnap = nil,
     BuffSnapAt = -1e9,
     BuffSnapOs = 0,
+    LastModifiersSyncAt = -1e9,
     TexMap = {},
     TexBuilt = false,
     Fields = {},
@@ -1022,13 +1023,16 @@ function Cache.GetMod(pathStr)
     return nil
 end
 
-local DEFAULT_REFRESH_KEYS = { "Honeycomb", "Eggs", "Quests", "Totals", "EquippedAccessories", "EquippedCollector" }
+local DEFAULT_REFRESH_KEYS = { "Honeycomb", "Eggs", "Quests", "Totals", "EquippedAccessories", "EquippedCollector", "Modifiers" }
 
 function Cache.MarkDirty(key)
     Cache.StatsAt = -1e9
     Cache.BeeStatsAt = -1e9
     Cache.BeeStatsHc = nil
     Cache.BuffSnapAt = -1e9
+    if key == nil or key == "Modifiers" then
+        Cache.LastModifiersSyncAt = -1e9
+    end
     Cache.NeedsServerRefresh = true
     if type(key) == "string" and key ~= "" then
         Cache.DirtyKeys[key] = true
@@ -1327,15 +1331,39 @@ function Cache.HasDapperShopAccess()
     return false
 end
 
--- 0.35s cached StatModifiers.GetBuffs snapshot (turns 51 identity-2 calls per ScoreBestField into 1!)
+-- Pure throttle guard for live ClientStatCache:Update("Modifiers") sync (unit-testable!):
+-- Verified live BSS: csc:Get().Modifiers freezes stale unless csc:Update("Modifiers") is called periodically!
+function Cache.ShouldRefreshModifiers(nowClock, lastSyncAt, intervalSec)
+    local now = tonumber(nowClock) or 0
+    local prev = tonumber(lastSyncAt) or -1e9
+    local gap = tonumber(intervalSec) or 2.5
+    return (now - prev) >= gap
+end
+
+-- 0.35s cached StatModifiers.GetBuffs snapshot + 2.5s live Modifiers sync (restores real-time Field Boosts, Blue Boost/Focus/Haste/Melody expiry, Baby Love & Pop Star!)
 function Cache.GetBuffsCached(st)
     local now = clock()
     if Cache.BuffSnap ~= nil and (now - Cache.BuffSnapAt) < 0.35 then
         return Cache.BuffSnap, Cache.BuffSnapOs
     end
+    local effSt = st
+    if Cache.ShouldRefreshModifiers(now, Cache.LastModifiersSyncAt, 2.5) then
+        Cache.LastModifiersSyncAt = now
+        local csc = Cache.GetMod("ClientStatCache")
+        if type(csc) == "table" and type(csc.Update) == "function" then
+            BSS.CallAsGame2(csc.Update, csc, "Modifiers")
+            if type(csc.Get) == "function" then
+                local okNew, freshSt = BSS.CallAsGame1(csc.Get, csc)
+                if okNew and type(freshSt) == "table" then
+                    Cache.Stats = freshSt
+                    effSt = freshSt
+                end
+            end
+        end
+    end
     local sm = Cache.GetMod("StatModifiers")
     if type(sm) == "table" and type(sm.GetBuffs) == "function" then
-        local okG, buffs = BSS.CallAsGame2(sm.GetBuffs, nil, st)
+        local okG, buffs = BSS.CallAsGame2(sm.GetBuffs, nil, effSt)
         if okG and type(buffs) == "table" then
             local nowOs = Cache.GetOsTime()
             Cache.BuffSnap = buffs
@@ -3405,7 +3433,7 @@ function Farm.ScanFieldTargets(fieldName, myPos)
                             local info = Cache.ResolveTextureInfo(tex)
                             local base = info and info.score or 440
                             local kindName = (info and info.name) or "Token"
-                            local isExp = (expiring ~= nil and expiring[kindName] == true)
+                            local isExp = (expiring ~= nil) and (expiring[kindName] == true or (kindName == "Haste+" and expiring.Haste == true))
                             local qTokBonus = qNeedTags and Farm.GetQuestTokenBonus(kindName, qNeedTags) or 0
                             local dx = pos.X - myPos.X
                             local dz = pos.Z - myPos.Z
@@ -8124,6 +8152,12 @@ function Quests.TickToys(preemptPriority)
                         if afterTs > beforeTs then
                             Quests.ToyFailStreak[t.name] = 0
                             Quests.ToyRetryAt[t.name] = clock() + 300
+                            Cache.MarkDirty("Modifiers")
+                            -- Immediately re-evaluate TargetField when a Field Booster activates so we exploit the 15m 2x boost right away!
+                            if string.find(t.name, "Booster", 1, true) ~= nil and BSS.Arbiter then
+                                BSS.Arbiter.LastFieldScoreAt = -1e9
+                                BSS.Arbiter.FieldLockedUntil = 0
+                            end
                             BSS.Log("INFO", "Activated Toy: " .. t.name)
                         else
                             local streak = (Quests.ToyFailStreak[t.name] or 0) + 1
@@ -8729,6 +8763,7 @@ function Quests.TickPlantersAndNectars(preemptPriority)
                 if isBonus and growth >= 1.0 then
                     Quests.PlanterBonusLastAt[pType .. "|" .. fName] = Cache.GetOsTime()
                 end
+                Cache.MarkDirty("Modifiers")
                 Cache.MarkDirty()
                 BSS.Log("INFO", "Harvested " .. pType .. " in " .. (fName ~= "" and fName or "field") .. " (" .. tostring(math.floor(growth * 100)) .. "%)")
                 twait(0.85)
@@ -10157,8 +10192,8 @@ function Hive.TickShopDAG()
         if Hive.TryBuyItem("Collector", "Rake", 1) then return true end
     end
 
-    -- 2. Pro-human ROI comparison: supports ALL Hive Slots 1..50 (NOT capped at 25!) so Slot #26..#50 always fill!
-    local wantBasicEgg = bees < unlocked and unlocked <= 50 and Cache.GetEggCount("Basic") == 0
+    -- 2. Pro-human ROI comparison: supports ALL Hive Slots 1..50 (NOT capped at 25!) and NEVER buys a 10M Basic Egg when a free Silver/Gold/Mythic Egg is waiting!
+    local wantBasicEgg = Hive.NeedsBasicEggForEmptySlot(bees, unlocked, Cache.GetEggCount)
     local basicCost = wantBasicEgg and Hive.GetBasicEggCost(st) or 1e18
 
     if wantBasicEgg and Hive.ShouldSprintBeeGate(bees, unlocked) and Hive.CanAffordItem("Eggs", "Basic", basicCost, nil) then
@@ -10325,6 +10360,32 @@ function Hive.TickShopDAG()
     end
 
     return false
+end
+
+-- Pure Empty-Slot Basic Egg Guard (unit-testable!):
+-- NEVER spend up to 10M Honey on a Basic Egg when an empty hive slot can be filled for FREE by an owned Silver/Gold/Mythic/Basic Egg!
+function Hive.NeedsBasicEggForEmptySlot(bees, unlocked, getEggFn)
+    local b = tonumber(bees) or 0
+    local u = tonumber(unlocked) or 25
+    if b >= u or u > 50 then return false end
+    local fn = type(getEggFn) == "function" and getEggFn or Cache.GetEggCount
+    if (tonumber(fn("Basic")) or 0) > 0 then return false end
+    if (tonumber(fn("Silver")) or 0) > 0 then return false end
+    if (tonumber(fn("Gold")) or 0) > 0 then return false end
+    if (tonumber(fn("Mythic")) or 0) > 0 then return false end
+    return true
+end
+
+-- Pure Early Hive Architect RJ Floor (unit-testable!):
+-- Keeps >=15 RJ normally for Blender; drops to 10 RJ when 18+ bees are starving for 0 Music (Melody) or 0 Carpenter (Marks)!
+function Hive.ComputeEarlyHiveArchitectFloor(bees, cov, dynRjReserve)
+    local b = tonumber(bees) or 0
+    local dyn = tonumber(dynRjReserve) or 12
+    local starving = (b >= 18) and type(cov) == "table" and ((tonumber(cov.melody) or 0) == 0 or (tonumber(cov.marks) or 0) == 0)
+    if starving then
+        return 10
+    end
+    return mmax(15, dyn)
 end
 
 -- 3c. Auto-Claim Free Event Bees (Vicious Bee @ 250 Stingers & Gummy Bee @ 2,500 Gumdrops!)
@@ -10852,11 +10913,12 @@ function Hive.TickHiveBrain(preemptPriority)
     -- Replaces redundant ungifted duplicates of already-Gifted non-stackers, Demon Bees, 2nd+ weak Rares/Epics,
     -- and (at 18+ bees when 0 Music or 0 Carpenter) zero-synergy trash Rares using surplus RJ above reserve floor!
     local dynRes = Hive.ComputeMaterialReserves(Cache.HasItem, Cache.GetEggCount, #cells, (typeCounts.Vicious or 0) > 0)
-    local rjFloor = mmax(15, tonumber(dynRes.RoyalJelly) or 15)
-    if #cells >= 12 and #cells < 35 and rjEarly > rjFloor and (clock() - Hive.LastEarlyRollAt) >= 60 then
-        local cov = Hive.AnalyzeBuffCoverage(typeCounts, giftedCounts)
+    local covEarly = Hive.AnalyzeBuffCoverage(typeCounts, giftedCounts)
+    local rjFloor = Hive.ComputeEarlyHiveArchitectFloor(#cells, covEarly, dynRes.RoyalJelly)
+    local earlyRollCd = (#cells >= 18 and (covEarly.melody == 0 or covEarly.marks == 0)) and 25 or 60
+    if #cells >= 12 and #cells < 35 and rjEarly > rjFloor and (clock() - Hive.LastEarlyRollAt) >= earlyRollCd then
         -- Pro Mixed-Hive Core Pillars: 3+ Music, 3+ Carpenter, 2+ BabyLove, 2+ Haste, 3+ Focus, 4+ BlueBoost!
-        local needCoreBuff = (cov.melody < 3) or (cov.marks < 3) or (cov.haste < 2) or (cov.focus < 3) or (cov.blueBoost < 4) or (cov.babyLove < 2)
+        local needCoreBuff = (covEarly.melody < 3) or (covEarly.marks < 3) or (covEarly.haste < 2) or (covEarly.focus < 3) or (covEarly.blueBoost < 4) or (covEarly.babyLove < 2)
         if needCoreBuff then
             local dupVictim = Hive.PickEarlyDuplicateVictim(cells, typeCounts, giftedCounts, phase, Cache.GetEggCount("Star"), Cache.GetGiftedDiscoveredCount())
             if dupVictim then
