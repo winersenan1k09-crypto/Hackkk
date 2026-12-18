@@ -8751,13 +8751,13 @@ end
 -- Pure Safe Surplus Magic Bean Sprout Planter Guard (unit-testable!):
 -- Plants a surplus Magic Bean ONLY when a core quest needs Sprout tokens (e.g. Science Bear "Subsidized Agriculture" / Spirit Bear),
 -- no Sprout is currently active, player is inside a field with bag < 70%, AND Magic Beans are STRICTLY above gear/planter reserves
--- (or >= 2 beans keeping >= 1 when an urgent single-remaining >=70% Translator/Story Sprout task has 0 direct MagicBean gear reserve!).
+-- (or >= 2 beans keeping >= 1 when an urgent single-remaining >=70% Translator/Story Sprout task has no unowned planter/gear MagicBean reserve above base 5!).
 function Quests.ShouldPlantQuestSproutBean(questNeedsSprouts, magicBeans, beanReserve, inFarmField, hasActiveSprout, bagPct, isUrgentFinisher)
     if questNeedsSprouts ~= true then return false end
     if hasActiveSprout == true or not inFarmField then return false end
     if (tonumber(bagPct) or 0) >= 0.70 then return false end
     local rawRes = tonumber(beanReserve) or 0
-    if isUrgentFinisher == true and rawRes <= 0 then
+    if isUrgentFinisher == true and rawRes <= 5 then
         return (tonumber(magicBeans) or 0) >= 2
     end
     local keep = mmax(5, rawRes > 0 and rawRes or 5)
@@ -10146,7 +10146,8 @@ function Quests.ComputeNextCraftOrder(getEggFn, reserves, missingCrafted, questC
     return nil, 0, nil
 end
 
--- Pure live BlenderGui playtime clock (matches ReplicatedStorage.Gui.BlenderGui verbatim: PlaytimeAtLoad + delta + OfflineProgressTime/OfflineTime!)
+-- Pure live BlenderGui playtime clock (matches decompiled ReplicatedStorage.Gui.BlenderGui L264-271 verbatim:
+-- PlaytimeAtLoad + (OfflineProgressTime or 0) + (OsTime() - LoadTime); NEVER uses unrelated st.OfflineTime!)
 function Quests.ComputeBlenderPlaytime(st, osTimeNow)
     if type(st) ~= "table" then return 0 end
     local basePt = tonumber(st.PlaytimeAtLoad)
@@ -10157,8 +10158,15 @@ function Quests.ComputeBlenderPlaytime(st, osTimeNow)
     local loadT = tonumber(st.LoadTime) or 0
     local nowOs = tonumber(osTimeNow) or Cache.GetOsTime()
     local delta = loadT > 0 and mmax(0, nowOs - loadT) or 0
-    local off = tonumber(st.OfflineProgressTime) or tonumber(st.OfflineTime) or 0
+    local off = tonumber(st.OfflineProgressTime) or 0
     return basePt + delta + off
+end
+
+local function SyncBlenderStatCache(val)
+    local csc = Cache.GetMod("ClientStatCache")
+    if type(csc) == "table" and type(csc.Set) == "function" then
+        BSS.CallAsGame3(csc.Set, csc, "BlenderState", val)
+    end
 end
 
 function Quests.TickBlender(preemptPriority)
@@ -10179,6 +10187,7 @@ function Quests.TickBlender(preemptPriority)
         if Quests.IsBlenderOrderComplete(bs, ptNow, nil) then
             local okStop = Net.Call1("BlenderCommand", "StopOrder", 2.0)
             if okStop then
+                SyncBlenderStatCache(nil)
                 Cache.MarkDirty("BlenderState")
                 Cache.MarkDirty("Eggs")
                 -- Re-check in ~5s once ClientStatCache refreshes BlenderState=nil & new Eggs so Blender chains back-to-back with ~0s idle!
@@ -10219,7 +10228,10 @@ function Quests.TickBlender(preemptPriority)
             end
         end
     end
-    if okB and resB ~= false then
+    if okB and (type(resB) == "table" or resB == true) then
+        if type(resB) == "table" then
+            SyncBlenderStatCache(resB)
+        end
         Cache.MarkDirty("BlenderState")
         Cache.MarkDirty("Eggs")
         BSS.Stats.CraftPlan = recipe .. " x" .. tostring(batch) .. " (" .. tostring(reason) .. ")"
