@@ -8124,16 +8124,20 @@ function Quests.ComputeGearSprintBonus(honey, bees, hasItemFn, getEggFn, speedru
     local h = tonumber(honey) or 0
     if b < 25 or h < 12000000 then return 0, nil end
     -- Major Bee-Zone Gate Sprint (Slot #30 -> Onett/Free Diamond Egg/Nectar Pot, Slot #35 -> Spirit Bear/Coconut/Wind Shrine!)
+    -- OR Free Gold/Mythic Egg Hive-Slot Sprint (when a free Gold/Mythic Egg is already waiting in bag for instant 0-Honey hatch!)
+    local eggFn = type(getEggFn) == "function" and getEggFn or Cache.GetEggCount
     local u = tonumber(unlocked)
-    if u ~= nil and b == u and (b == 29 or b == 34) and type(Cache.GetHiveSlotCost) == "function" then
-        local slotCost = Cache.GetHiveSlotCost(b + 1)
-        if slotCost > 0 and h >= (slotCost * 0.78) and h < slotCost then
-            return 680, "HiveSlot #" .. tostring(b + 1)
+    if u ~= nil and b == u and type(Cache.GetHiveSlotCost) == "function" then
+        local hasFreeHighEgg = b >= 25 and b < 35 and ((tonumber(eggFn("Gold")) or 0) > 0 or (tonumber(eggFn("Mythic")) or 0) > 0)
+        if b == 29 or b == 34 or hasFreeHighEgg then
+            local slotCost = Cache.GetHiveSlotCost(b + 1)
+            if slotCost > 0 and h >= (slotCost * 0.78) and h < slotCost then
+                return 680, "HiveSlot #" .. tostring(b + 1)
+            end
         end
     end
     local dag = BSS.Hive and BSS.Hive.GEAR_DAG or nil
     if type(dag) ~= "table" or type(hasItemFn) ~= "function" then return 0, nil end
-    local eggFn = type(getEggFn) == "function" and getEggFn or Cache.GetEggCount
     for i = 1, #dag do
         local g = dag[i]
         local skip = (g.earlySkip == true) or (g.speedrunSkip == true and Config.SkipHoneycombBelt ~= false)
@@ -9574,18 +9578,54 @@ function Quests.SelectNextPlanterPlacement(ownedPlanters, activeFields, nectarSe
     end
 
     -- 3. Pick best accessible unoccupied non-degraded field for wantNectar (FieldDeg <= 0.1)
+    -- When replanting an affinity-only planter (e.g. Candy Planter -> Strawberry/Pineapple, Red Clay -> Rose),
+    -- prefer an affinity-matched non-Stump field inside NECTAR_FIELDS[wantNectar] for +25% growth & bonus Wax/Gumdrops!
     local targetField = nil
     local cands = NECTAR_FIELDS[wantNectar]
-    for pass = 1, 2 do
+    local onlyAffinityPlanters = false
+    local anyOwnedPlanter = false
+    for pKey, isOwnedP in pairs(ownedPlanters) do
+        if isOwnedP then
+            anyOwnedPlanter = true
+            if PLANTER_FIELD_AFFINITY[pKey] == nil then
+                onlyAffinityPlanters = false
+                break
+            else
+                onlyAffinityPlanters = true
+            end
+        end
+    end
+    if anyOwnedPlanter and onlyAffinityPlanters then
         for i = 1, #cands do
             local fn = cands[i]
             local deg = (type(fieldDegMap) == "table" and tonumber(fieldDegMap[fn])) or 0
-            if Nav.CanAccessField(fn, bees) and not activeFields[fn] and (pass == 2 or deg <= 0.1) then
-                targetField = fn
-                break
+            if fn ~= "Stump Field" and Nav.CanAccessField(fn, bees) and not activeFields[fn] and deg <= 0.1 then
+                local hasAffMatch = false
+                for pKey, isOwnedP in pairs(ownedPlanters) do
+                    if isOwnedP and PLANTER_FIELD_AFFINITY[pKey] and PLANTER_FIELD_AFFINITY[pKey][fn] then
+                        hasAffMatch = true
+                        break
+                    end
+                end
+                if hasAffMatch then
+                    targetField = fn
+                    break
+                end
             end
         end
-        if targetField then break end
+    end
+    if not targetField then
+        for pass = 1, 2 do
+            for i = 1, #cands do
+                local fn = cands[i]
+                local deg = (type(fieldDegMap) == "table" and tonumber(fieldDegMap[fn])) or 0
+                if Nav.CanAccessField(fn, bees) and not activeFields[fn] and (pass == 2 or deg <= 0.1) then
+                    targetField = fn
+                    break
+                end
+            end
+            if targetField then break end
+        end
     end
     if not targetField then
         local allF = Cache.OrderedFields
@@ -12587,6 +12627,7 @@ function Hive.TickBuyAmulets(preemptPriority)
                     Net.Call1("ToyEvent", s.toy, 1.5)
                     BSS.Log("INFO", "Activated " .. s.toy)
                     Cache.MarkDirty("IncomingAmulets")
+                    Hive.LastAmuletAt = -1e9
                     return true
                 end
             end
