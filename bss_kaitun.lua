@@ -1024,7 +1024,7 @@ function Cache.GetMod(pathStr)
     return nil
 end
 
-local DEFAULT_REFRESH_KEYS = { "Honeycomb", "Eggs", "Quests", "Totals", "EquippedAccessories", "EquippedCollector", "Modifiers" }
+local DEFAULT_REFRESH_KEYS = { "Honeycomb", "Eggs", "Quests", "Totals", "Flags", "EquippedAccessories", "EquippedCollector", "Modifiers" }
 
 function Cache.MarkDirty(key)
     Cache.StatsAt = -1e9
@@ -1132,6 +1132,15 @@ function Cache.GetHoney()
     if h and type(h.Value) == "number" then return h.Value end
     local st = Cache.GetStats(false)
     return (st and tonumber(st.Honey)) or 0
+end
+
+function Cache.GetLifetimeHoney()
+    local st = Cache.GetStats(false)
+    if st and type(st.Totals) == "table" then
+        local th = tonumber(st.Totals.Honey)
+        if th and th > 0 then return th end
+    end
+    return 0
 end
 
 function Cache.GetPollen()
@@ -6010,9 +6019,9 @@ function Mobs.FindActivePuffshroom()
     local bees, maxLv = Cache.CountBeesAndStats()
     local onlyEpicPlus = false
     if Config.FocusBlueSpeedrun ~= false then
-        local qPuff = BSS.Quests and BSS.Quests.QuestNeedsPuffshrooms == true
+        local qPuff = BSS.Quests and (BSS.Quests.QuestNeedsPuffshrooms == true or BSS.Quests.QuestNeedsPlanterFullHarvest == true)
         if not qPuff and bees < 30 then
-            -- Pro Speedrun: skip Common/Rare Puffshrooms <30 bees, but NEVER miss a feasible Epic/Legendary/Mythic (Wax/Turpentine)!
+            -- Pro Speedrun: skip Common/Rare Puffshrooms <30 bees (unless quest needs Puffshrooms or SoftWax/HardWax!), NEVER miss Epic/Legendary/Mythic!
             onlyEpicPlus = true
         end
     end
@@ -7887,6 +7896,71 @@ function Quests.IsQuestReadyToComplete(qm, qName, qData, st)
     return false
 end
 
+-- Binary-verified live BSS Translator Flags & SelectNPCOption ActionTags (BuckoBeeInit/StickBugInit/RileyBeeInit)!
+local TRANSLATOR_FLAG_BY_NPC = {
+    ["Bucko Bee"] = "BuckoBeeTranslated",
+    ["Stick Bug"] = "StickBugTranslated",
+    ["Riley Bee"] = "RileyBeeTranslated",
+}
+local TRANSLATOR_ACTION_BY_NPC = {
+    ["Bucko Bee"] = "GiveTranslatorToBuckoBee",
+    ["Stick Bug"] = "GiveTranslatorToStickBug",
+    ["Riley Bee"] = "GiveTranslatorToRileyBee",
+}
+
+function Quests.GetTranslatorActionTag(npcName)
+    return TRANSLATOR_ACTION_BY_NPC[tostring(npcName or "")]
+end
+
+-- Pure live+mock Translator ownership check (unit-testable!):
+-- Checks live BSS st.Flags["BuckoBeeTranslated"|"StickBugTranslated"|"RileyBeeTranslated"] (dict OR array + StatTools.HasFlag) with mock st.NPCs fallback!
+function Quests.HasNPCTranslator(st, npcName)
+    if type(st) ~= "table" or type(npcName) ~= "string" then return false end
+    local flag = TRANSLATOR_FLAG_BY_NPC[npcName]
+    if flag then
+        local stTools = Cache.GetMod("StatTools")
+        if type(stTools) == "table" and type(stTools.HasFlag) == "function" then
+            local okH, hasF = BSS.CallAsGame2(stTools.HasFlag, st, flag)
+            if okH and hasF == true then return true end
+        end
+        local flags = st.Flags
+        if type(flags) == "table" then
+            if flags[flag] == true then return true end
+            for i = 1, #flags do
+                if flags[i] == flag then return true end
+            end
+        end
+    end
+    local npcSt = type(st.NPCs) == "table" and st.NPCs[npcName] or nil
+    return type(npcSt) == "table" and npcSt.Translator == true
+end
+
+-- Give Translators in exact End-Blue Pro order: #1 Bucko Bee (250 Tide Popper) -> #2 Stick Bug -> #3 Riley Bee
+local function TryDeliverTranslator(st, bees, preemptPriority)
+    if Cache.GetEggCount("Translator") <= 0 or bees < 15 then return false end
+    local tOrder = {
+        tostring(Config.Translator1Target or "Bucko Bee"),
+        tostring(Config.Translator2Target or "Stick Bug"),
+        "Riley Bee",
+    }
+    for ti = 1, #tOrder do
+        local targetNpc = tOrder[ti]
+        local actTag = Quests.GetTranslatorActionTag(targetNpc)
+        local npcRec = Cache.Toys[targetNpc] or Cache.NPCs[targetNpc]
+        if actTag and not Quests.HasNPCTranslator(st, targetNpc) and npcRec and npcRec.pos then
+            if Nav.TravelTo(npcRec.pos + Vector3.new(0, 3, 0), 16, preemptPriority) then
+                Net.Call1("SelectNPCOption", actTag, 1.0)
+                Cache.MarkDirty("Flags")
+                Cache.MarkDirty("Eggs")
+                Cache.MarkDirty("NPCs")
+                BSS.Log("INFO", "Delivered Translator -> " .. targetNpc .. " (" .. actTag .. ")")
+                return true
+            end
+        end
+    end
+    return false
+end
+
 -- 2. Quest Turn-in / Accept / Translator Routing (fast 22s cached check; server Totals sync every 45s!)
 function Quests.TickQuestTalkAndTurnIn(preemptPriority)
     if not Config.AutoQuests then return false end
@@ -7977,34 +8051,13 @@ function Quests.TickQuestTalkAndTurnIn(preemptPriority)
     end
 
     -- Give Translators in exact End-Blue Pro order: #1 Bucko Bee (250 Tide Popper) -> #2 Stick Bug (unblocks Science Bear final quest!) -> #3 Riley Bee
-    if Cache.GetEggCount("Translator") > 0 and bees >= 15 then
-        local npcState = type(st.NPCs) == "table" and st.NPCs or {}
-        local tOrder = {
-            tostring(Config.Translator1Target or "Bucko Bee"),
-            tostring(Config.Translator2Target or "Stick Bug"),
-            "Riley Bee",
-        }
-        for ti = 1, #tOrder do
-            local targetNpc = tOrder[ti]
-            local alreadyHas = type(npcState[targetNpc]) == "table" and npcState[targetNpc].Translator == true
-            local npcRec = Cache.NPCs[targetNpc]
-            if not alreadyHas and npcRec and npcRec.pos then
-                Nav.TravelTo(npcRec.pos + Vector3.new(0, 3, 0), 16, preemptPriority)
-                Net.Call1("SelectNPCOption", "GiveTranslator" .. string.gsub(targetNpc, " ", ""), 1.0)
-                Cache.MarkDirty()
-                didAction = true
-                break
-            end
-        end
+    if TryDeliverTranslator(st, bees, preemptPriority) then
+        didAction = true
     end
 
-    -- Accept next available quest from each End-Blue essential NPC (enforces stop caps & Translator gates!)
+    -- Accept next available quest from each End-Blue essential NPC (enforces stop caps & binary-verified st.Flags Translator gates!)
     local compTbl = type(qState) == "table" and qState.Completed or nil
-    local npcStateAcc = type(st.NPCs) == "table" and st.NPCs or nil
-    local hasBuckoTrans = nil
-    if npcStateAcc ~= nil then
-        hasBuckoTrans = type(npcStateAcc["Bucko Bee"]) == "table" and npcStateAcc["Bucko Bee"].Translator == true
-    end
+    local hasBuckoTrans = Quests.HasNPCTranslator(st, "Bucko Bee")
     local hasDapperAcc = Cache.HasDapperShopAccess()
     local focusSr = Config.FocusBlueSpeedrun ~= false
     local curPhase = BSS.Stats.Phase
@@ -14823,7 +14876,9 @@ function HUD.Tick()
 
     if (now - HUD.LastSampleAt) >= 5.0 then
         HUD.LastSampleAt = now
-        HUD.RecordHoneySample(now, Cache.GetHoney())
+        -- Prefer server-tracked monotonic Totals.Honey when available so Treat/Egg/Slot purchases NEVER distort Honey/hr!
+        local lifeH = Cache.GetLifetimeHoney and Cache.GetLifetimeHoney() or 0
+        HUD.RecordHoneySample(now, lifeH > 0 and lifeH or Cache.GetHoney())
     end
 
     if not HUD.Collapsed and Config.HudEnabled and (now - HUD.LastUiAt) >= 1.0 then
