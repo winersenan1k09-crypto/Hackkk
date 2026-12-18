@@ -10088,6 +10088,7 @@ function Quests.TickMemoryMatch(preemptPriority)
                     if okStart and afterTs > beforeTs then
                         local known = {}
                         local matched = {}
+                        local matchedPairs = 0
                         local badgesTbl = (type(stAfter) == "table" and type(stAfter.Badges) == "table") and stAfter.Badges or nil
                         local maxPairs = Quests.ComputeMemoryMatchChances(mg, badgesTbl)
                         for _ = 1, maxPairs do
@@ -10096,18 +10097,20 @@ function Quests.TickMemoryMatch(preemptPriority)
                             local t1 = Quests.ComputeMemoryMatchStep(known, matched, mg.tiles, nil)
                             if not t1 then break end
                             Net.Call1("MemoryMatchEvent", { Action = "SelectTile", TileIndex = t1 }, 0.20)
-                            local item1 = WaitForRevealedTile(t1, 0.70)
+                            -- 2.5s max wait (returns in <=50ms on low-ping PCs; prevents 1100ms Android RTT timeout breaking tile memory!)
+                            local item1 = WaitForRevealedTile(t1, 2.50)
                             if item1 ~= nil then known[t1] = item1 end
                             twait(0.20)
 
                             local t2 = Quests.ComputeMemoryMatchStep(known, matched, mg.tiles, t1)
                             if not t2 then break end
                             Net.Call1("MemoryMatchEvent", { Action = "SelectTile", TileIndex = t2 }, 0.20)
-                            local item2 = WaitForRevealedTile(t2, 0.70)
+                            local item2 = WaitForRevealedTile(t2, 2.50)
                             if item2 ~= nil then known[t2] = item2 end
                             if known[t1] ~= nil and known[t1] == known[t2] then
                                 matched[t1] = true
                                 matched[t2] = true
+                                matchedPairs = matchedPairs + 1
                             end
                             twait(0.40)
                         end
@@ -10117,7 +10120,7 @@ function Quests.TickMemoryMatch(preemptPriority)
                         if mmConn then BSS.Unbind(mmConn) end
                         Quests.ToyRetryAt[mg.name] = clock() + 300
                         Cache.MarkDirty()
-                        BSS.Log("INFO", "Completed Memory Match: " .. mg.name)
+                        BSS.Log("INFO", "Completed Memory Match: " .. mg.name .. " (" .. tostring(matchedPairs) .. "/" .. tostring(maxPairs) .. " pairs)")
                         return true
                     else
                         if mmConn then BSS.Unbind(mmConn) end
@@ -14231,14 +14234,19 @@ end
 
 -- Pure Quest-Treat Honey guard (unit-testable!):
 -- Allows cheap tutorial quests (<= 25 Treats), fast post-Silver-Soakers quest finishers (<= 150 Treats at >=4M Honey when nextGear >= 100M & cost <= 25% Honey),
+-- respects holdingForSlot (blocks 5,000-Treat 50M Sights On The Stars drains while saving for HiveSlot #30/#35!),
 -- and NEVER siphons Honey away from immediate < 25M gear (Mondo Belt / Golden Rake / Silver Soakers)!
-function Hive.ShouldBuyQuestTreatsNow(wantAmt, bees, honey, nextGearHoney)
+function Hive.ShouldBuyQuestTreatsNow(wantAmt, bees, honey, nextGearHoney, holdingForSlot)
     local w = tonumber(wantAmt) or 0
     if w <= 0 then return false end
     if w <= 25 then return true end
     local b = tonumber(bees) or 0
     local h = tonumber(honey) or 0
     local ng = tonumber(nextGearHoney) or 1e18
+    if holdingForSlot == true then
+        -- While saving for an imminent HiveSlot (#26..#35, especially 30/35-Bee Zone Gates), ONLY permit tiny <=150-Treat finishers <=10% Honey!
+        return b >= 25 and ng >= 100000000 and w <= 150 and h >= 10000000 and (w * 10000) <= (h * 0.10)
+    end
     if b >= 25 and ng >= 100000000 and h >= 4000000 then
         if w <= 150 and (w * 10000) <= (h * 0.25) then
             return true
@@ -14419,11 +14427,14 @@ function Hive.TickSmartFeeder(preemptPriority)
     if type(qFeed) == "table" and type(qFeed.item) == "string" then
         local haveF = Cache.GetEggCount(qFeed.item)
         local wantAmt = mmax(1, tonumber(qFeed.amount) or 1)
-        -- Pro Economic Guard: NEVER siphon Honey from immediate gear (Mondo Belt / Golden Rake / Silver Soakers), while ignoring earlySkip fillers!
+        -- Pro Economic Guard: NEVER siphon Honey from immediate gear (Mondo Belt / Golden Rake / Silver Soakers) OR imminent HiveSlot #30/#35!
         local honeyNow = Cache.GetHoney()
+        local unlockedQ = Cache.GetUnlockedCells()
+        local nextSlotQ = (#cells == unlockedQ and unlockedQ < 35) and Cache.GetHiveSlotCost(unlockedQ + 1) or 0
+        local holdSlotQ = Hive.ShouldHoldShopForNextSlot(honeyNow, #cells, unlockedQ, nextSlotQ)
         local nextGearH = Hive.FindNextAffordableMatGearHoney(#cells, Cache.HasItem, HasMats, hasVicF)
         local deficitF = mmax(0, wantAmt - haveF)
-        local canBuyQuestTreats = deficitF > 0 and Hive.ShouldBuyQuestTreatsNow(deficitF, #cells, honeyNow, nextGearH)
+        local canBuyQuestTreats = deficitF > 0 and Hive.ShouldBuyQuestTreatsNow(deficitF, #cells, honeyNow, nextGearH, holdSlotQ)
         if deficitF > 0 and qFeed.item == "Treat" and canBuyQuestTreats and Config.AutoBuyQuestTreats ~= false and atHive and (now - Hive.LastTreatBuyAt) >= 90 then
             local c1 = Hive.GetTreatBatchCost(1, st)
             local chosenAmt = Hive.ComputeAffordableTreatBatch(deficitF, honeyNow, c1, GetTreatCostForSelf)
