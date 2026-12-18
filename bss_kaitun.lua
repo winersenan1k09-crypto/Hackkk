@@ -4435,25 +4435,49 @@ end
 
 local mfloor = math.floor
 
+-- Pure Loot Target Picker (unit-testable!): prioritizes Token Link #1 (instant full-field loot vacuum!) then nearest token!
+function Mobs.PickNextLootIndex(distSqArr, isLinkArr, count)
+    local bestIdx = 0
+    local bestScore = 1e18
+    for i = 1, count do
+        local dSq = distSqArr[i]
+        -- Token Link acts as a 0-distance magnet (instantly collects ALL 40+ Sprout/Planter/Boss loot tokens at once!)
+        local eff = isLinkArr[i] and (dSq * 0.01) or dSq
+        if eff < bestScore then
+            bestScore = eff
+            bestIdx = i
+        end
+    end
+    return bestIdx
+end
+
+local LootDistSq = table.create(96, 0)
+local LootIsLink = table.create(96, false)
+local LootPosX = table.create(96, 0)
+local LootPosY = table.create(96, 0)
+local LootPosZ = table.create(96, 0)
+local LootKeyArr = table.create(96, 0)
+local LootInstArr = table.create(96, nil)
+
 local function CollectLootInRadius(centerPos, radius, maxSec, preemptPriority)
     local ws = Svc.Workspace
     local colF = ws and ws:FindFirstChild("Collectibles")
     if not colF then return 0 end
+    if not Cache.TexBuilt then Cache.BuildTokenTextureMap() end
     local deadline = clock() + (tonumber(maxSec) or 5.5)
     local maxTrans = tonumber(Config.TokenMaxTransparency) or 0.65
     local radSq = radius * radius
     local triedKeys = {}
     local steps = 0
 
-    while BSS.IsRunning() and clock() < deadline and steps < 48 do
+    while BSS.IsRunning() and clock() < deadline and steps < 90 do
         BSS.TouchHeartbeat("P2_Loot")
         local _, _, hrpL = Nav.GetCharParts()
         local refP = hrpL and hrpL.Position or centerPos
-        local found = nil
-        local foundKey = 0
-        local bestDistSq = 1e18
+        local candN = 0
         local kids = colF:GetChildren()
         for i = 1, #kids do
+            if candN >= 96 then break end
             local p = kids[i]
             if p:IsA("BasePart") and p.Transparency <= maxTrans then
                 local pos = p.Position
@@ -4464,24 +4488,43 @@ local function CollectLootInRadius(centerPos, radius, maxSec, preemptPriority)
                         local rx = pos.X - refP.X
                         local rz = pos.Z - refP.Z
                         local rSq = rx * rx + rz * rz
-                        if rSq < bestDistSq then
-                            bestDistSq = rSq
-                            found = pos
-                            foundKey = qKey
+                        local isLink = false
+                        local dec = p:FindFirstChild("FrontDecal") or p:FindFirstChildOfClass("Decal")
+                        if dec and dec:IsA("Decal") then
+                            local info = Cache.ResolveTextureInfo(dec.Texture)
+                            if info and info.name == "Token Link" then
+                                isLink = true
+                            end
                         end
+                        candN = candN + 1
+                        LootDistSq[candN] = rSq
+                        LootIsLink[candN] = isLink
+                        LootPosX[candN] = pos.X
+                        LootPosY[candN] = pos.Y
+                        LootPosZ[candN] = pos.Z
+                        LootKeyArr[candN] = qKey
+                        LootInstArr[candN] = p
                     end
                 end
             end
         end
-        if not found then break end
+        if candN == 0 then break end
+        local pick = Mobs.PickNextLootIndex(LootDistSq, LootIsLink, candN)
+        if pick <= 0 then break end
         steps = steps + 1
-        triedKeys[foundKey] = true
-        local st = Nav.WalkTo(found, 1.8, 3.8, preemptPriority, nil)
+        triedKeys[LootKeyArr[pick]] = true
+        local foundPos = Vector3.new(LootPosX[pick], LootPosY[pick], LootPosZ[pick])
+        local foundInst = LootInstArr[pick]
+        -- Pass live foundInst so WalkTo zero-overshoot pivots immediately when Token Link / another player collects it!
+        local st = Nav.WalkTo(foundPos, 1.6, 4.6, preemptPriority, nil, false, foundInst)
         if st == "preempted" or st == "stopped" or st == "dead" then
             break
         end
-        -- Mandatory yield prevents zero-yield Script Timeout if collectible is already <= 3.8 studs away!
-        twait(0.08)
+        if st == "arrived" then
+            BSS.Stats.TokensCollected = BSS.Stats.TokensCollected + 1
+        end
+        -- Mandatory yield prevents zero-yield Script Timeout if collectible is already <= 4.6 studs away!
+        twait(0.03)
     end
     return steps
 end
@@ -5226,8 +5269,10 @@ function Mobs.RunSprout(preemptPriority)
         local still = Mobs.FindActiveSprout()
         if still ~= fn then
             Farm.StopFieldAutoClick()
+            -- Wait 0.35s for Sprout explosion tokens to finish landing, then atomic full-field Token-Link-first sweep (74 studs, 11.5s)!
+            twait(0.35)
             local c = Nav.GetFieldCenter(fn)
-            if c then CollectLootInRadius(c, 52, 5.5, preemptPriority) end
+            if c then CollectLootInRadius(c, 74, 11.5, nil) end
             return true
         end
         local okFarm = Farm.FarmFieldTick(fn, preemptPriority)
@@ -6679,6 +6724,7 @@ local Quests = {
     QuestNeedsPlanterFullHarvest = false,
     QuestNeedsPlanterFields = {},
     LastQuestActiveItemAt = -1e9,
+    LastQuestBeanAt = -1e9,
     QuestMonsterSet = {},
     QuestMonsterPriority = {},
     QuestFocusName = "",
@@ -7849,6 +7895,17 @@ function Quests.ShouldUseQuestActiveItem(spec, haveCount, inFarmField, bagPct)
     return (tonumber(haveCount) or 0) >= 1
 end
 
+-- Pure Safe Surplus Magic Bean Sprout Planter Guard (unit-testable!):
+-- Plants a surplus Magic Bean ONLY when a core quest needs Sprout tokens (e.g. Science Bear "Subsidized Agriculture" / Spirit Bear),
+-- no Sprout is currently active, player is inside a field with bag < 70%, AND Magic Beans are STRICTLY above gear/planter reserves!
+function Quests.ShouldPlantQuestSproutBean(questNeedsSprouts, magicBeans, beanReserve, inFarmField, hasActiveSprout, bagPct)
+    if questNeedsSprouts ~= true then return false end
+    if hasActiveSprout == true or not inFarmField then return false end
+    if (tonumber(bagPct) or 0) >= 0.70 then return false end
+    local keep = mmax(5, tonumber(beanReserve) or 5)
+    return (tonumber(magicBeans) or 0) > keep
+end
+
 -- Execute Special Quest Actions (Wind Shrine donation, Gumdrops Goo, Jelly Bean share, Quest FieldDice/MagicBean/CloudVial!)
 function Quests.ExecuteSpecialHandlers(preemptPriority)
     -- 1. Quest Wind Shrine Donation (supports multiple donation tasks per quest; NEVER donates Diamond/Star eggs!)
@@ -7902,6 +7959,29 @@ function Quests.ExecuteSpecialHandlers(preemptPriority)
             if okU then
                 Cache.MarkDirty("Eggs")
                 BSS.Log("INFO", "Quest used active item: " .. uSpec.activeName .. " in " .. tostring(curF))
+                return true
+            end
+        end
+    end
+
+    -- 3b. Surplus Magic Bean Sprout Starter for Science/Spirit "Collect Tokens from Sprouts" quests (strictly above Candy/Clay Planter reserves!)
+    if Quests.QuestNeedsSprouts and (clock() - Quests.LastQuestBeanAt) >= 75.0 then
+        local _, _, hrpB = Nav.GetCharParts()
+        local curFB = hrpB and Nav.FindFieldAtPosition(hrpB.Position) or nil
+        local hasSprNow = (BSS.Mobs and type(BSS.Mobs.FindActiveSprout) == "function" and BSS.Mobs.FindActiveSprout() ~= nil) or false
+        local bagPctB = (BSS.Farm and type(BSS.Farm.GetBagPct) == "function") and BSS.Farm.GetBagPct() or 0
+        local beanRes = 5
+        if BSS.Hive and type(BSS.Hive.ComputeMaterialReserves) == "function" then
+            local beesB, _, _, vicLvB = Cache.CountBeesAndStats()
+            local resB = BSS.Hive.ComputeMaterialReserves(Cache.HasItem, Cache.GetEggCount, beesB, vicLvB > 0)
+            beanRes = mmax(5, tonumber(resB and resB.MagicBean) or 5)
+        end
+        if Quests.ShouldPlantQuestSproutBean(Quests.QuestNeedsSprouts, Cache.GetEggCount("MagicBean"), beanRes, curFB ~= nil, hasSprNow, bagPctB) then
+            Quests.LastQuestBeanAt = clock()
+            local okMB = Net.Call1("PlayerActivesCommand", { Name = "Magic Bean" }, 5.0)
+            if okMB then
+                Cache.MarkDirty("Eggs")
+                BSS.Log("INFO", "Quest Sprout planted surplus Magic Bean in " .. tostring(curFB) .. " (kept >= " .. tostring(beanRes) .. " reserve)")
                 return true
             end
         end
@@ -8839,9 +8919,9 @@ function Quests.TickPlantersAndNectars(preemptPriority)
                 Cache.MarkDirty()
                 BSS.Log("INFO", "Harvested " .. pType .. " in " .. (fName ~= "" and fName or "field") .. " (" .. tostring(math.floor(growth * 100)) .. "%)")
                 twait(0.85)
-                -- Scoop ALL dropped Planter tokens (Nectar, Wax, Extracts, Magic Beans, DBQuest1 Planter Tokens!)
+                -- Scoop ALL dropped Planter tokens atomically (Token Link first -> Nectar, Soft Wax, Extracts, Magic Beans, DBQuest tokens!)
                 if lootPos and BSS.Mobs and type(BSS.Mobs.CollectLootInRadius) == "function" then
-                    BSS.Mobs.CollectLootInRadius(lootPos, 48, 6.0, preemptPriority)
+                    BSS.Mobs.CollectLootInRadius(lootPos, 64, 10.5, nil)
                 end
                 -- Replant quickly on next upkeep pass instead of waiting a full 40s!
                 Quests.LastPlanterAt = clock() - 36
@@ -12411,6 +12491,15 @@ function HUD.BuildSnapshot()
     )
     BSS.Stats.Summary = summary
 
+    local activePlantersNow = (Quests and tonumber(Quests.ActivePlanterCount)) or 0
+    if Quests and type(Quests.GetActivePlanterSnapshot) == "function" then
+        local liveP = Quests.GetActivePlanterSnapshot()
+        if liveP > 0 then
+            Quests.ActivePlanterCount = liveP
+            activePlantersNow = liveP
+        end
+    end
+
     local snap = {
         script = BSS.Name,
         version = BSS.Version,
@@ -12463,7 +12552,7 @@ function HUD.BuildSnapshot()
         bubbles = tonumber(BSS.Stats.BubblesPopped) or 0,
         mobs = tonumber(BSS.Stats.MobsKilled) or 0,
         planters = tonumber(BSS.Stats.PlantersHarvested) or 0,
-        active_planters = (Quests and tonumber(Quests.ActivePlanterCount)) or 0,
+        active_planters = activePlantersNow,
         purchases = tonumber(BSS.Stats.Purchases) or 0,
         cycles = tonumber(BSS.Stats.Cycles) or 0,
         errors = tonumber(BSS.Stats.Errors) or 0,
