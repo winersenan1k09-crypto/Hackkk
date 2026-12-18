@@ -3580,15 +3580,43 @@ function Farm.FindFieldFastMobPos(fieldName)
     return nil
 end
 
+-- Pure per-species overhead hover altitude offset (unit-testable!):
+-- Calibrated for BOTH brand-new accounts (0-25 bees) and low-FPS Android headless (2-15 FPS):
+--   Ladybug / Rhino Beetle -> +12.5 (0 melee hits, starter Lv1 bees stay glued on target)
+--   Werewolf               -> +14.5 (0 hits, anti-reset across Cactus/Pumpkin/Pine/WerewolfCave)
+--   Spider/Mantis/Scorpion -> +21.5 (clears Mantis 18-19 stud vertical leap & Spider/Scorpion lunges)
+function Farm.GetFieldMobHoverOffset(mobName, fieldName)
+    if type(mobName) == "string" then
+        if string.sub(mobName, 1, 8) == "Werewolf" then
+            return 14.5
+        elseif string.sub(mobName, 1, 6) == "Mantis"
+            or string.sub(mobName, 1, 8) == "Scorpion"
+            or string.sub(mobName, 1, 6) == "Spider"
+            or string.sub(mobName, 1, 7) == "Vicious" then
+            return 21.5
+        elseif string.sub(mobName, 1, 7) == "Ladybug"
+            or string.sub(mobName, 1, 5) == "Rhino" then
+            return 12.5
+        end
+    end
+    if fieldName == "Cactus Field" or fieldName == "Pumpkin Patch" then
+        return 14.5
+    end
+    return 14.5
+end
+
 -- Zero-alloc nearby hostile mob detector (per-monster radius + multi-mob centroid avoids running into twin mob #2!)
-function Farm.FindNearbyThreatInField(myPos, fieldName)
+-- Optional maxDy allows aerial hover tracking (maxDy=28) to keep tracking mobs directly below without dropping onto them!
+function Farm.FindNearbyThreatInField(myPos, fieldName, maxDy)
     local ws = Svc.Workspace
     local mf = ws and ws:FindFirstChild("Monsters")
-    if not mf then return nil end
-    local lp = BSS.LP
+    if not mf then return nil, nil end
+    local dyLim = tonumber(maxDy) or 12
     local kids = mf:GetChildren()
     local sumX, sumY, sumZ = 0, 0, 0
     local hits = 0
+    local topMobName = nil
+    local topDanger = -1
     for i = 1, #kids do
         local m = kids[i]
         local hum = m:FindFirstChildOfClass("Humanoid")
@@ -3597,7 +3625,7 @@ function Farm.FindNearbyThreatInField(myPos, fieldName)
                 local root = m:FindFirstChild("HumanoidRootPart") or m:FindFirstChild("Torso") or m:FindFirstChildWhichIsA("BasePart")
                 if root and root:IsA("BasePart") then
                     local pos = root.Position
-                    if mabs(pos.Y - myPos.Y) <= 12 then
+                    if mabs(pos.Y - myPos.Y) <= dyLim then
                         local dx = pos.X - myPos.X
                         local dz = pos.Z - myPos.Z
                         local dSq = dx * dx + dz * dz
@@ -3607,14 +3635,18 @@ function Farm.FindNearbyThreatInField(myPos, fieldName)
                             sumY = sumY + pos.Y
                             sumZ = sumZ + pos.Z
                             hits = hits + 1
+                            if rad > topDanger then
+                                topDanger = rad
+                                topMobName = m.Name
+                            end
                         end
                     end
                 end
             end
         end
     end
-    if hits == 0 then return nil end
-    return Vector3.new(sumX / hits, sumY / hits, sumZ / hits)
+    if hits == 0 then return nil, nil end
+    return Vector3.new(sumX / hits, sumY / hits, sumZ / hits), topMobName
 end
 
 -- Anti-corner-trap tangent escape: if straight-away vector is pinned against a field wall, slide +/-90 deg along perimeter!
@@ -3645,22 +3677,25 @@ function Farm.ComputeSafeEscapePos(myPos, threatPos, fieldName, stepDist)
     return (s2 >= s3) and cand2 or cand3
 end
 
--- Multi-step threat clearance (up to 7.5s for fast mobs):
--- For fast dangerous field mobs (Mantis/Scorpion/Spider/Werewolf) with BossHoverMode=true, hovers cleanly at groundY+15.5
--- right above the mob (keeps aggro so Werewolf never resets, clears all ground bites, NEVER drops early across field borders!).
-local function DoInFieldThreatDodge(hum, hrp, threatPos, fieldName, preemptPriority)
+-- Universal overhead mob hover evasion (for BOTH new accounts 0-25 bees & low-FPS headless cloud phones!):
+-- Tweens/hovers directly above ANY active threat mob's head (Ladybug/Rhino +12.5, Werewolf +14.5, Spider/Mantis/Scorpion +21.5)
+-- until our bees finish killing it (0 melee damage, zero premature drops across field borders!).
+function Farm.DoInFieldThreatDodge(hum, hrp, threatPos, fieldName, preemptPriority, threatName)
     Farm.LastDodgeAt = clock()
-    local fastCnt = Farm.CollectFieldFastMobs(fieldName)
-    if Config.BossHoverMode ~= false and fastCnt > 0 and type(Nav.HoverStep) == "function" then
+    if Config.BossHoverMode ~= false and type(Nav.HoverStep) == "function" then
         local fc = Nav.GetFieldCenter(fieldName)
         local groundY = fc and (fc.Y - 3.5) or (hrp.Position.Y - 3)
-        -- Mantis leaps up to ~18-19 studs vertically; hover +21.5 in Mantis/Scorpion/Spider fields, +15.5 in Cactus/Pumpkin/Pine (Werewolf anti-reset)!
-        local isWerewolfZone = (fieldName == "Cactus Field" or fieldName == "Pumpkin Patch")
-        local hoverY = groundY + (isWerewolfZone and 15.5 or 21.5)
-        local hoverEnd = clock() + 7.5
-        local lastStepAt = clock()
         local curT = threatPos
+        local curName = threatName
+        if not curName then
+            local _, detName = Farm.FindNearbyThreatInField(hrp.Position, fieldName, 24)
+            curName = detName
+        end
+        local hoverEnd = clock() + 18.0
+        local lastStepAt = clock()
+        local firstStep = true
         while BSS.IsRunning() and clock() < hoverEnd do
+            BSS.TouchHeartbeat("P4_MobHover")
             if Farm.ShouldConvert() then
                 Nav.ReleaseHover()
                 return "bag_full"
@@ -3670,22 +3705,37 @@ local function DoInFieldThreatDodge(hum, hrp, threatPos, fieldName, preemptPrior
                 return "preempted"
             end
             local nowT = clock()
-            local dt = nowT - lastStepAt
+            local dt = firstStep and 0.16 or (nowT - lastStepAt)
             lastStepAt = nowT
-            local hPos = Nav.ClampToField(Vector3.new(curT.X, hoverY, curT.Z), fieldName, 6)
-            Nav.HoverStep(Vector3.new(hPos.X, hoverY, hPos.Z), dt, 135)
+            local hOff = Farm.GetFieldMobHoverOffset(curName, fieldName)
+            local hoverY = groundY + hOff
+            local hx, hz = curT.X, curT.Z
+            if type(curName) == "string" and string.sub(curName, 1, 8) == "Werewolf" then
+                hx = mmax(-368, mmin(-126, hx))
+                hz = mmax(-242, mmin(-70, hz))
+            elseif fieldName then
+                local hPos = Nav.ClampToField(Vector3.new(hx, hoverY, hz), fieldName, 6)
+                hx, hz = hPos.X, hPos.Z
+            end
+            Nav.HoverStep(Vector3.new(hx, hoverY, hz), dt, firstStep and 155 or 135)
+            firstStep = false
+            Farm.PulseFieldClick()
             twait(0.05)
-            if Farm.CollectFieldFastMobs(fieldName) > 0 then
-                curT = Vector3.new(HazX[1], groundY + 3, HazZ[1])
+            local _, _, rCheck = Nav.GetCharParts()
+            if not rCheck then
+                Nav.ReleaseHover()
+                return "dead"
+            end
+            -- Track live mobs directly underneath us with generous vertical window (maxDy=28) so we NEVER drop early!
+            local nextT, nextName = Farm.FindNearbyThreatInField(rCheck.Position, fieldName, 28)
+            if not nextT then
+                nextT, nextName = Farm.FindNearbyThreatInField(rCheck.Position, nil, 28)
+            end
+            if nextT then
+                curT = nextT
+                if nextName then curName = nextName end
             else
-                -- Also check borderless threat around player (catches Werewolf stepping across Cactus/Pumpkin/Pine edge!)
-                local _, _, rCheck = Nav.GetCharParts()
-                local nearAny = rCheck and Farm.FindNearbyThreatInField(rCheck.Position, nil) or nil
-                if nearAny then
-                    curT = nearAny
-                else
-                    break
-                end
+                break
             end
         end
         Nav.ReleaseHover()
@@ -3726,6 +3776,8 @@ local function DoInFieldThreatDodge(hum, hrp, threatPos, fieldName, preemptPrior
     Farm.LastDodgeAt = clock()
     return lastRes
 end
+
+local DoInFieldThreatDodge = Farm.DoInFieldThreatDodge
 
 -- Pure HP retreat evaluator (unit-testable!): retreats if threat nearby (<45% HP) OR critically low (<35% HP standalone)
 function Farm.ShouldRetreatForHP(hpPct, hasThreat)
@@ -3896,11 +3948,11 @@ function Farm.FarmFieldTick(fieldName, preemptPriority)
 
         Farm.PulseFieldClick()
 
-        -- In-field mob dodge: hop away clamped inside field so bees kill the mob while we stay high HP
+        -- In-field mob dodge: hover overhead above ANY threat mob so bees kill it with 0 damage!
         if Config.AutoDodgeFieldMobs and (clock() - Farm.LastDodgeAt) >= 0.40 then
-            local threatPos = Farm.FindNearbyThreatInField(hrp2.Position, fieldName)
+            local threatPos, threatName = Farm.FindNearbyThreatInField(hrp2.Position, fieldName)
             if threatPos then
-                local dSt = DoInFieldThreatDodge(hum2, hrp2, threatPos, fieldName, preemptPriority)
+                local dSt = DoInFieldThreatDodge(hum2, hrp2, threatPos, fieldName, preemptPriority, threatName)
                 if dSt == "bag_full" then
                     Farm.StopFieldAutoClick()
                     return true
@@ -3921,9 +3973,9 @@ function Farm.FarmFieldTick(fieldName, preemptPriority)
                 return true
             elseif st == "threat" then
                 local _, hT, rT = Nav.GetCharParts()
-                local tp = rT and Farm.FindNearbyThreatInField(rT.Position, fieldName)
+                local tp, tn = rT and Farm.FindNearbyThreatInField(rT.Position, fieldName)
                 if hT and rT and tp then
-                    DoInFieldThreatDodge(hT, rT, tp, fieldName, preemptPriority)
+                    DoInFieldThreatDodge(hT, rT, tp, fieldName, preemptPriority, tn)
                 end
             end
             Farm.PulseFieldClick()
@@ -3971,9 +4023,9 @@ function Farm.FarmFieldTick(fieldName, preemptPriority)
                     return true
                 elseif st == "threat" then
                     local _, hT, rT = Nav.GetCharParts()
-                    local tp = rT and Farm.FindNearbyThreatInField(rT.Position, fieldName)
+                    local tp, tn = rT and Farm.FindNearbyThreatInField(rT.Position, fieldName)
                     if hT and rT and tp then
-                        DoInFieldThreatDodge(hT, rT, tp, fieldName, preemptPriority)
+                        DoInFieldThreatDodge(hT, rT, tp, fieldName, preemptPriority, tn)
                     end
                 end
                 Farm.PulseFieldClick()
@@ -5158,6 +5210,20 @@ function Mobs.RunPuffshroom(preemptPriority)
 
         Farm.PulseFieldClick()
 
+        -- 0. Overhead hover defense if Werewolf/Spider/Mantis/Ladybug/Rhino closes in during Puffshroom!
+        if Config.AutoDodgeFieldMobs and Farm.FindNearbyThreatInField and Farm.DoInFieldThreatDodge then
+            local tp0, tn0 = Farm.FindNearbyThreatInField(hrpP.Position, fn)
+            if tp0 then
+                local dSt0 = Farm.DoInFieldThreatDodge(humP, hrpP, tp0, fn, preemptPriority, tn0)
+                if dSt0 == "bag_full" then
+                    Farm.StopFieldAutoClick()
+                    return false
+                elseif dSt0 == "preempted" or dSt0 == "stopped" or dSt0 == "dead" then
+                    break
+                end
+            end
+        end
+
         -- 1. Actively grab ALL ability tokens, bubbles & FuzzBombs around the Puffshroom (NEVER stand frozen inside the stem!)
         local nT = Farm.ScanFieldTargets(fn, hrpP.Position)
         local tPos, tKind, tInst = Farm.PickBestTarget(nT)
@@ -5168,11 +5234,15 @@ function Mobs.RunPuffshroom(preemptPriority)
                 return false
             elseif stW == "threat" then
                 local _, hT, rT = Nav.GetCharParts()
-                local tp = rT and Farm.FindNearbyThreatInField and Farm.FindNearbyThreatInField(rT.Position, fn)
-                if hT and rT and tp then
-                    hT.Jump = true
-                    hT:MoveTo(Farm.ComputeSafeEscapePos(rT.Position, tp, fn, 24))
-                    twait(0.25)
+                local tp, tn = rT and Farm.FindNearbyThreatInField and Farm.FindNearbyThreatInField(rT.Position, fn)
+                if hT and rT and tp and Farm.DoInFieldThreatDodge then
+                    local dStW = Farm.DoInFieldThreatDodge(hT, rT, tp, fn, preemptPriority, tn)
+                    if dStW == "bag_full" then
+                        Farm.StopFieldAutoClick()
+                        return false
+                    elseif dStW == "preempted" or dStW == "stopped" or dStW == "dead" then
+                        break
+                    end
                 end
             elseif stW == "arrived" then
                 if tKind == "Bubble" then
@@ -5197,11 +5267,15 @@ function Mobs.RunPuffshroom(preemptPriority)
                 return false
             elseif stS == "threat" then
                 local _, hT, rT = Nav.GetCharParts()
-                local tp = rT and Farm.FindNearbyThreatInField and Farm.FindNearbyThreatInField(rT.Position, fn)
-                if hT and rT and tp then
-                    hT.Jump = true
-                    hT:MoveTo(Farm.ComputeSafeEscapePos(rT.Position, tp, fn, 24))
-                    twait(0.25)
+                local tp, tn = rT and Farm.FindNearbyThreatInField and Farm.FindNearbyThreatInField(rT.Position, fn)
+                if hT and rT and tp and Farm.DoInFieldThreatDodge then
+                    local dStS = Farm.DoInFieldThreatDodge(hT, rT, tp, fn, preemptPriority, tn)
+                    if dStS == "bag_full" then
+                        Farm.StopFieldAutoClick()
+                        return false
+                    elseif dStS == "preempted" or dStS == "stopped" or dStS == "dead" then
+                        break
+                    end
                 end
             elseif stS == "preempted" or stS == "stopped" or stS == "dead" then
                 break
@@ -5210,6 +5284,7 @@ function Mobs.RunPuffshroom(preemptPriority)
         Farm.PulseFieldClick()
         twait(0.02)
     end
+    Nav.ReleaseHover()
     Farm.StopFieldAutoClick()
     return true
 end
@@ -5959,19 +6034,29 @@ function Mobs.ComputeMonsterKitePos(myPos, mobPos, fieldName, desiredDist, orbit
     return clamped, sign
 end
 
+-- Pure helper: universal overhead mob hover gate (ALL field mobs including Ladybug & Rhino Beetle for new accounts + low-FPS!).
+function Mobs.ShouldUseFieldMobHover(monsterName)
+    if Config.BossHoverMode == false then return false end
+    return type(monsterName) == "string" and monsterName ~= ""
+end
+
 -- Pure field-mob aerial hover position calculator (unit-testable!):
--- Werewolf roams Cactus + Pumpkin + Pine Tree + WerewolfCave (X[-368..-126], Z[-242..-70]) -> hover at groundY+14.5
--- without trapping inside Cactus Field so Werewolf NEVER resets or escapes tracking!
+--   Werewolf               -> groundY+14.5 across Cactus/Pumpkin/Pine/WerewolfCave (anti-reset!)
+--   Ladybug / Rhino Beetle -> groundY+12.5 (0 melee hits on brand-new accounts, Lv1 starter bees keep 100% DPS!)
+--   Mantis/Scorpion/Spider -> groundY+21.5 (clears Mantis 18-19 stud vertical leaps 100%!)
 function Mobs.ComputeFieldMobHoverPos(mobPos, monsterName, fieldName, groundY)
     local g = tonumber(groundY) or (mobPos.Y - 3)
-    if monsterName == "Werewolf" then
+    if monsterName == "Werewolf" or (type(monsterName) == "string" and string.sub(monsterName, 1, 8) == "Werewolf") then
         local hY = g + 14.5
         local cx = math.max(-368, math.min(-126, mobPos.X))
         local cz = math.max(-242, math.min(-70, mobPos.Z))
         return Vector3.new(cx, hY, cz)
     end
-    -- Mantis leaps up to ~18-19 studs vertically -> +21.5 clears Mantis/Scorpion/Spider leaps 100% while bees keep full DPS!
-    local hY = g + 21.5
+    local hOff = 21.5
+    if type(monsterName) == "string" and (string.sub(monsterName, 1, 7) == "Ladybug" or string.sub(monsterName, 1, 5) == "Rhino") then
+        hOff = 12.5
+    end
+    local hY = g + hOff
     local cand = Vector3.new(mobPos.X, hY, mobPos.Z)
     if fieldName then
         local cl = Nav.ClampToField(cand, fieldName, 6)
@@ -6078,11 +6163,15 @@ function Mobs.RunFieldMobLoop(preemptPriority)
                         if pass == 2 then Mobs.LastGenericMobAt = now end
                         Mobs.LastEventName = "Mob(" .. item.spawner .. ")"
                         local arenaCenter = Nav.GetFieldCenter(item.field) or sp.pos
-                        -- Atomic flight & fight: never let P2/P3 preempt an active mob kill mid-way!
-                        local ok = Nav.TravelTo(arenaCenter, 16, nil)
+                        local useMobHover = Mobs.ShouldUseFieldMobHover(item.monster)
+                        local mobGroundY = arenaCenter.Y - 3.5
+                        local entryHoverH = (item.monster == "Ladybug" or item.monster == "Rhino Beetle") and 11.5 or 14.0
+                        -- Atomic flight & fight: enter field airborne when BossHoverMode=true so spawn-frame bites NEVER hit on low FPS / new accounts!
+                        local ok = useMobHover
+                            and Nav.TravelTo(Vector3.new(arenaCenter.X, mobGroundY + entryHoverH, arenaCenter.Z), 16, nil)
+                            or Nav.TravelTo(arenaCenter, 16, nil)
                         if ok then
-                            -- Safe aggro approach: NEVER walk face-first onto Spider/Werewolf cave!
-                            -- Stop at standoff radius or break the instant the live monster spawns so kite loop takes over at 100% HP!
+                            -- Safe aggro approach: glide overhead to spawner standoff (NEVER walk face-first onto Spider/Werewolf/Ladybug!)
                             local aggroTarget = nil
                             if item.spawner == "WerewolfCave" then
                                 aggroTarget = Vector3.new(-152, 70, -142)
@@ -6090,17 +6179,33 @@ function Mobs.RunFieldMobLoop(preemptPriority)
                                 aggroTarget = Nav.ClampToField(sp.pos, item.field, 10)
                             end
                             if aggroTarget then
-                                local aggroEnd = clock() + 6.0
+                                local aggroStart = clock()
+                                local aggroEnd = aggroStart + 6.0
+                                local aggStepAt = aggroStart
                                 while BSS.IsRunning() and clock() < aggroEnd do
                                     local monEarly = FindLiveFieldMonster(item.monster, item.field)
                                     if monEarly then break end
                                     local _, humA, hrpA = Nav.GetCharParts()
                                     if not humA or not hrpA then break end
-                                    if (hrpA.Position - aggroTarget).Magnitude <= 10 then break end
-                                    Nav.EnsureUpright()
-                                    Nav.ApplySafeWalkSpeed()
-                                    humA:MoveTo(aggroTarget)
-                                    twait(0.14)
+                                    if useMobHover and type(Nav.HoverStep) == "function" then
+                                        local nowA = clock()
+                                        -- Hover at +9.5 above ground to wake spawner safely; dip briefly to +4.5 only if unwoken after 2.4s
+                                        local wakeY = ((nowA - aggroStart) >= 2.4 and (nowA - aggroStart) <= 3.1) and (mobGroundY + 4.5) or (mobGroundY + 9.5)
+                                        local aPos = Vector3.new(aggroTarget.X, wakeY, aggroTarget.Z)
+                                        Nav.HoverStep(aPos, nowA - aggStepAt, 130)
+                                        aggStepAt = nowA
+                                        if (Vector3.new(hrpA.Position.X, 0, hrpA.Position.Z) - Vector3.new(aggroTarget.X, 0, aggroTarget.Z)).Magnitude <= 8
+                                            and (nowA - aggroStart) >= 1.2 then
+                                            break
+                                        end
+                                        twait(0.06)
+                                    else
+                                        if (hrpA.Position - aggroTarget).Magnitude <= 10 then break end
+                                        Nav.EnsureUpright()
+                                        Nav.ApplySafeWalkSpeed()
+                                        humA:MoveTo(aggroTarget)
+                                        twait(0.14)
+                                    end
                                 end
                             end
                             local fightStart = clock()
@@ -6114,9 +6219,8 @@ function Mobs.RunFieldMobLoop(preemptPriority)
                             local lastHpDropAt = fightStart
                             local killed = false
                             local wantDist = (item.monster == "Werewolf") and 28 or ((item.monster == "Mantis" or item.monster == "Scorpion" or item.monster == "Spider") and 26 or 17)
-                            local useMobHover = (Config.BossHoverMode ~= false) and (item.monster == "Mantis" or item.monster == "Scorpion" or item.monster == "Spider" or item.monster == "Werewolf")
-                            local mobGroundY = arenaCenter.Y - 3.5
                             local mobLastStepAt = clock()
+                            local firstHoverStep = true
 
                             while BSS.IsRunning() and clock() < waitEnd do
                                 BSS.TouchHeartbeat("P4_FieldMob")
@@ -6148,11 +6252,12 @@ function Mobs.RunFieldMobLoop(preemptPriority)
                                         end
                                     end
                                     if useMobHover then
-                                        -- 0-damage anti-reset aerial hover (Werewolf tracks seamlessly across Cactus/Pumpkin/Pine at Y+14.5!)
-                                        local dtM = nowT - mobLastStepAt
+                                        -- 0-damage overhead hover directly above ANY field mob (Ladybug/Rhino +12.5, Werewolf +14.5, Spider/Mantis/Scorpion +21.5!)
+                                        local dtM = firstHoverStep and 0.16 or (nowT - mobLastStepAt)
                                         mobLastStepAt = nowT
                                         local hTargetM = Mobs.ComputeFieldMobHoverPos(mHrp.Position, item.monster, item.field, mobGroundY)
-                                        Nav.HoverStep(hTargetM, dtM, 135)
+                                        Nav.HoverStep(hTargetM, dtM, firstHoverStep and 155 or 135)
+                                        firstHoverStep = false
                                     else
                                         -- Monster-locked perpendicular kiting around live monster (bees stay locked, mob misses!)
                                         local kPos, newSign = Mobs.ComputeMonsterKitePos(hrpM.Position, mHrp.Position, item.field, wantDist, orbitSign)
@@ -6166,10 +6271,6 @@ function Mobs.RunFieldMobLoop(preemptPriority)
                                         humM:MoveTo(kPos)
                                     end
                                 else
-                                    if useMobHover then
-                                        Nav.ReleaseHover()
-                                        mobLastStepAt = nowT
-                                    end
                                     if sawMob then
                                         -- Monster just disappeared: re-check MonsterTimes after 0.3s to confirm kill!
                                         twait(0.30)
@@ -6182,12 +6283,29 @@ function Mobs.RunFieldMobLoop(preemptPriority)
                                         -- Spawner never spawned a mob within 8s -> clean backoff
                                         break
                                     end
-                                    local closeThreat = Farm.FindNearbyThreatInField and Farm.FindNearbyThreatInField(hrpM.Position, item.field) or nil
+                                    -- Stay hovering overhead if ANY twin/nearby threat mob is still alive below (NEVER drop into twin mob #2!)
+                                    local closeThreat, closeName = nil, nil
+                                    if Farm.FindNearbyThreatInField then
+                                        closeThreat, closeName = Farm.FindNearbyThreatInField(hrpM.Position, item.field, useMobHover and 28 or 12)
+                                    end
                                     if closeThreat then
-                                        Nav.EnsureUpright()
-                                        Nav.ApplySafeWalkSpeed()
-                                        humM.Jump = true
-                                        humM:MoveTo(Farm.ComputeSafeEscapePos(hrpM.Position, closeThreat, item.field, 24))
+                                        if useMobHover then
+                                            local dtT = nowT - mobLastStepAt
+                                            mobLastStepAt = nowT
+                                            local hTgt = Mobs.ComputeFieldMobHoverPos(closeThreat, closeName or item.monster, item.field, mobGroundY)
+                                            Nav.HoverStep(hTgt, dtT, 135)
+                                        else
+                                            Nav.EnsureUpright()
+                                            Nav.ApplySafeWalkSpeed()
+                                            humM.Jump = true
+                                            humM:MoveTo(Farm.ComputeSafeEscapePos(hrpM.Position, closeThreat, item.field, 24))
+                                        end
+                                    elseif useMobHover then
+                                        -- Hold safe hover above arena center while waiting for spawner wake (or brief dip at 2.5s if needed)
+                                        local dtW = nowT - mobLastStepAt
+                                        mobLastStepAt = nowT
+                                        local wakeY = ((not sawMob) and (nowT - fightStart) >= 2.2 and (nowT - fightStart) <= 3.0) and (mobGroundY + 4.5) or (mobGroundY + entryHoverH)
+                                        Nav.HoverStep(Vector3.new(arenaCenter.X, wakeY, arenaCenter.Z), dtW, 125)
                                     else
                                         ang = ang + 0.55
                                         Nav.KiteStep(arenaCenter, 18, ang, false, true)
