@@ -6991,8 +6991,10 @@ function Mobs.RunFieldMobLoop(preemptPriority)
                                 end
                             end
                             if killed then
-                                -- Collect ALL dropped tokens right where the monster died!
-                                CollectLootInRadius(lastMobPos, 42, 4.0, nil)
+                                -- Collect ALL dropped tokens right where the monster died (brief settle after hover release + grounded Y)!
+                                if useMobHover then twait(0.25) end
+                                local mobLootC = Mobs.NormalizeLootCenterY(lastMobPos, Nav.GetFieldCenter(item.field))
+                                CollectLootInRadius(mobLootC, 42, 4.5, nil)
                                 BSS.Stats.MobsKilled = BSS.Stats.MobsKilled + 1
                                 return true
                             end
@@ -7039,6 +7041,21 @@ function Mobs.IsSafeMapPickupPos(pos)
     return true, qKey
 end
 
+-- High-value permanent map pickups worth grabbing even in FocusBlueSpeedrun (e.g. 30-Bee free Diamond Egg, Star Jelly, Glitter, Glue, Extracts!)
+local HIGH_VALUE_MAP_PICKUPS = {
+    Diamond = true, Mythic = true, Star = true, Gold = true, Silver = true,
+    StarJelly = true, StarTreat = true, Ticket = true, Stinger = true,
+    Glitter = true, Glue = true, Oil = true, Enzymes = true,
+    BlueExtract = true, RedExtract = true, MagicBean = true,
+    SoftWax = true, HardWax = true, TropicalDrink = true, CloudVial = true,
+}
+
+function Mobs.IsHighValueMapPickup(texInfo)
+    if type(texInfo) ~= "table" then return false end
+    local name = tostring(texInfo.name or "")
+    return HIGH_VALUE_MAP_PICKUPS[name] == true
+end
+
 -- 8. Permanent Map Pickups (Bee-Gate & Monster-Cave filtered, one-shot dedup!) + HiddenStickers
 function Mobs.TickPickupsAndStickers(preemptPriority)
     local now = clock()
@@ -7062,9 +7079,11 @@ function Mobs.TickPickupsAndStickers(preemptPriority)
         end
     end
 
-    -- Permanent Map Pickups (skipped in FocusBlueSpeedrun so we never wander away from Blue/Quest farming!)
-    if Config.FocusBlueSpeedrun == false and Config.AutoCollectMapPickups and (now - Mobs.LastPickupScanAt) >= 240 and Mobs.CanEngageCombat(1) then
+    -- Permanent Map Pickups: in FocusBlueSpeedrun grabs ONLY high-value tokens (30-Bee free Diamond Egg, StarJelly, Glitter, Glue, Extracts, Tickets, Stingers)!
+    local srPick = Config.FocusBlueSpeedrun ~= false
+    if Config.AutoCollectMapPickups and (now - Mobs.LastPickupScanAt) >= 240 and Mobs.CanEngageCombat(1) then
         Mobs.LastPickupScanAt = now
+        if not Cache.TexBuilt then Cache.BuildTokenTextureMap() end
         local bees = Cache.GetBeeCount()
         local colF = ws:FindFirstChild("Collectibles")
         if colF then
@@ -7078,16 +7097,31 @@ function Mobs.TickPickupsAndStickers(preemptPriority)
                 if p:IsA("BasePart") and p.Transparency < 0.25 then
                     local pos = p.Position
                     if Nav.FindFieldAtPosition(pos) == nil and Nav.CanAccessPoint(pos, bees) then
-                        local safe, qKey = Mobs.IsSafeMapPickupPos(pos)
-                        if safe and qKey then
-                            Mobs.TriedPickupKeys[qKey] = true
-                            local ok = Nav.TravelTo(pos + Vector3.new(0, 2, 0), 14, preemptPriority)
-                            if ok then
-                                grabbed = grabbed + 1
-                                BSS.Stats.TokensCollected = BSS.Stats.TokensCollected + 1
-                                twait(0.25)
+                        local worthIt = not srPick
+                        local tokLabel = "MapPickup"
+                        if srPick then
+                            local dec = p:FindFirstChild("FrontDecal") or p:FindFirstChildOfClass("Decal")
+                            local info = (dec and dec:IsA("Decal")) and Cache.ResolveTextureInfo(dec.Texture) or nil
+                            if Mobs.IsHighValueMapPickup(info) then
+                                worthIt = true
+                                tokLabel = tostring(info.name)
                             end
-                            if RetreatToHiveIfLowHP(nil) then break end
+                        end
+                        if worthIt then
+                            local safe, qKey = Mobs.IsSafeMapPickupPos(pos)
+                            if safe and qKey then
+                                Mobs.TriedPickupKeys[qKey] = true
+                                local ok = Nav.TravelTo(pos + Vector3.new(0, 2, 0), 14, preemptPriority)
+                                if ok then
+                                    grabbed = grabbed + 1
+                                    BSS.Stats.TokensCollected = BSS.Stats.TokensCollected + 1
+                                    if srPick then
+                                        BSS.Log("INFO", "Collected high-value map pickup: " .. tokLabel)
+                                    end
+                                    twait(0.25)
+                                end
+                                if RetreatToHiveIfLowHP(nil) then break end
+                            end
                         end
                     end
                 end
@@ -7919,7 +7953,7 @@ function Quests.ComputeGearSprintBonus(honey, bees, hasItemFn, getEggFn, speedru
         local g = dag[i]
         local skip = (g.earlySkip == true) or (g.speedrunSkip == true and Config.SkipHoneycombBelt ~= false)
         if not skip and b >= (g.bees or 0) and (g.honey or 0) >= 15000000
-            and (g.cat == "Collector" or g.cat == "Accessory")
+            and (g.cat == "Collector" or g.cat == "Accessory" or g.cat == "Sprinkler")
             and not hasItemFn(g.cat, g.item) then
             local matsOk = true
             if type(g.mats) == "table" then
