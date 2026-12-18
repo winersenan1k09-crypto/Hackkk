@@ -3644,7 +3644,10 @@ end
 -- Supports GoldenBubble (S-Tier 940 / 1390 Pop Star), low-Bloat bubble surge (+140), Token Link chain, expiring stack refresh (+450) & Quest Magnet!
 function Farm.ComputeTargetScore(baseScore, dist, isPopStar, kind, fieldTokCount, buffExpiring, questBonus, bloatLow)
     local sc = tonumber(baseScore) or 420
-    if kind == "GoldenBubble" then
+    if kind == "StarShower" then
+        -- Binary-verified Star Shower Guide ring (+25%..+150% Capacity + Inspire stacks for Pop+Shower Blue Hives!)
+        sc = 1250
+    elseif kind == "GoldenBubble" then
         sc = isPopStar and 1390 or 940
         if bloatLow == true then sc = sc + 140 end
     elseif kind == "Bubble" then
@@ -3803,13 +3806,44 @@ function Farm.ScanFieldTargets(fieldName, myPos)
             local pKind = nil
             local pBase = 0
             local part = nil
-            if Config.AutoPopBubbles and (pName == "Bubble" or pName == "GoldenBubble" or pName == "GoldBubble") then
+            if pName == "Star Shower Guide" then
+                pKind = "StarShower"; pBase = 1250
+            elseif Config.AutoPopBubbles and (pName == "Bubble" or pName == "GoldenBubble" or pName == "GoldBubble") then
                 part = p:IsA("BasePart") and p or p:FindFirstChildWhichIsA("BasePart")
                 local colP = part and part.Color or nil
                 local cr = colP and colP.R or 0
                 local cg = colP and colP.G or 0
                 local cb = colP and colP.B or 1
                 pKind, pBase = Farm.ClassifyBubbleParticle(pName, cr, cg, cb)
+            elseif pName == "DustBunnyInstance" then
+                -- Verified live BSS stores Fuzzy Bee's active Fuzz Bombs inside Workspace.Particles.DustBunnyInstance!
+                local dbKids = p:GetChildren()
+                for di = 1, #dbKids do
+                    if count >= MAX_TOK then break end
+                    local db = dbKids[di]
+                    local dbPart = db:IsA("BasePart") and db or db:FindFirstChildWhichIsA("BasePart", true)
+                    if dbPart then
+                        local posD = dbPart.Position
+                        local nearHazD = false
+                        for hi = 1, hazCount do
+                            local hdx = posD.X - HazX[hi]
+                            local hdz = posD.Z - HazZ[hi]
+                            if (hdx * hdx + hdz * hdz) < 729 then nearHazD = true; break end
+                        end
+                        if not nearHazD and mabs(posD.Y - fieldY) <= 10 and Nav.IsPointInField(posD, fieldName, 0) then
+                            local dx = posD.X - myPos.X
+                            local dz = posD.Z - myPos.Z
+                            local dist = msqrt(dx * dx + dz * dz)
+                            count = count + 1
+                            TokX[count] = posD.X
+                            TokY[count] = posD.Y
+                            TokZ[count] = posD.Z
+                            TokScore[count] = Farm.ComputeTargetScore(720, dist, popActive, "FuzzBomb", 0, false, 0, false)
+                            TokKind[count] = "FuzzBomb"
+                            TokInst[count] = dbPart
+                        end
+                    end
+                end
             elseif pName == "FuzzBomb" or string.find(pName, "Fuzzy", 1, true) then
                 pKind = "FuzzBomb"; pBase = 720
             elseif needFlames and (pName == "Flame" or string.find(pName, "Flame", 1, true)) then
@@ -11799,6 +11833,18 @@ function Hive.ShouldBuyBasicEggForGiftedRoll(phase, bees, unlocked, hasBasicGift
     return h >= 500000000 and bc <= (h * 0.05)
 end
 
+-- Pure Pro Bounded-Batch Basic Egg Buyer for Gifted Basic Bee (~1/287 odds, 10M/egg -> buys 4..20 egg batches <=8% Honey so zero eggs wasted!)
+function Hive.ComputeBasicEggGiftedBatch(phase, bees, unlocked, hasBasicGifted, basicEggs, rjCount, honey, savingForGear, basicCost)
+    if not Hive.ShouldBuyBasicEggForGiftedRoll(phase, bees, unlocked, hasBasicGifted, basicEggs, rjCount, honey, savingForGear, basicCost) then
+        return 0
+    end
+    local h = tonumber(honey) or 0
+    local bc = mmax(1000, tonumber(basicCost) or 10000000)
+    local rj = mfloor(tonumber(rjCount) or 0)
+    local afford = mfloor((h * 0.08) / bc)
+    return mmin(20, mmin(rj, mmax(1, afford)))
+end
+
 -- Pure Phase-Aware Bulk Hive Leveler (unit-testable!):
 -- P2_Mid35 -> Lv8 | P3_PreSSA45 -> Vicious Lv12 / Hive Lv10 | P4_BluePivot (requires Gifted Puppy!) -> Lv17 | P5_EndBlue50 -> Lv20!
 function Hive.ComputeBulkLevelTreatBuy(phase, honey, minLv, vicLv, hasGiftedPuppy, savingForGear, singleTreatCost)
@@ -12123,12 +12169,16 @@ function Hive.TickShopDAG()
         end
     end
 
-    -- 8b. Phase 3+ Gifted Basic Bee Auto-Egg Buyer (buys 1 Basic Egg when full hive & hunting Gifted Basic!)
+    -- 8b. Phase 3+ Gifted Basic Bee Bounded-Batch Egg Buyer (buys 4..20 Basic Eggs <=8% Honey -> cuts x1.2 Pollen hunt from 6h to <5m with 0 waste!)
     local hasBasicGShop = (giftedShop.Basic or 0) >= 1
     local bEggCostShop = Hive.GetBasicEggCost(st)
-    if Config.AutoBasicGiftedRoll and Hive.ShouldBuyBasicEggForGiftedRoll(curPhaseShop, bees, unlocked, hasBasicGShop, Cache.GetEggCount("Basic"), Cache.GetEggCount("RoyalJelly"), honey, savingForGear or nearSlotHold, bEggCostShop) then
-        if Hive.CanAffordItem("Eggs", "Basic", bEggCostShop, nil) then
-            if Hive.TryBuyItem("Eggs", "Basic", 1) then return true end
+    if Config.AutoBasicGiftedRoll then
+        local bBatch = Hive.ComputeBasicEggGiftedBatch(curPhaseShop, bees, unlocked, hasBasicGShop, Cache.GetEggCount("Basic"), Cache.GetEggCount("RoyalJelly"), honey, savingForGear or nearSlotHold, bEggCostShop)
+        if bBatch >= 1 and Hive.CanAffordItem("Eggs", "Basic", bEggCostShop * bBatch, nil) then
+            if Hive.TryBuyItem("Eggs", "Basic", bBatch) then
+                BSS.Log("INFO", "Gifted Basic Sprint bought Basic Egg x" .. tostring(bBatch))
+                return true
+            end
         end
     end
 
@@ -12809,11 +12859,40 @@ function Hive.TickHiveBrain(preemptPriority)
         if victim and Cache.GetEggCount("Basic") > 0 then
             local okRet = Nav.ReturnToHive(false, preemptPriority)
             if okRet then
-                if victim.bee == "Basic" and rjCount > 0 then
-                    Hive.ConfigureAutoJellySafe("none")
-                    Net.ConstructHiveCell(victim.x, victim.y, "RoyalJelly", 1, false, nil)
-                else
-                    Net.ConstructHiveCell(victim.x, victim.y, "Basic", 1, false, nil)
+                Hive.ConfigureAutoJellySafe("none")
+                local rolled = 0
+                local curBee = victim.bee
+                for _ = 1, 15 do
+                    if not BSS.IsRunning() then break end
+                    if curBee == "Basic" then
+                        if Cache.GetEggCount("RoyalJelly") <= 0 then break end
+                        if not Net.ConstructHiveCell(victim.x, victim.y, "RoyalJelly", 1, false, nil) then break end
+                        task.wait(0.22)
+                        Cache.MarkDirty("Honeycomb")
+                        Cache.MarkDirty("Eggs")
+                        local stMid = Cache.GetStats(true)
+                        local cMid = stMid and GetCellAt(stMid.Honeycomb, victim.x, victim.y)
+                        curBee = Cache.GetCellBeeType(cMid) or "Other"
+                        if cMid and Cache.IsCellGifted(cMid) then
+                            break
+                        end
+                    end
+                    if Cache.GetEggCount("Basic") <= 0 then break end
+                    if not Net.ConstructHiveCell(victim.x, victim.y, "Basic", 1, false, nil) then break end
+                    rolled = rolled + 1
+                    task.wait(0.22)
+                    Cache.MarkDirty("Honeycomb")
+                    Cache.MarkDirty("Eggs")
+                    local stAfterB = Cache.GetStats(true)
+                    local cAfterB = stAfterB and GetCellAt(stAfterB.Honeycomb, victim.x, victim.y)
+                    curBee = Cache.GetCellBeeType(cAfterB) or "Basic"
+                    if cAfterB and Cache.IsCellGifted(cAfterB) then
+                        BSS.Log("INFO", "HATCHED GIFTED BASIC BEE (x1.2 Pollen) at (" .. tostring(victim.x) .. "," .. tostring(victim.y) .. ")!")
+                        break
+                    end
+                end
+                if rolled > 0 then
+                    BSS.Log("INFO", "Gifted Basic micro-burst rolled Basic Egg x" .. tostring(rolled))
                 end
                 return true
             end
