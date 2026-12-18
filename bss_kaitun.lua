@@ -7380,6 +7380,7 @@ local Quests = {
     QuestNeedsShareBeans = false,
     QuestNeedsEquipBeequip = false,
     QuestNeedsFeedItem = nil,
+    QuestNeedsFeedItems = {},
     QuestNeedsUseActiveItem = nil,
     QuestNeedsRoyalJelly = false,
     QuestNeedsMonsterType = nil,
@@ -7912,6 +7913,7 @@ local function ResetQuestHints()
     Quests.QuestNeedsShareBeans = false
     Quests.QuestNeedsEquipBeequip = false
     Quests.QuestNeedsFeedItem = nil
+    table.clear(Quests.QuestNeedsFeedItems)
     Quests.QuestNeedsUseActiveItem = nil
     Quests.QuestNeedsRoyalJelly = false
     Quests.QuestNeedsMonsterType = nil
@@ -8397,10 +8399,12 @@ local function ApplyTaskToScores(taskDef, prog, weight, scores, bees, progRow, s
         if type(progRow) == "table" and type(progRow[2]) == "number" and type(progRow[3]) == "number" then
             rem = mmax(1, math.ceil(progRow[3] - progRow[2]))
         end
-        Quests.QuestNeedsFeedItem = {
+        local feedSpec = {
             item = taskDef.Item,
             amount = rem,
         }
+        Quests.QuestNeedsFeedItems[#Quests.QuestNeedsFeedItems + 1] = feedSpec
+        Quests.QuestNeedsFeedItem = feedSpec
     elseif tType == "Use Items" and type(taskDef.Item) == "string" and QUEST_ACTIVE_USE_ITEMS[taskDef.Item] then
         local remU = tonumber(taskDef.Amount) or 1
         if type(progRow) == "table" and type(progRow[2]) == "number" and type(progRow[3]) == "number" then
@@ -13014,10 +13018,40 @@ function Hive.FindNextAffordableMatGearHoney(bees, hasItemFn, hasMatsFn, hasVici
     return nextGearH
 end
 
+-- Pure Multi-Item Quest Feed Selector (unit-testable!):
+-- Mother Bear's multi-fruit quests (e.g. Family Final: SunflowerSeed/Strawberry/Pineapple/Blueberry + Treat) list several feed tasks.
+-- Picks: (1) first task with have >= amount (instant 100% completion), (2) first task with have >= 1, (3) buyable Treat task, (4) fallback first!
+function Hive.PickBestQuestFeedSpec(feedList, fallbackSingle, getEggFn)
+    local fn = type(getEggFn) == "function" and getEggFn or Cache.GetEggCount
+    local list = (type(feedList) == "table" and #feedList > 0) and feedList or nil
+    if not list then
+        return type(fallbackSingle) == "table" and fallbackSingle or nil
+    end
+    local partialSpec = nil
+    local treatSpec = nil
+    for i = 1, #list do
+        local sp = list[i]
+        if type(sp) == "table" and type(sp.item) == "string" then
+            local have = tonumber(fn(sp.item)) or 0
+            local want = mmax(1, tonumber(sp.amount) or 1)
+            if have >= want then
+                return sp
+            end
+            if have >= 1 and partialSpec == nil then
+                partialSpec = sp
+            end
+            if sp.item == "Treat" and treatSpec == nil then
+                treatSpec = sp
+            end
+        end
+    end
+    return partialSpec or treatSpec or list[1] or fallbackSingle
+end
+
 function Hive.TickSmartFeeder(preemptPriority)
     if not Config.AutoSmartFeeder then return false end
     local now = clock()
-    local qFeed = Quests.QuestNeedsFeedItem
+    local qFeed = Hive.PickBestQuestFeedSpec(Quests.QuestNeedsFeedItems, Quests.QuestNeedsFeedItem, Cache.GetEggCount)
     local qNeedLv = tonumber(Quests.QuestNeedsBeeLevel) or 0
     local atHive = IsNearOwnHive(34)
     local minGap = atHive and 12 or 65
@@ -13066,6 +13100,11 @@ function Hive.TickSmartFeeder(preemptPriority)
                 if okFed then
                     BSS.Log("INFO", "Quest fed " .. qFeed.item .. " x" .. tostring(amt) .. " to " .. c.bee)
                     didQFeed = true
+                    Cache.MarkDirty("Quests")
+                    if atHive and type(Quests.QuestNeedsFeedItems) == "table" and #Quests.QuestNeedsFeedItems >= 2 then
+                        -- Fast 2s follow-up at Hive so multi-fruit Mother Bear quests finish all ready fruits in 1 Hive visit!
+                        Hive.LastFeedAt = clock() - 10
+                    end
                     if not Hive.ShouldContinueFeederToLevelShortcut(true, qNeedLv, atHive) then
                         return true
                     end
@@ -14378,7 +14417,9 @@ local function RunP6FarmAndP7Upgrade()
             local nearHive = (platPosH ~= nil and hrpH ~= nil and (hrpH.Position - platPosH).Magnitude <= 38)
             local hasEventOrStar = (Cache.GetEggCount("StarTreat") > 0 or Cache.GetEggCount("TabbyBee") > 0 or Cache.GetEggCount("CobaltBee") > 0 or Cache.GetEggCount("FestiveBee") > 0 or Cache.GetEggCount("PuppyBee") > 0 or Cache.GetEggCount("ViciousBee") > 0 or Cache.GetEggCount("GummyBee") > 0)
             local hasEgg = hasEventOrStar or ((Cache.GetBeeCount() < Cache.GetUnlockedCells()) and (Cache.GetEggCount("Basic") > 0 or Cache.GetEggCount("Gold") > 0 or Cache.GetEggCount("Silver") > 0 or Cache.GetEggCount("Mythic") > 0))
-            local qFeedSpec = Quests and Quests.QuestNeedsFeedItem or nil
+            local qFeedSpec = (Quests and type(Hive.PickBestQuestFeedSpec) == "function")
+                and Hive.PickBestQuestFeedSpec(Quests.QuestNeedsFeedItems, Quests.QuestNeedsFeedItem, Cache.GetEggCount)
+                or (Quests and Quests.QuestNeedsFeedItem or nil)
             local qFeedHave = (type(qFeedSpec) == "table" and type(qFeedSpec.item) == "string") and Cache.GetEggCount(qFeedSpec.item) or 0
             local qFeedWant = (type(qFeedSpec) == "table") and (tonumber(qFeedSpec.amount) or 1) or 0
             local qFeedReady = Hive.ShouldReturnToHiveForFeed(nearHive, qFeedHave, qFeedWant) and bagPct < 0.40
