@@ -3721,6 +3721,7 @@ function Farm.PruneIgnoredTokens()
 end
 
 local FAST_DANGEROUS_MOBS = {
+    ["Mondo Chick"] = 58,
     Werewolf = 50,
     Spider = 26,
     Mantis = 30,
@@ -3787,7 +3788,9 @@ end
 --   Spider/Mantis/Scorpion -> +21.5 (clears Mantis 18-19 stud vertical leap & Spider/Scorpion lunges)
 function Farm.GetFieldMobHoverOffset(mobName, fieldName)
     if type(mobName) == "string" then
-        if string.sub(mobName, 1, 8) == "Werewolf" then
+        if string.sub(mobName, 1, 11) == "Mondo Chick" then
+            return 24.5
+        elseif string.sub(mobName, 1, 8) == "Werewolf" then
             return 20.5
         elseif string.sub(mobName, 1, 6) == "Mantis"
             or string.sub(mobName, 1, 8) == "Scorpion"
@@ -4121,6 +4124,10 @@ function Farm.FarmFieldTick(fieldName, preemptPriority)
     if not Nav.CanAccessField(fieldName) then
         fieldName = "Sunflower Field"
     end
+    if fieldName == "Mountain Top Field" and BSS.Mobs and type(BSS.Mobs.IsMondoBlockingMountainTop) == "function" and BSS.Mobs.IsMondoBlockingMountainTop() then
+        Farm.StopFieldAutoClick()
+        return false
+    end
     BSS.Stats.TargetField = fieldName
     Farm.PruneIgnoredTokens()
     PulseEndgameFieldBuff(fieldName)
@@ -4173,6 +4180,10 @@ function Farm.FarmFieldTick(fieldName, preemptPriority)
         if not hum2 or not hrp2 then break end
         if RetreatFromFieldIfLowHP(hum2, fieldName, preemptPriority) then
             return true
+        end
+        if fieldName == "Mountain Top Field" and BSS.Mobs and type(BSS.Mobs.IsMondoBlockingMountainTop) == "function" and BSS.Mobs.IsMondoBlockingMountainTop() then
+            Farm.StopFieldAutoClick()
+            return false
         end
         if not Nav.IsPointInField(hrp2.Position, fieldName, -4) then
             Farm.StopFieldAutoClick()
@@ -4702,10 +4713,13 @@ function Mobs.TryWaitForBabyLove(centerPos, maxWaitSec, preemptPriority)
     return false
 end
 
--- Never drag player into Stump Field (30M-HP Stump Snail) for Sprouts/Fireflies/Puffshrooms unless AutoStumpSnail=true!
+-- Never drag player into Stump Field (30M-HP Stump Snail) or Mondo-occupied Mountain Top (<30 bees) for Sprouts/Fireflies/Puffshrooms!
 function Mobs.IsSafeEventField(fieldName)
     if not Nav.CanAccessField(fieldName) then return false end
     if fieldName == "Stump Field" and not Config.AutoStumpSnail then
+        return false
+    end
+    if fieldName == "Mountain Top Field" and type(Mobs.IsMondoBlockingMountainTop) == "function" and Mobs.IsMondoBlockingMountainTop() then
         return false
     end
     return true
@@ -13722,7 +13736,8 @@ local function RunP5Quests()
     -- Sticky Field Commitment Hysteresis: stay committed to current field for 90s (prevents ping-ponging between fields!)
     local now = clock()
     local hazMap = Farm.FieldHazardBackoffUntil
-    local curHaz = hazMap and hazMap[Arbiter.CurrentField] and now < hazMap[Arbiter.CurrentField]
+    local curHaz = (hazMap and hazMap[Arbiter.CurrentField] and now < hazMap[Arbiter.CurrentField])
+        or (Arbiter.CurrentField == "Mountain Top Field" and Mobs and type(Mobs.IsMondoBlockingMountainTop) == "function" and Mobs.IsMondoBlockingMountainTop())
     if (now - Arbiter.LastFieldScoreAt) >= 25.0 or curHaz then
         Arbiter.LastFieldScoreAt = now
         local bestF, bestSc = Quests.ScoreBestField()
