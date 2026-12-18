@@ -5971,6 +5971,18 @@ function Mobs.IsCommandoReady(bees, maxLv, minLv, kills, speedrun, avgLv, viciou
     return (k < 3 and mx >= (reqLv - 1)) or (b >= 22 and effLv >= (reqLv - 1) and mx >= (reqLv + 1))
 end
 
+-- Pure Ant Challenge Entry Safety Guard (unit-testable!):
+-- Entering Ant Challenge instantly WIPES the player's entire Pollen bag to 0 for 0 Honey!
+-- Strictly requires bagPct < 0.25 (enter right after convert!) and NEVER abandons an active 2x Blue Field Boost!
+function Mobs.CanEnterAntChallenge(bagPct, isBusy, antPasses, bees, hasActiveBlueBoost)
+    if isBusy == true then return false, "busy" end
+    if (tonumber(bees) or 0) < 20 then return false, "bee_gate" end
+    if (tonumber(antPasses) or 0) < 1 then return false, "no_pass" end
+    if (tonumber(bagPct) or 0) >= 0.25 then return false, "save_bag" end
+    if hasActiveBlueBoost == true then return false, "protect_blue_boost" end
+    return true, "ok"
+end
+
 -- Pure Ant Challenge priority target ranker (Fire Ant > Giant > Army > Flying > Ground Ant!)
 function Mobs.RankAntName(name)
     if type(name) ~= "string" then return 0 end
@@ -6373,11 +6385,14 @@ function Mobs.RunBossIfReady(preemptPriority, forceAntChallenge)
     local hasSupremeAnt = type(antAm) == "table" and tostring(antAm.Type or "") == "Supreme Ant Amulet"
     local antWanted = forceAntChallenge or (Config.FocusBlueSpeedrun == false) or (not hasAntAm) or (bees >= 30 and not hasSupremeAnt)
     if Config.AutoAntChallenge and bees >= 20 and antWanted and ((forceAntChallenge and (clock() - Mobs.LastAntRunAt) >= 35) or (clock() - Mobs.LastAntRunAt) > 3600) then
-        if Cache.GetEggCount("AntPass") > 0 then
-            local toy = Cache.Toys["Ant Challenge"]
-            local busyVal = (toy and toy.model) and toy.model:FindFirstChild("Busy") or nil
-            local isBusyNow = busyVal and busyVal:IsA("BoolValue") and busyVal.Value == true
-            if toy and toy.pos and not isBusyNow then
+        local antPassesNow = Cache.GetEggCount("AntPass")
+        local toy = Cache.Toys["Ant Challenge"]
+        local busyVal = (toy and toy.model) and toy.model:FindFirstChild("Busy") or nil
+        local isBusyNow = busyVal and busyVal:IsA("BoolValue") and busyVal.Value == true
+        local hasBlueBoostAnt = (Cache.GetFieldBoostRemaining("Pine Tree Forest") > 60)
+            or (Cache.GetFieldBoostRemaining("Bamboo Field") > 60)
+            or (Cache.GetFieldBoostRemaining("Blue Flower Field") > 60)
+        if toy and toy.pos and Mobs.CanEnterAntChallenge(Farm.GetBagPct(), isBusyNow, antPassesNow, bees, hasBlueBoostAnt) then
                 Mobs.LastEventName = "AntChallenge"
                 Mobs.LastAntRunAt = clock()
                 local ok = Nav.TravelTo(toy.pos + Vector3.new(0, 3, 0), 16, preemptPriority)
@@ -6513,7 +6528,6 @@ function Mobs.RunBossIfReady(preemptPriority, forceAntChallenge)
                     return true
                 end
             end
-        end
     end
 
     return false
@@ -7731,6 +7745,21 @@ local TOKEN_FRUIT_FIELDS = {
     ["Sunflower Seed"] = { "Sunflower Field" },
 }
 
+-- Pure Ant Quest Readiness Gate (unit-testable!):
+-- Normal Ant / Flying Ant / Army Ant (Rounds 1-5): ready at 20+ bees.
+-- Fire Ant / Giant Ant (Rounds 6-8, Score 35+!): require 30+ bees OR avgLv >= 8.0 OR Vicious Lv8+ so 27-bee Lv7 hives don't burn Ant Passes for 0 kills!
+function Quests.IsAntQuestReadyForHive(monsterType, bees, avgLv, viciousLv)
+    if type(monsterType) ~= "string" or not string.find(monsterType, "Ant", 1, true) then
+        return false
+    end
+    local b = tonumber(bees) or 0
+    if b < 20 then return false end
+    if string.find(monsterType, "Fire", 1, true) or string.find(monsterType, "Giant", 1, true) then
+        return b >= 30 or (tonumber(avgLv) or 0) >= 8.0 or (tonumber(viciousLv) or 0) >= 8
+    end
+    return true
+end
+
 -- Pure Time-Gated Multi-Task Blocker Detector (unit-testable!):
 -- Returns true if a multi-task quest (e.g. DBQuest3) still has a non-pollen time-gated blocker (<75%: SoftWax/HardWax/Puffshrooms/Nectar/HaveBees).
 function Quests.HasBlockedSideTask(tasks, progList)
@@ -8004,7 +8033,10 @@ local function ApplyTaskToScores(taskDef, prog, weight, scores, bees, progRow, s
     elseif tType == "Defeat Monsters" and type(taskDef.MonsterType) == "string" then
         local mType = tostring(taskDef.MonsterType)
         if string.find(mType, "Ant", 1, true) then
-            if bees >= 20 then Quests.QuestNeedsAntChallenge = true end
+            local _, _, _, vicLvA, _, _, avgLvA = Cache.CountBeesAndStats()
+            if Quests.IsAntQuestReadyForHive(mType, bees, avgLvA, vicLvA) then
+                Quests.QuestNeedsAntChallenge = true
+            end
         else
             local lastBonus = (unfinishedCount == 1) and 1.65 or 1.0
             Quests.QuestMonsterSet[mType] = true
