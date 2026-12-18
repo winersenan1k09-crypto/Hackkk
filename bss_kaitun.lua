@@ -49,8 +49,8 @@ local BSS_DEFAULTS = {
     AutoConvert = true,
     ConvertEnterPct = 0.98,
     ConvertExitPct = 0.02,
-    BalloonConvertMinSec = 600,
-    BalloonConvertLv17Sec = 780,
+    BalloonConvertMinSec = 540,
+    BalloonConvertLv17Sec = 600,
     ProtectPopStarOnConvert = true,
     UseMicroConverterOnPopStar = true,
     MicroConverterMinReserve = 5,
@@ -3000,10 +3000,10 @@ function Farm.EvaluateConvertDecision(bagPct, isConverting, hasHiveBalloon, popS
         return "stay", false
     end
 
-    -- Balloon periodic convert timer (10 min standard, 13 min at Lv17+)
+    -- Balloon periodic convert timer (2025/2026 Natro/Meta-Bee 8-10m optimal gather window: 9m standard, 10m Lv17+ prevents passive balloon deflation!)
     local balloonLimit = (minBeeLv >= 17)
-        and (tonumber(Config.BalloonConvertLv17Sec) or 780)
-        or (tonumber(Config.BalloonConvertMinSec) or 600)
+        and (tonumber(Config.BalloonConvertLv17Sec) or 600)
+        or (tonumber(Config.BalloonConvertMinSec) or 540)
 
     if bagPct < enterPct then
         if hasHiveBalloon and sinceConvertSec >= balloonLimit and not popStarActive then
@@ -3024,6 +3024,15 @@ function Farm.EvaluateConvertDecision(bagPct, isConverting, hasHiveBalloon, popS
     return "enter_full", false
 end
 
+-- Pure Pro Balloon Blessing Expiry Guardian (unit-testable!):
+-- Triggers early hive-balloon conversion when Balloon Blessing is active & < 7 min (420s) remaining (with >= 4m gather & no active Pop Star) so x40-x60 stacks NEVER expire!
+function Farm.ShouldRefreshBalloonBlessing(hasHiveBalloon, balloonBlessingRemSec, sinceConvertSec, popStarActive)
+    if hasHiveBalloon ~= true or popStarActive == true then return false end
+    local rem = tonumber(balloonBlessingRemSec) or 0
+    if rem <= 0 or rem >= 420 then return false end
+    return (tonumber(sinceConvertSec) or 0) >= 240
+end
+
 function Farm.ShouldConvert()
     if not Config.AutoConvert then return false end
     local bagPct = Farm.GetBagPct()
@@ -3034,6 +3043,9 @@ function Farm.ShouldConvert()
     -- Verified live BSS stores Micro-Converters under st.Eggs["MicroConverter"] (keep hyphenated fallback for mock!)
     local micro = Cache.GetEggCount("MicroConverter") + Cache.GetEggCount("Micro-Converter")
     local act = Farm.EvaluateConvertDecision(bagPct, Farm.Converting, hasBal, popActive, sinceConv, minLv, micro)
+    if act == "farm" and Farm.ShouldRefreshBalloonBlessing(hasBal, Cache.GetBuffRemaining("Balloon Blessing"), sinceConv, popActive) then
+        act = "enter_balloon"
+    end
 
     -- Pro Human Micro-Converter Brain:
     -- 1) Preserve field momentum during active Boost (>90s) or Sprout (when micro > reserve)
@@ -9331,8 +9343,12 @@ function Quests.ShouldUseToyInSpeedrun(toyName, bees, getEggFn, focusSpeedrun)
     if toyName == "Strawberry Dispenser" and b >= 15 and (tonumber(eggFn("Strawberry")) or 0) >= 150 then
         return false, "speedrun_skip_strawberry"
     end
-    if toyName == "Free Ant Pass Dispenser" and (tonumber(eggFn("AntPass")) or 0) >= 2 then
-        return false, "speedrun_have_ant_pass"
+    if toyName == "Free Ant Pass Dispenser" then
+        -- Below 35 bees: keep 2 passes for Ant Challenge quests; at 35+ bees allow stacking up to 9 for Surplus AntPass -> Wind Shrine Stinger Farm!
+        local passCap = (b >= 35) and 9 or 2
+        if (tonumber(eggFn("AntPass")) or 0) >= passCap then
+            return false, "speedrun_have_ant_pass"
+        end
     end
     return true, "ok"
 end
@@ -9713,26 +9729,41 @@ local NECTAR_FIELDS = {
 
 local BLUE_NECTAR_ORDER = { "Comforting", "Motivating", "Satisfying", "Refreshing" }
 
--- Pro 2025/2026 Planter -> Field Affinity Table (maximizes Nectar + Wax + Blue Extract yields!)
+-- Pro 2025/2026 Verified BSS Wiki Planter -> Field Growth-Speed Affinity Table:
+-- Pesticide (+30% in 5-Bee Zone), Blue Clay/Hydroponic (+25% Blue), Tacky (+25% Starter Zone +100% Pollen),
+-- Candy (+25% Strawberry/Pineapple/Coconut), Red Clay (+25% Red), Petal (+25% White + Pine Tree)!
 local PLANTER_FIELD_AFFINITY = {
-    ["Hydroponic Planter"] = { ["Pine Tree Forest"] = 1, ["Bamboo Field"] = 1, ["Blue Flower Field"] = 1 },
-    ["Blue Clay Planter"]  = { ["Pine Tree Forest"] = 1, ["Bamboo Field"] = 1, ["Blue Flower Field"] = 1 },
-    ["Red Clay Planter"]   = { ["Rose Field"] = 1, ["Strawberry Field"] = 1, ["Mushroom Field"] = 1, ["Pepper Patch"] = 1 },
-    ["Petal Planter"]      = { ["Pine Tree Forest"] = 1, ["Spider Field"] = 1, ["Pumpkin Patch"] = 1, ["Pineapple Patch"] = 1 },
-    ["Tacky Planter"]      = { ["Sunflower Field"] = 1, ["Dandelion Field"] = 1, ["Pineapple Patch"] = 1, ["Mushroom Field"] = 1 },
-    ["Pesticide Planter"]  = { ["Spider Field"] = 1, ["Bamboo Field"] = 1, ["Strawberry Field"] = 1, ["Pineapple Patch"] = 1 },
-    ["Candy Planter"]      = { ["Stump Field"] = 1, ["Coconut Field"] = 1, ["Strawberry Field"] = 1, ["Pineapple Patch"] = 1 },
+    ["Hydroponic Planter"] = { ["Pine Tree Forest"] = 0.25, ["Bamboo Field"] = 0.25, ["Blue Flower Field"] = 0.25, ["Stump Field"] = 0.25 },
+    ["Blue Clay Planter"]  = { ["Pine Tree Forest"] = 0.25, ["Bamboo Field"] = 0.25, ["Blue Flower Field"] = 0.25, ["Stump Field"] = 0.25 },
+    ["Red Clay Planter"]   = { ["Rose Field"] = 0.25, ["Strawberry Field"] = 0.25, ["Mushroom Field"] = 0.25, ["Pepper Patch"] = 0.25 },
+    ["Petal Planter"]      = { ["Dandelion Field"] = 0.25, ["Sunflower Field"] = 0.25, ["Spider Field"] = 0.25, ["Pineapple Patch"] = 0.25, ["Pumpkin Patch"] = 0.25, ["Coconut Field"] = 0.25, ["Pine Tree Forest"] = 0.25 },
+    ["Tacky Planter"]      = { ["Sunflower Field"] = 0.25, ["Dandelion Field"] = 0.25, ["Mushroom Field"] = 0.25, ["Blue Flower Field"] = 0.25, ["Clover Field"] = 0.25 },
+    ["Pesticide Planter"]  = { ["Strawberry Field"] = 0.30, ["Spider Field"] = 0.30, ["Bamboo Field"] = 0.30 },
+    ["Candy Planter"]      = { ["Strawberry Field"] = 0.25, ["Pineapple Patch"] = 0.25, ["Coconut Field"] = 0.25 },
 }
 
+-- Pure BSS Wiki Planter Growth-Speed Bonus lookup (unit-testable!): returns 0.30 / 0.25 / 0
+function Quests.GetPlanterFieldGrowthBonus(planterName, fieldName)
+    local aff = PLANTER_FIELD_AFFINITY[tostring(planterName or "")]
+    if not aff then return 0 end
+    return tonumber(aff[tostring(fieldName or "")]) or 0
+end
+
 local function PickBestPlanterForField(ownedPlanters, targetField)
-    -- Pass 1: highest-tier owned planter WITH field affinity bonus (e.g. Hydroponic/Blue Clay in Pine Tree, Red Clay in Rose!)
+    -- Pass 1: highest-tier owned planter WITH highest field growth-speed bonus (e.g. Pesticide +30% in Spider, Tacky +25% in Sunflower, Blue Clay +25% in Pine Tree!)
+    local bestP = nil
+    local bestBonus = 0
     for i = 1, #PLANTER_TIER do
         local pName = PLANTER_TIER[i]
-        local aff = PLANTER_FIELD_AFFINITY[pName]
-        if ownedPlanters[pName] and aff and aff[targetField] then
-            return pName
+        if ownedPlanters[pName] then
+            local bns = Quests.GetPlanterFieldGrowthBonus(pName, targetField)
+            if bns > bestBonus then
+                bestBonus = bns
+                bestP = pName
+            end
         end
     end
+    if bestP then return bestP end
     -- Pass 2: highest-tier owned planter available
     for i = 1, #PLANTER_TIER do
         local pName = PLANTER_TIER[i]
@@ -9949,6 +9980,19 @@ function Quests.SelectNextPlanterPlacement(ownedPlanters, activeFields, nectarSe
                 wantNectar = nName
             end
         end
+        -- Pro 2025/2026 Endgame 5th-Nectar Opt-In: ONLY in P5_EndBlue50 with Hydroponic/Petal when ALL 4 primary Blue Nectars are >= 18h (64,800s)!
+        if BSS.Stats.Phase == "P5_EndBlue50" and (ownedPlanters["Hydroponic Planter"] or ownedPlanters["Petal Planter"]) then
+            local minBlue4 = mmin(
+                tonumber(nectarSecs.Comforting) or 0,
+                tonumber(nectarSecs.Motivating) or 0,
+                tonumber(nectarSecs.Satisfying) or 0,
+                tonumber(nectarSecs.Refreshing) or 0
+            )
+            local invSec = tonumber(nectarSecs.Invigorating) or 0
+            if minBlue4 >= 64800 and invSec < 50400 then
+                wantNectar = "Invigorating"
+            end
+        end
     end
 
     -- 2. Guaranteed Bonus Drop check (never overrides an active quest Nectar requirement!)
@@ -9960,10 +10004,13 @@ function Quests.SelectNextPlanterPlacement(ownedPlanters, activeFields, nectarSe
     end
 
     -- 3. Pick best accessible unoccupied non-degraded field for wantNectar (FieldDeg <= 0.1)
-    -- When replanting an affinity-only planter (e.g. Candy Planter -> Strawberry/Pineapple, Red Clay -> Rose),
-    -- prefer an affinity-matched non-Stump field inside NECTAR_FIELDS[wantNectar] for +25% growth & bonus Wax/Gumdrops!
+    -- Fixed mixed-ownership affinity bug: even when Paper/Plastic Planter is ALSO owned, Tacky/Pesticide/BlueClay/RedClay/Hydroponic/Petal
+    -- ALWAYS match their +25%..+30% growth-speed field inside NECTAR_FIELDS[wantNectar]!
     local targetField = nil
     local cands = NECTAR_FIELDS[wantNectar]
+    local hasStrongGrowthPlanter = ownedPlanters["Hydroponic Planter"] or ownedPlanters["Petal Planter"]
+        or ownedPlanters["Pesticide Planter"] or ownedPlanters["Blue Clay Planter"]
+        or ownedPlanters["Red Clay Planter"] or ownedPlanters["Tacky Planter"]
     local onlyAffinityPlanters = false
     local anyOwnedPlanter = false
     for pKey, isOwnedP in pairs(ownedPlanters) do
@@ -9977,21 +10024,20 @@ function Quests.SelectNextPlanterPlacement(ownedPlanters, activeFields, nectarSe
             end
         end
     end
-    if anyOwnedPlanter and onlyAffinityPlanters then
+    if anyOwnedPlanter and (onlyAffinityPlanters or hasStrongGrowthPlanter) then
+        local bestAffBonus = 0
         for i = 1, #cands do
             local fn = cands[i]
             local deg = (type(fieldDegMap) == "table" and tonumber(fieldDegMap[fn])) or 0
             if fn ~= "Stump Field" and Nav.CanAccessField(fn, bees) and not activeFields[fn] and deg <= 0.1 then
-                local hasAffMatch = false
                 for pKey, isOwnedP in pairs(ownedPlanters) do
-                    if isOwnedP and PLANTER_FIELD_AFFINITY[pKey] and PLANTER_FIELD_AFFINITY[pKey][fn] then
-                        hasAffMatch = true
-                        break
+                    if isOwnedP and (onlyAffinityPlanters or pKey ~= "Candy Planter") then
+                        local gb = Quests.GetPlanterFieldGrowthBonus(pKey, fn)
+                        if gb > bestAffBonus then
+                            bestAffBonus = gb
+                            targetField = fn
+                        end
                     end
-                end
-                if hasAffMatch then
-                    targetField = fn
-                    break
                 end
             end
         end
@@ -10961,9 +11007,9 @@ Hive.PLANTER_DAG = PLANTER_DAG
 local TICKET_EVENT_ORDER = {
     { egg = "TabbyBee",   bee = "Tabby",   cost = 500 },
     { egg = "CobaltBee",  bee = "Cobalt",  cost = 250 },
+    { egg = "PhotonBee",  bee = "Photon",  cost = 500 },
     { egg = "FestiveBee", bee = "Festive", cost = 500 },
     { egg = "PuppyBee",   bee = "Puppy",   cost = 500 },
-    { egg = "PhotonBee",  bee = "Photon",  cost = 500 },
 }
 
 -- Strict End-Blue Star Treat Priority (NEVER wastes Star Treat on Common/Rare/Epic/Legendary bees!)
@@ -13411,29 +13457,49 @@ end
 
 -- Pure P4/P5 Endgame Auto-Mutation Target Selector (unit-testable!):
 -- Feeds Neonberry (Radioactive -> 10x odds) + Bitterberries ONLY in P4_BluePivot / P5_EndBlue50 with safe surplus (>=120 Bitter, >=15 Neon)!
+-- 2025/2026 Meta-Bee Priority: covers ALL Event/Mythic AND Blue core fillers (Music/Ninja/Commander/Shocked/Bubble/Bucko/Cool/Bumble/Looker/Stubborn for BAR)!
 local MUTATION_PRIORITY = {
-    Tabby = 100, Buoyant = 92, Tadpole = 88, Vicious = 84, Bear = 80, Festive = 76, Gummy = 72, Fuzzy = 68, Diamond = 60,
+    Tabby = 100, Buoyant = 92, Tadpole = 88, Vicious = 84, Bear = 80,
+    Music = 78, Festive = 76, Ninja = 74, Gummy = 72, Commander = 70,
+    Fuzzy = 68, Shocked = 66, Diamond = 65, Bubble = 64, Bucko = 62,
+    Cool = 58, Bumble = 56, Looker = 54, Stubborn = 52,
 }
 
-local function IsWeakBlueMutation(beeName, mutType)
+-- Pure 2025/2026 Meta-Bee Weak-Mutation Classifier (unit-testable!):
+-- Blue Hives fill via Bubbles/PopStar (NOT Gather Amount!):
+--  - Buoyant: wants Convert / BAR / BMS / Crit -> rerolls Gather, Attack, Energy!
+--  - Tadpole: wants BMS / BAR / Crit / Convert (+ IC only when OVERFILL) -> rerolls Gather, Attack, Energy (and IC when UNDERFILL)!
+--  - Vicious: wants Attack / BAR -> rerolls Gather, Convert, Energy!
+--  - All other Blue Fillers/Events: want BAR / Convert / BMS / Crit -> rerolls Gather, Attack, Energy!
+function Hive.IsWeakBlueMutation(beeName, mutType, underfillState)
     if type(mutType) ~= "string" or mutType == "" then return false end
     local m = string.lower(mutType)
-    if beeName == "Buoyant" or beeName == "Tadpole" then
-        -- Pro Meta: Buoyants want Convert/BAR/BMS, Tadpoles want BAR/BMS; Attack or Energy on Blue Mythics is weak!
-        if string.find(m, "attack", 1, true) or string.find(m, "energy", 1, true) then
-            return true
-        end
+    local isGather = string.find(m, "gather", 1, true) ~= nil
+    local isEnergy = string.find(m, "energy", 1, true) ~= nil
+    local isAttack = string.find(m, "attack", 1, true) ~= nil
+    local isConvert = string.find(m, "convert", 1, true) ~= nil
+    local isInstant = string.find(m, "instant", 1, true) ~= nil
+    if beeName == "Vicious" then
+        return isGather or isEnergy or isConvert
+    end
+    if beeName == "Tadpole" then
+        if isGather or isAttack or isEnergy then return true end
+        if isInstant and underfillState == "UNDERFILL" then return true end
+        return false
+    end
+    if isGather or isAttack or isEnergy then
+        return true
     end
     return false
 end
 
-function Hive.PickMutationTargetCell(cells, phase, bitterCount, neonCount)
+function Hive.PickMutationTargetCell(cells, phase, bitterCount, neonCount, underfillState)
     if phase ~= "P4_BluePivot" and phase ~= "P5_EndBlue50" then return nil end
     local bc = tonumber(bitterCount) or 0
     local nc = tonumber(neonCount) or 0
     if bc < 120 or nc < 15 then return nil end
     if type(cells) ~= "table" then return nil end
-    -- Pass 1: unmutated core End-Blue bees first
+    -- Pass 1: unmutated core End-Blue Event/Mythic/Filler bees first
     local best = nil
     local bestPri = -1
     for i = 1, #cells do
@@ -13445,12 +13511,13 @@ function Hive.PickMutationTargetCell(cells, phase, bitterCount, neonCount)
         end
     end
     if best then return best end
-    -- Pass 2 (P5_EndBlue50 with large >= 500 Bitterberry surplus): reroll weak Attack/Energy mutations on Buoyant/Tadpole!
+    -- Pass 2 (P5_EndBlue50 with large >= 500 Bitterberry surplus): reroll weak Gather/Attack/Energy mutations!
+    local uf = underfillState or (BSS.Stats and BSS.Stats.UnderfillState) or "BALANCED"
     if phase == "P5_EndBlue50" and bc >= 500 and nc >= 30 then
         for i = 1, #cells do
             local c = cells[i]
             local pri = MUTATION_PRIORITY[c.bee]
-            if pri and c.mutated and IsWeakBlueMutation(c.bee, c.mutType) and pri > bestPri then
+            if pri and c.mutated and Hive.IsWeakBlueMutation(c.bee, c.mutType, uf) and pri > bestPri then
                 bestPri = pri
                 best = c
             end
@@ -13470,7 +13537,7 @@ function Hive.TickAutoMutation(preemptPriority)
     local st = Cache.GetStats(false)
     if not st or type(st.Honeycomb) ~= "table" then return false end
     local cells = Hive.ParseHiveCells(st.Honeycomb)
-    local target = Hive.PickMutationTargetCell(cells, phase, Cache.GetEggCount("Bitterberry"), Cache.GetEggCount("Neonberry"))
+    local target = Hive.PickMutationTargetCell(cells, phase, Cache.GetEggCount("Bitterberry"), Cache.GetEggCount("Neonberry"), BSS.Stats.UnderfillState)
     if not target then return false end
     if not Hive.CanSpendResource("Bitterberry", 10, false) or not Hive.CanSpendResource("Neonberry", 1, false) then
         return false
@@ -13993,30 +14060,35 @@ end
 
 -- 8. Beequip Auto-Equiper (Ranked Blue Priority + highest Potential/level bee!) & Sticker Stacker
 local BLUE_BEEQUIP_PRIORITY = {
-    Pinecone = 100, ["Elf Cap"] = 95, ["Candy Ring"] = 92, ["Lip Balm"] = 90, ["Camphor Lip Balm"] = 90,
-    ["Bubble Light"] = 88, ["Festive Wreath"] = 94, ["Reindeer Antlers"] = 93,
-    Snowglobe = 86, Tiara = 85, ["Snow Tiara"] = 85, ["Toy Horn"] = 84, ["Toy Drum"] = 84, Whistle = 82, Kazoo = 80,
-    Icicles = 78, ["Paper Angel"] = 76, Beret = 74, ["Camphor Lotion"] = 72,
+    Pinecone = 100, ["Elf Cap"] = 95, ["Beesmas Tree Hat"] = 94, ["Festive Wreath"] = 94, ["Reindeer Antlers"] = 93,
+    ["Candy Ring"] = 92, ["Lip Balm"] = 90, ["Camphor Lip Balm"] = 90, ["Pink Shades"] = 89,
+    ["Bubble Light"] = 88, Snowglobe = 86, Tiara = 85, ["Snow Tiara"] = 85, ["Toy Horn"] = 84, ["Toy Drum"] = 84,
+    Whistle = 82, ["Charm Bracelet"] = 82, Kazoo = 80,
+    Icicles = 78, ["Paper Angel"] = 76, Beret = 74, Thumbtack = 74, ["Camphor Lotion"] = 72,
     ["Bead Lizard"] = 70, ["Paperclip"] = 60, ["Smiley Sticker"] = 55,
 }
 
--- Pro 2025/2026 Meta-Bee Blue Beequip -> Exact Target Bee Pairings (Pinecone->Bear/Frosty/Bumble, Elf Cap->Tabby/Diamond/Gummy, Lip Balm->Bubble/Tadpole, Candy Ring->Gummy, Toy Drum/Kazoo->Buoyant/Music!)
+-- Pro 2025/2026 Meta-Bee Blue Beequip -> Exact Target Bee Pairings (Pinecone->Bear/Frosty/Bumble, Elf Cap->Tabby/Diamond/Gummy, Beesmas Tree Hat->Buoyant/Diamond, Lip Balm->Bubble/Tadpole, Pink Shades->Looker/Commander/Music!)
 local BEEQUIP_HOST_PREFS = {
     Pinecone = { "Bear", "Frosty", "Bumble", "Buoyant" },
     ["Elf Cap"] = { "Tabby", "Diamond", "Gummy", "Buoyant", "Honey" },
+    ["Beesmas Tree Hat"] = { "Buoyant", "Diamond", "Tabby", "Bear" },
     ["Lip Balm"] = { "Bubble", "Tadpole", "Buoyant" },
     ["Camphor Lip Balm"] = { "Bubble", "Tadpole", "Buoyant" },
+    ["Pink Shades"] = { "Looker", "Commander", "Music", "Precise" },
     ["Reindeer Antlers"] = { "Puppy" },
     ["Festive Wreath"] = { "Festive" },
     Tiara = { "Diamond", "Frosty", "Buoyant" },
     ["Snow Tiara"] = { "Diamond", "Frosty", "Buoyant" },
     ["Candy Ring"] = { "Gummy", "Music", "Tabby", "Buoyant" },
     ["Toy Drum"] = { "Buoyant", "Bucko", "Shocked", "Music" },
+    ["Charm Bracelet"] = { "Tabby", "Gummy", "Buoyant", "Diamond" },
     Kazoo = { "Music", "Buoyant", "Commander", "Shocked", "Bucko" },
     ["Toy Horn"] = { "Music", "Commander", "Bucko" },
     Whistle = { "Music", "Commander", "Looker", "Shocked" },
     Icicles = { "Vicious", "Tadpole", "Buoyant", "Bucko" },
     ["Bubble Light"] = { "Bubble", "Tadpole", "Frosty" },
+    Thumbtack = { "Bubble", "Bucko", "Frosty" },
 }
 
 function Hive.PickBeequipHostCell(beequipName, cells, equippedCellKeys)
