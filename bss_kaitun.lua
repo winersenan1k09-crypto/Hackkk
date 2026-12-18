@@ -1983,6 +1983,7 @@ local Nav = {
     AdaptiveSpeedScale = 1.0,
     AdaptiveRecoverAt = 0,
     BaseWalkSpeedSaved = nil,
+    LastFrameDt = 0,
 }
 BSS.Nav = Nav
 
@@ -2365,6 +2366,7 @@ function Nav.WalkTo(targetPos, maxSec, arriveDist, preemptPriority, clampField, 
         local fcW = Nav.GetFieldCenter(clampField)
         if fcW then fieldCenterY = fcW.Y - 3.0 end
     end
+    local isFirstStep = true
 
     while BSS.IsRunning() do
         local now = clock()
@@ -2404,10 +2406,17 @@ function Nav.WalkTo(targetPos, maxSec, arriveDist, preemptPriority, clampField, 
         local cur = r2.Position
         local frameDt = now - lastStepAt
         lastStepAt = now
-        -- Low-FPS Android cloud-phone assist (<8 FPS, flat open field only): prevents 3 studs/s MoveTo crawl while staying Anchored=false for Touched pickups!
+        if not isFirstStep and frameDt > 0.005 and frameDt < 2.0 then
+            Nav.LastFrameDt = (Nav.LastFrameDt > 0) and (Nav.LastFrameDt * 0.6 + frameDt * 0.4) or frameDt
+        end
+        local effDt = isFirstStep and Nav.LastFrameDt or frameDt
+        local wasFirstStep = isFirstStep
+        isFirstStep = false
+        -- Low-FPS Android cloud-phone assist (<8 FPS, flat open field only): steps on Frame 1 using smoothed EMA dt (3x faster token pickup!)
         local didLowFpsAssist = false
-        if clampField ~= nil and not Nav.ActiveHover and frameDt >= 0.125 then
-            local assistPos = Nav.ComputeLowFpsWalkStep(cur, dest, frameDt, h2.WalkSpeed, fieldCenterY)
+        local assistArrived = false
+        if clampField ~= nil and not Nav.ActiveHover and effDt >= 0.125 then
+            local assistPos, arrNow = Nav.ComputeLowFpsWalkStep(cur, dest, effDt, h2.WalkSpeed, fieldCenterY)
             if assistPos then
                 assistPos = Nav.ClampToField(assistPos, clampField, 2)
                 r2.Anchored = false
@@ -2415,14 +2424,22 @@ function Nav.WalkTo(targetPos, maxSec, arriveDist, preemptPriority, clampField, 
                 r2.AssemblyLinearVelocity = Vector3.zero
                 cur = assistPos
                 didLowFpsAssist = true
+                assistArrived = arrNow == true
             end
         end
-        local effReach = didLowFpsAssist and mmin(reach, 3.8) or ((frameDt >= 0.14) and mmax(reach, 5.8) or reach)
+        local effReach = didLowFpsAssist and mmin(reach, 3.8) or ((effDt >= 0.14) and mmax(reach, 5.8) or reach)
         local dx = dest.X - cur.X
         local dz = dest.Z - cur.Z
         local dy = dest.Y - cur.Y
         local horizSq = dx * dx + dz * dz
         if mabs(dy) <= 12 and (horizSq <= (effReach * effReach) or Nav.PassedThroughTargetXZ(prevStepPos, cur, dest, effReach + 1.4)) then
+            -- If Frame-1 Low-FPS assist snapped straight onto target, yield 1 rendered frame so Roblox Touched registers the pickup cleanly!
+            if wasFirstStep and (didLowFpsAssist or assistArrived) then
+                if clampField ~= nil and BSS.Farm and type(BSS.Farm.PulseFieldClick) == "function" then
+                    BSS.Farm.PulseFieldClick()
+                end
+                twait(0.04)
+            end
             return "arrived"
         end
         prevStepPos = cur
@@ -4168,6 +4185,7 @@ function Farm.FarmFieldTick(fieldName, preemptPriority)
 
         if targetPos then
             local qKey = mfloor(targetPos.X * 0.5) * 65536 + mfloor(targetPos.Z * 0.5)
+            local tWalkStart = clock()
             local st = Nav.WalkTo(targetPos, 1.8, 4.4, preemptPriority, fieldName, false, targetInst)
             if st == "bag_full" then
                 Farm.StopFieldAutoClick()
@@ -4200,7 +4218,10 @@ function Farm.FarmFieldTick(fieldName, preemptPriority)
             elseif st == "preempted" or st == "stopped" or st == "dead" then
                 break
             end
-            twait(0.02)
+            -- Skip redundant post-walk frame yield when WalkTo already yielded >=80ms (eliminates wasted 0.77s dead frame at 1-4 FPS!)
+            if (clock() - tWalkStart) < 0.08 then
+                twait(0.02)
+            end
         else
             -- No active token/bubble: fluid figure-8 flower sweep around Balloon/Cloud/Mark/Sprinkler/Center (NEVER stands frozen!)
             local anchor, isTightBuff = Farm.GetBestFieldStandAnchor(fieldName)
@@ -4218,6 +4239,7 @@ function Farm.FarmFieldTick(fieldName, preemptPriority)
                     sweepPos = Farm.ComputeNextSweepPos(anchor, fieldName, idx, isTightBuff)
                 end
                 -- Crisp 0.90s stride so character glides nonstop across fresh flowers & snaps onto newly spawned tokens immediately!
+                local tSweepStart = clock()
                 local st = Nav.WalkTo(sweepPos, 0.90, 4.2, preemptPriority, fieldName, false)
                 if st == "bag_full" then
                     Farm.StopFieldAutoClick()
@@ -4233,7 +4255,9 @@ function Farm.FarmFieldTick(fieldName, preemptPriority)
                 if st == "preempted" or st == "stopped" or st == "dead" then
                     break
                 end
-                twait(0.01)
+                if (clock() - tSweepStart) < 0.08 then
+                    twait(0.01)
+                end
             else
                 twait(0.08)
             end
@@ -7549,11 +7573,69 @@ local COLOR_GOO_FIELDS = {
 
 local TOKEN_FRUIT_FIELDS = {
     Blueberry = { "Pine Tree Forest", "Bamboo Field", "Blue Flower Field" },
-    Strawberry = { "Rose Field", "Strawberry Field" },
+    Strawberry = { "Strawberry Field", "Rose Field" },
     Pineapple = { "Pineapple Patch" },
     SunflowerSeed = { "Sunflower Field" },
     ["Sunflower Seed"] = { "Sunflower Field" },
 }
+
+-- Pure Time-Gated Multi-Task Blocker Detector (unit-testable!):
+-- Returns true if a multi-task quest (e.g. DBQuest3) still has a non-pollen time-gated blocker (<75%: SoftWax/HardWax/Puffshrooms/Nectar/HaveBees).
+function Quests.HasBlockedSideTask(tasks, progList)
+    if type(tasks) ~= "table" or #tasks < 2 then return false end
+    for i = 1, #tasks do
+        local td = tasks[i]
+        local pRow = type(progList) == "table" and progList[i] or nil
+        local pct = (type(pRow) == "table" and tonumber(pRow[1])) or 0
+        if type(td) == "table" and pct < 0.75 then
+            local tt = tostring(td.Type or "")
+            local it = tostring(td.Item or "")
+            if tt == "Defeat Puffshrooms" or tt == "Collect Nectar" or tt == "Have Bees"
+                or (tt == "Collect Items" and (it == "SoftWax" or it == "HardWax" or it == "Neonberry")) then
+                return true
+            end
+        end
+    end
+    return false
+end
+
+-- Pure Pro-Human Gear-Sprint Blue Surge (unit-testable!):
+-- When Honey is >=78% of an immediate major Collector/Container/Mask milestone (e.g. 18.47M/20M Golden Rake, 120M/150M Porcelain Dipper!)
+-- and all its non-honey material requirements are ALREADY met, boosts best accessible Blue home field (+680) to finish the buy in minutes!
+function Quests.ComputeGearSprintBonus(honey, bees, hasItemFn, getEggFn, speedrun)
+    if speedrun == false then return 0, nil end
+    local b = tonumber(bees) or 0
+    local h = tonumber(honey) or 0
+    if b < 25 or h < 12000000 then return 0, nil end
+    local dag = BSS.Hive and BSS.Hive.GEAR_DAG or nil
+    if type(dag) ~= "table" or type(hasItemFn) ~= "function" then return 0, nil end
+    local eggFn = type(getEggFn) == "function" and getEggFn or Cache.GetEggCount
+    for i = 1, #dag do
+        local g = dag[i]
+        local skip = (g.earlySkip == true) or (g.speedrunSkip == true and Config.SkipHoneycombBelt ~= false)
+        if not skip and b >= (g.bees or 0) and (g.honey or 0) >= 15000000
+            and (g.cat == "Collector" or g.cat == "Accessory")
+            and not hasItemFn(g.cat, g.item) then
+            local matsOk = true
+            if type(g.mats) == "table" then
+                for mk, mv in pairs(g.mats) do
+                    if (tonumber(eggFn(mk)) or 0) < mv then
+                        matsOk = false
+                        break
+                    end
+                end
+            end
+            if matsOk and h >= (g.honey * 0.78) and h < g.honey then
+                return 680, g.item
+            end
+            -- Stop at first unowned accessible major honey-milestone (don't look past an unowned gear wall)
+            if matsOk and h < g.honey then
+                break
+            end
+        end
+    end
+    return 0, nil
+end
 
 -- Pure live BSS Planter Token quest parser (unit-testable!):
 -- Handles generic Tag="Planter" AND field-specific Tag="Planter In Mushroom Field" / DisplayAsFrom="Planters in the Spider Field"!
@@ -7574,7 +7656,7 @@ function Quests.ExtractPlanterQuestField(tag, displayAsFrom)
     return false, nil
 end
 
-local function ApplyTaskToScores(taskDef, prog, weight, scores, bees, progRow, suppressSideHints, bagCap, unfinishedCount, hasBlueBoostActive, totalTasks)
+local function ApplyTaskToScores(taskDef, prog, weight, scores, bees, progRow, suppressSideHints, bagCap, unfinishedCount, hasBlueBoostActive, totalTasks, questBlockedRed)
     if type(taskDef) ~= "table" then return end
     if type(prog) == "number" and prog >= 1 then return end
     local tType = tostring(taskDef.Type or "")
@@ -7585,8 +7667,9 @@ local function ApplyTaskToScores(taskDef, prog, weight, scores, bees, progRow, s
         local isRed = fDef ~= nil and fDef.color == "Red"
         local isBlue = fDef ~= nil and fDef.color == "Blue"
         local urg = Quests.ComputeTaskUrgency(progRow, bagCap, unfinishedCount, isRed, hasBlueBoostActive, totalTasks)
+        local redDamp = (isRed and questBlockedRed and Config.FocusBlueSpeedrun ~= false) and 0.45 or 1.0
         local blueSyn = (isBlue and Config.FocusBlueSpeedrun ~= false) and 45 or 0
-        scores[taskDef.Zone] = scores[taskDef.Zone] + (180 * weight * urg) + blueSyn
+        scores[taskDef.Zone] = scores[taskDef.Zone] + (180 * weight * urg * redDamp) + blueSyn
         if not suppressSideHints and string.find(tType, "Goo", 1, true) then
             Quests.QuestNeedsGooField = taskDef.Zone
         end
@@ -7598,10 +7681,11 @@ local function ApplyTaskToScores(taskDef, prog, weight, scores, bees, progRow, s
         local wantCol = taskDef.Color
         local isRed = wantCol == "Red"
         local urg = Quests.ComputeTaskUrgency(progRow, bagCap, unfinishedCount, isRed, hasBlueBoostActive, totalTasks)
+        local redDamp = (isRed and questBlockedRed and Config.FocusBlueSpeedrun ~= false) and 0.45 or 1.0
         for fn, sc in pairs(scores) do
             local fDef = Cache.Fields[fn]
             if fDef and (fDef.color == wantCol or fDef.color == "Mixed") then
-                scores[fn] = sc + (fDef.color == wantCol and 95 or 45) * weight * urg
+                scores[fn] = sc + (fDef.color == wantCol and 95 or 45) * weight * urg * redDamp
             end
         end
         if not suppressSideHints and string.find(tType, "Goo", 1, true) then
@@ -7615,6 +7699,19 @@ local function ApplyTaskToScores(taskDef, prog, weight, scores, bees, progRow, s
                         break
                     end
                 end
+            end
+        end
+        return
+    end
+
+    -- Any-Field Collect Pollen (e.g. Black Bear "Pollen Fetcher 5"): route straight to strongest accessible Blue home field!
+    if tType == "Collect Pollen" and taskDef.Zone == nil and taskDef.Color == nil then
+        local blueHomes = { "Pine Tree Forest", "Bamboo Field", "Blue Flower Field", "Sunflower Field" }
+        for bi = 1, #blueHomes do
+            local bfn = blueHomes[bi]
+            if scores[bfn] ~= nil then
+                scores[bfn] = scores[bfn] + (115 * weight)
+                break
             end
         end
         return
@@ -7940,15 +8037,18 @@ function Quests.ScoreBestField(overrideBees)
                             Quests.QuestFocusPct = math.floor(avgPct * 100 + 0.5)
                         end
                         for fn, sc in pairs(scores) do beforeSnap[fn] = sc end
+                        local qBlockedRed = Quests.HasBlockedSideTask(qData.Tasks, progList)
                         for ti = 1, nTasks do
                             local pRow = (okP and type(progList) == "table" and type(progList[ti]) == "table") and progList[ti] or nil
                             local pVal = pRow and pRow[1] or 0
-                            ApplyTaskToScores(qData.Tasks[ti], pVal, weight, scores, bees, pRow, suppressHints, bagCap, unfinishedCount, hasBlueBoostActive, nTasks)
+                            ApplyTaskToScores(qData.Tasks[ti], pVal, weight, scores, bees, pRow, suppressHints, bagCap, unfinishedCount, hasBlueBoostActive, nTasks, qBlockedRed)
                         end
                         if not skipOverlap then
                             for fn, sc in pairs(scores) do
-                                -- Ignore light +18 generic any-field token tie-breaker so only genuine field/color tasks count as overlap!
-                                if (sc - (beforeSnap[fn] or 0)) >= 30 then
+                                -- Ignore light +18 generic any-field token tie-breaker & blocked time-gated Red tasks so only actionable field/color tasks count as overlap!
+                                local fDefC = Cache.Fields[fn]
+                                local skipBlockedRedOv = qBlockedRed and (Config.FocusBlueSpeedrun ~= false) and fDefC ~= nil and fDefC.color == "Red"
+                                if not skipBlockedRedOv and (sc - (beforeSnap[fn] or 0)) >= 30 then
                                     overlapCount[fn] = (overlapCount[fn] or 0) + 1
                                 end
                             end
@@ -7967,6 +8067,19 @@ function Quests.ScoreBestField(overrideBees)
         end
     end
     Quests.ActiveQuestCount = actionableCnt
+
+    -- Pro-Human Gear-Sprint Blue Surge: when >=78% of an immediate major Collector/Container/Mask (e.g. 18.5M/20M Golden Rake!), sprint Blue home field!
+    local sprintBonus = Quests.ComputeGearSprintBonus(Cache.GetHoney(), bees, Cache.HasItem, Cache.GetEggCount, Config.FocusBlueSpeedrun ~= false)
+    if sprintBonus > 0 then
+        local blueSprintFields = { "Pine Tree Forest", "Bamboo Field", "Blue Flower Field" }
+        for si = 1, #blueSprintFields do
+            local sfn = blueSprintFields[si]
+            if scores[sfn] ~= nil then
+                scores[sfn] = scores[sfn] + sprintBonus
+                break
+            end
+        end
+    end
 
     -- Live Guiding Star (x2.5 Capacity & x2.5 Pollen!) synergy in Workspace.Particles
     local wsG = Svc.Workspace
