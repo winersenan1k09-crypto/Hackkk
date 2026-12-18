@@ -13995,6 +13995,63 @@ function Hive.ComputeQuestFinishFruitFeed(beeName, bondNeeded, getEggFn, reserve
     return nil, 0
 end
 
+-- Pure Multi-Candidate Surplus Favorite-Fruit Finisher (unit-testable!):
+-- Scans up to top 4 highest-(lvl, bond) fruit-eating bees below questNeedLv so a bee whose favorite fruit
+-- is reserved (e.g. Pineapple/Blueberry) NEVER shadows another Lv7 bee with surplus Strawberries/Sunflowers!
+function Hive.PickAffordableQuestFruitFinisher(cells, questNeedLv, getBondFn, getEggFn, reserves)
+    if type(cells) ~= "table" or #cells == 0 or type(getBondFn) ~= "function" then return nil, nil, 0, 0 end
+    local qLv = tonumber(questNeedLv) or 0
+    if qLv <= 0 then return nil, nil, 0, 0 end
+    local cands = {}
+    for i = 1, #cells do
+        local c = cells[i]
+        if type(c) == "table" and c.lvl < qLv and BEE_FAV_FRUIT[c.bee] ~= nil then
+            cands[#cands + 1] = c
+        end
+    end
+    if #cands == 0 then return nil, nil, 0, 0 end
+    table.sort(cands, function(a, b)
+        if a.lvl ~= b.lvl then return a.lvl > b.lvl end
+        local sa = (tonumber(a.bond) or 0) + (a.gifted and 0 or 50)
+        local sb = (tonumber(b.bond) or 0) + (b.gifted and 0 or 50)
+        return sa > sb
+    end)
+    local lim = mmin(4, #cands)
+    for i = 1, lim do
+        local c = cands[i]
+        local bndNeed = tonumber(getBondFn(c.x, c.y)) or 0
+        if bndNeed > 0 and bndNeed <= 9000 then
+            local fr, amt = Hive.ComputeQuestFinishFruitFeed(c.bee, bndNeed, getEggFn, reserves)
+            if fr and amt >= 1 then
+                return c, fr, amt, bndNeed
+            end
+        end
+    end
+    return nil, nil, 0, 0
+end
+
+-- Pure Pro Quest-Level-Finish Treat Buyer (unit-testable!):
+-- For Mother Bear Lv5..Lv10 quests (e.g. Eight To Eight -> FREE 1,000-Ticket Star Treat -> Gifted Tabby!),
+-- when the closest bee is <=7,500 Bond away, buys exact Treats in 1 clean shot (<=7.5M Honey, <=35% Honey, or <=20% near HiveSlot)!
+function Hive.ComputeQuestLevelFinishTreatBuy(qNeedLv, bondNeed, curTreats, honey, singleTreatCost, holdingForBigSlot)
+    local qlv = tonumber(qNeedLv) or 0
+    local bnd = tonumber(bondNeed) or 0
+    local h = tonumber(honey) or 0
+    if qlv < 5 or qlv > 10 or bnd <= 0 or bnd > 7500 or h < 15000000 then
+        return 0
+    end
+    local haveT = mmax(0, mfloor(tonumber(curTreats) or 0))
+    local needT = math.ceil(bnd / 10) - haveT
+    if needT < 1 then return 0 end
+    local c1 = mmax(1000, tonumber(singleTreatCost) or 10000)
+    local cost = needT * c1
+    local maxShare = (holdingForBigSlot == true) and 0.20 or 0.35
+    if cost > 7500000 or cost > (h * maxShare) then
+        return 0
+    end
+    return mmin(750, needT)
+end
+
 -- Pure Quest-Treat Honey guard (unit-testable!):
 -- Allows cheap tutorial quests (<= 25 Treats), fast post-Silver-Soakers quest finishers (<= 150 Treats at >=4M Honey when nextGear >= 100M & cost <= 25% Honey),
 -- and NEVER siphons Honey away from immediate < 25M gear (Mondo Belt / Golden Rake / Silver Soakers)!
@@ -14248,26 +14305,31 @@ function Hive.TickSmartFeeder(preemptPriority)
     local targetCell = Hive.PickFeederTargetCell(cells, qNeedLv, tonumber(Config.CoconutCrabMinViciousLv) or 12)
     if not targetCell then return didQFeed end
 
-    -- Pro Quest-Finisher Favorite-Fruit Shortcut: if a fruit-eating bee is <=9000 Bond away from quest level target,
-    -- spend surplus favorite fruit (50 Bond/fruit, 0 Honey, strictly above gear+Blender reserves) to finish instantly!
-    local fruitCell = (qNeedLv > 0) and (Hive.PickQuestFruitFinisherCell(cells, qNeedLv) or targetCell) or nil
-    if qNeedLv > 0 and fruitCell and fruitCell.lvl < qNeedLv and treats < 100 then
-        local okQB, qBondNeed = Net.Call2("GetBondToLevel", fruitCell.x, fruitCell.y, 0.5)
-        if okQB and type(qBondNeed) == "number" and qBondNeed > 0 and qBondNeed <= 9000 then
-            local resF = Hive.ComputeMaterialReserves(Cache.HasItem, Cache.GetEggCount, #cells, Cache.HasItem("Eggs", "ViciousBee"))
-            local favFruit, favAmt = Hive.ComputeQuestFinishFruitFeed(fruitCell.bee, qBondNeed, Cache.GetEggCount, resF)
-            if favFruit and favAmt >= 1 then
-                local okRetF = Nav.ReturnToHive(false, preemptPriority)
-                if okRetF then
-                    local okFF = Net.ConstructHiveCell(fruitCell.x, fruitCell.y, favFruit, favAmt, false, nil)
-                    if not okFF then
-                        task.wait(0.30)
-                        okFF = Net.ConstructHiveCell(fruitCell.x, fruitCell.y, favFruit, favAmt, false, nil)
-                    end
-                    if okFF then
-                        BSS.Log("INFO", "Quest-finish fed surplus " .. favFruit .. " x" .. tostring(favAmt) .. " to " .. fruitCell.bee .. " (need " .. tostring(qBondNeed) .. " bond -> Lv" .. tostring(qNeedLv) .. ")")
-                        return true
-                    end
+    -- Pro Quest-Finisher Favorite-Fruit Shortcut: checks up to top 4 highest-(lvl,bond) fruit-eating bees within <=9000 Bond,
+    -- spending ONLY surplus favorite fruit ABOVE gear+Blender reserves (50 Bond/fruit, 0 Honey) so reserved fruits never shadow free finishers!
+    if qNeedLv > 0 and treats < 100 then
+        local resF = Hive.ComputeMaterialReserves(Cache.HasItem, Cache.GetEggCount, #cells, Cache.HasItem("Eggs", "ViciousBee"))
+        local fruitCell, favFruit, favAmt, qBondNeed = Hive.PickAffordableQuestFruitFinisher(
+            cells,
+            qNeedLv,
+            function(cx, cy)
+                local okQB, bRem = Net.Call2("GetBondToLevel", cx, cy, 0.5)
+                return okQB and bRem or 0
+            end,
+            Cache.GetEggCount,
+            resF
+        )
+        if fruitCell and favFruit and favAmt >= 1 then
+            local okRetF = Nav.ReturnToHive(false, preemptPriority)
+            if okRetF then
+                local okFF = Net.ConstructHiveCell(fruitCell.x, fruitCell.y, favFruit, favAmt, false, nil)
+                if not okFF then
+                    task.wait(0.30)
+                    okFF = Net.ConstructHiveCell(fruitCell.x, fruitCell.y, favFruit, favAmt, false, nil)
+                end
+                if okFF then
+                    BSS.Log("INFO", "Quest-finish fed surplus " .. favFruit .. " x" .. tostring(favAmt) .. " to " .. fruitCell.bee .. " (need " .. tostring(qBondNeed) .. " bond -> Lv" .. tostring(qNeedLv) .. ")")
+                    return true
                 end
             end
         end
@@ -14276,10 +14338,34 @@ function Hive.TickSmartFeeder(preemptPriority)
     if didQFeed then return true end
 
     if treats < 50 then
-        -- Only buy quest-level Treats for cheap starter levels (<=4) or rich midgame (50M+); never drain early gear savings on Lv6+ (4M+/bee)!
         local honey = Cache.GetHoney()
+        -- Exact Quest-Level-Finish Treat Finisher (Mother Bear Eight To Eight -> FREE Star Treat -> Gifted Tabby!):
+        -- If closest bee is <=7,500 Bond away and cost <= 7.5M & <= 35% Honey (20% near HiveSlot), buy exact Treats in 1 clean shot!
+        if not holdTreatsForHoneyMask and qNeedLv >= 5 and qNeedLv <= 10 and targetCell.lvl < qNeedLv and Config.AutoBuyQuestTreats ~= false and #cells >= 20 and (now - Hive.LastTreatBuyAt) >= 120 then
+            local okQT, qBondT = Net.Call2("GetBondToLevel", targetCell.x, targetCell.y, 0.5)
+            if okQT and type(qBondT) == "number" and qBondT > 0 and qBondT <= 7500 then
+                local unlockedF = Cache.GetUnlockedCells()
+                local nextSlotF = (#cells == unlockedF and unlockedF < 35) and Cache.GetHiveSlotCost(unlockedF + 1) or 0
+                local holdSlotF = Hive.ShouldHoldShopForNextSlot(honey, #cells, unlockedF, nextSlotF)
+                local c1F = Hive.GetTreatBatchCost(1, st)
+                local finTreats = Hive.ComputeQuestLevelFinishTreatBuy(qNeedLv, qBondT, treats, honey, c1F, holdSlotF)
+                if finTreats >= 1 then
+                    local finCost = Hive.GetTreatBatchCost(finTreats, st)
+                    if Hive.CanAffordItem("Eggs", "Treat", finCost, nil) then
+                        Hive.LastTreatBuyAt = now
+                        if Hive.TryBuyItem("Eggs", "Treat", finTreats) then
+                            Cache.MarkDirty("Eggs")
+                            Cache.GetStats(true)
+                            treats = Cache.GetEggCount("Treat")
+                            BSS.Log("INFO", "Quest-finish bought Treat x" .. tostring(finTreats) .. " for " .. targetCell.bee .. " (need " .. tostring(qBondT) .. " bond -> Lv" .. tostring(qNeedLv) .. ")")
+                        end
+                    end
+                end
+            end
+        end
+        -- Only buy generic quest-level Treats for cheap starter levels (<=4) or rich midgame (50M+)
         local canBuyLvTreats = (qNeedLv > 0 and qNeedLv <= 4) or (qNeedLv > 0 and honey >= 50000000)
-        if canBuyLvTreats and targetCell.lvl < qNeedLv and treats < 10 and Config.AutoBuyQuestTreats ~= false and #cells >= 3 and atHive and (now - Hive.LastTreatBuyAt) >= 90 then
+        if not holdTreatsForHoneyMask and canBuyLvTreats and targetCell.lvl < qNeedLv and treats < 10 and Config.AutoBuyQuestTreats ~= false and #cells >= 3 and atHive and (now - Hive.LastTreatBuyAt) >= 90 then
             local c1 = Hive.GetTreatBatchCost(1, st)
             local chosenAmt = Hive.ComputeAffordableTreatBatch(5, honey, c1, GetTreatCostForSelf)
             if chosenAmt >= 1 then
