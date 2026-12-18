@@ -3227,6 +3227,10 @@ function Farm.DoConvertCycle(preemptPriority)
             if BSS.Hive and type(BSS.Hive.EnsureMaskForContext) == "function" then
                 BSS.Hive.EnsureMaskForContext(BSS.Stats.TargetField, false, 0, false)
             end
+            -- Immediately wake P3 Toy check at 0% bag if daily Free Glue Dispenser is ready (never miss the 0%-bag Gummy Lair window!)
+            if BSS.Quests and type(BSS.Quests.IsToyReady) == "function" and BSS.Quests.IsToyReady("Glue Dispenser", 79200, false) then
+                BSS.Quests.LastToyAt = -1e9
+            end
             return true
         end
 
@@ -4809,15 +4813,33 @@ local function TryDodgeWarningDisk(arenaCenter, maxArenaRadius, diskRadius, clam
     return false
 end
 
+-- Pure binary-verified Monster name matcher (unit-testable!):
+-- Live ReplicatedStorage.MonsterTypes uses "Gifted Vicious Bee" (2x-3x Stingers!) and "Windy Bee" (NOT "Wild Windy Bee"!).
+function Mobs.MatchMonsterName(modelName, prefix)
+    if type(modelName) ~= "string" or type(prefix) ~= "string" or prefix == "" then return false end
+    local lpLen = #prefix
+    if string.sub(modelName, 1, lpLen) == prefix then
+        return true
+    end
+    if prefix == "Vicious Bee" then
+        return string.sub(modelName, 1, 18) == "Gifted Vicious Bee"
+            or string.sub(modelName, 1, 17) == "Rogue Vicious Bee"
+            or string.sub(modelName, 1, 24) == "Gifted Rogue Vicious Bee"
+    elseif prefix == "Wild Windy Bee" or prefix == "Windy Bee" then
+        return string.sub(modelName, 1, 9) == "Windy Bee"
+            or string.sub(modelName, 1, 14) == "Wild Windy Bee"
+    end
+    return false
+end
+
 local function FindMonsterByPrefix(prefix)
     local ws = Svc.Workspace
     local mf = ws and ws:FindFirstChild("Monsters")
     if not mf then return nil, nil end
     local kids = mf:GetChildren()
-    local lpLen = #prefix
     for i = 1, #kids do
         local m = kids[i]
-        if string.sub(m.Name, 1, lpLen) == prefix then
+        if Mobs.MatchMonsterName(m.Name, prefix) then
             local hrp = m:FindFirstChild("HumanoidRootPart") or m:FindFirstChildWhichIsA("BasePart")
             local hum = m:FindFirstChildOfClass("Humanoid")
             if hrp and (not hum or hum.Health > 0) then
@@ -9564,16 +9586,31 @@ local function GetToyRequirements(toyName)
     return fb
 end
 
+-- Pure binary-verified Gummy Lair Statue top entry position (unit-testable!):
+-- Live Workspace.Toys["Gummy Bee Claimer"] has Platform at Y=69.6 (ground!) and GummyModel at Y=84.6 (Size.Y=9.6 -> top Y=89.4).
+-- Player MUST stand on top of GummyModel (Y~92.4) before eating 1 Gumdrop to enter Gummy Lair!
+function Quests.ComputeGummyStatueEntryPos(platformPos, gummyModelPos, gummyModelSizeY)
+    if typeof(gummyModelPos) == "Vector3" then
+        local halfY = (tonumber(gummyModelSizeY) or 9.6) * 0.5
+        return gummyModelPos + Vector3.new(0, halfY + 3.0, 0)
+    end
+    if typeof(platformPos) == "Vector3" then
+        return platformPos + Vector3.new(0, 19.0, 0)
+    end
+    return nil
+end
+
 -- Pure Pro Gummy Lair Glue Dispenser eligibility check (unit-testable!):
 -- Pro BSS Trick: players do NOT need Gummy Mask to enter Gummy Lair & claim +3..+5 daily free Glue!
--- Requires: 20+ bees, Goo Badge >= 2 (Hotshot), bagPct <= 0.05 (0 pollen loss on exit), AND (Gummy Mask owned OR >=1 Gumdrop)!
-function Quests.CanEnterGummyLairForGlue(bees, st, hasGummyMask, gumdrops, bagPct)
+-- Requires: 20+ bees, Goo Badge >= 2 (Hotshot), bagPct <= 0.05 (or <= 0.25 with spare Whirligig -> 0% pollen loss!), AND (Gummy Mask OR >=1 Gumdrop)!
+function Quests.CanEnterGummyLairForGlue(bees, st, hasGummyMask, gumdrops, bagPct, spareWhirligig)
     local b = tonumber(bees) or 0
     if b < 20 then return false, "bee_gate" end
     local badges = type(st) == "table" and type(st.Badges) == "table" and st.Badges or nil
     local gooTier = (badges and tonumber(badges.Goo)) or 0
     if gooTier < 2 then return false, "need_goo_hotshot_badge" end
-    if (tonumber(bagPct) or 0) > 0.05 then return false, "bag_not_empty" end
+    local maxBag = (spareWhirligig == true) and 0.25 or 0.05
+    if (tonumber(bagPct) or 0) > maxBag then return false, "bag_not_empty" end
     if hasGummyMask ~= true and (tonumber(gumdrops) or 0) < 1 then
         return false, "need_gumdrop"
     end
@@ -9583,7 +9620,8 @@ end
 function Quests.IsToyEligible(toyName, bees, st)
     if toyName == "Glue Dispenser" then
         local bagP = (BSS.Farm and type(BSS.Farm.GetBagPct) == "function") and BSS.Farm.GetBagPct() or 0
-        return Quests.CanEnterGummyLairForGlue(bees, st or Cache.GetStats(false), Cache.HasItem("Accessory", "Gummy Mask"), Cache.GetEggCount("Gumdrops"), bagP)
+        local spareW = Cache.GetEggCount("Whirligig") > (tonumber(Config.WhirligigMinReserve) or 3)
+        return Quests.CanEnterGummyLairForGlue(bees, st or Cache.GetStats(false), Cache.HasItem("Accessory", "Gummy Mask"), Cache.GetEggCount("Gumdrops"), bagP, spareW)
     end
     local reqList = GetToyRequirements(toyName)
     if not reqList then return true, "no_reqs" end
@@ -9672,17 +9710,22 @@ function Quests.TickToys(preemptPriority)
         end
     end
 
-    -- Priority 0b: Pro Daily Free Glue Dispenser via 20-Bee Gummy Bee Statue (1 Gumdrop -> Gummy Lair Y=25250 -> +3..+5 Free Glue/22h, NO Gummy Mask needed!)
+    -- Priority 0b: Pro Daily Free Glue Dispenser via 20-Bee Gummy Bee Statue top (1 Gumdrop -> Gummy Lair Y=25250 -> +3..+5 Free Glue/22h, NO Gummy Mask needed!)
     if Config.AutoDispensers ~= false and bees >= 20 and now >= (Quests.ToyRetryAt["Glue Dispenser"] or 0) and Quests.IsToyReady("Glue Dispenser", 79200, false) then
         local bagP = (BSS.Farm and type(BSS.Farm.GetBagPct) == "function") and BSS.Farm.GetBagPct() or 0
-        local okGlueElig = Quests.CanEnterGummyLairForGlue(bees, stCur, Cache.HasItem("Accessory", "Gummy Mask"), Cache.GetEggCount("Gumdrops"), bagP)
+        local spareW = Cache.GetEggCount("Whirligig") > (tonumber(Config.WhirligigMinReserve) or 3)
+        local okGlueElig = Quests.CanEnterGummyLairForGlue(bees, stCur, Cache.HasItem("Accessory", "Gummy Mask"), Cache.GetEggCount("Gumdrops"), bagP, spareW)
         local gStatue = Cache.Toys["Gummy Bee Claimer"]
         local gDisp = Cache.Toys["Glue Dispenser"]
         if okGlueElig and gStatue and gStatue.pos and gDisp and gDisp.pos and Nav.CanAccessPoint(gStatue.pos, bees) then
+            local gmPart = gStatue.model and gStatue.model:FindFirstChild("GummyModel") or nil
+            local gmPos = (gmPart and gmPart:IsA("BasePart")) and gmPart.Position or nil
+            local gmSizeY = (gmPart and gmPart:IsA("BasePart")) and gmPart.Size.Y or nil
+            local entryPos = Quests.ComputeGummyStatueEntryPos(gStatue.pos, gmPos, gmSizeY) or (gStatue.pos + Vector3.new(0, 19, 0))
             local _, _, hrpG = Nav.GetCharParts()
             local inLair = hrpG and hrpG.Position.Y > 10000
             if not inLair then
-                if Nav.TravelTo(gStatue.pos + Vector3.new(0, 4, 0), 16, preemptPriority) then
+                if Nav.TravelTo(entryPos, 16, preemptPriority) then
                     twait(0.25)
                     Net.Call1("PlayerActivesCommand", { Name = "Gumdrops" }, 1.0)
                     local waitUntil = clock() + 4.0
@@ -10875,7 +10918,8 @@ function Quests.ComputeNextCraftOrder(getEggFn, reserves, missingCrafted, questC
                         local have = tonumber(getEggFn(m.mat)) or 0
                         local deficit = (tonumber(m.need) or 0) - have
                         if deficit >= 1 then
-                            local gearRjFloor = (b < 35) and 5 or 8
+                            -- Match Priority 2 RJ floor (1 RJ at 25..34 bees!) so 11..14 RJ crafts needed Blue Extract/Oil/Enzymes for DOUBLE value (Quest+Gear)!
+                            local gearRjFloor = (b < 25) and 5 or ((b < 35) and 1 or 8)
                             local batchG = ComputeMaxCraftBatch(m.mat, getEggFn, reserves, false, 0, gearRjFloor, mmin(qAmt, deficit))
                             if batchG >= 1 then
                                 return m.mat, batchG, "Quest+Gear"
@@ -10884,7 +10928,7 @@ function Quests.ComputeNextCraftOrder(getEggFn, reserves, missingCrafted, questC
                     end
                 end
             end
-            local batchGum = ComputeMaxCraftBatch("Gumdrops", getEggFn, reserves, true, 0, 0, qAmt)
+            local batchGum = ComputeMaxCraftBatch("Gumdrops", getEggFn, reserves, true, 0, 0, mmin(10, qAmt))
             if batchGum >= 1 then
                 return "Gumdrops", batchGum, "Quest(ZeroRJ)"
             end
