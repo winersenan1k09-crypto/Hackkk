@@ -2438,7 +2438,12 @@ function Nav.WalkTo(targetPos, maxSec, arriveDist, preemptPriority, clampField, 
                 if clampField ~= nil and BSS.Farm and type(BSS.Farm.PulseFieldClick) == "function" then
                     BSS.Farm.PulseFieldClick()
                 end
+                local y0 = clock()
                 twait(0.04)
+                local yDt = clock() - y0
+                if yDt > 0.005 and yDt < 2.0 then
+                    Nav.LastFrameDt = (Nav.LastFrameDt > 0) and (Nav.LastFrameDt * 0.5 + yDt * 0.5) or yDt
+                end
             end
             return "arrived"
         end
@@ -9104,10 +9109,25 @@ function Quests.SelectNextPlanterPlacement(ownedPlanters, activeFields, nectarSe
         for i = 1, #BLUE_NECTAR_ORDER do
             local nName = BLUE_NECTAR_ORDER[i]
             local sec = tonumber(nectarSecs[nName]) or 0
+            -- Multi-Nectar Slot Diversity: if an active planter is ALREADY growing nName (e.g. Plastic in Pine Tree = Comforting),
+            -- credit +4h (+14400s) so slots #2/#3 grow Motivating (+1.5x Blue + BAR) & Satisfying (+1.5x Honey At Hive) simultaneously!
+            local alreadyGrowing = false
+            if type(activeFields) == "table" and NECTAR_FIELDS[nName] then
+                local nfList = NECTAR_FIELDS[nName]
+                for nfi = 1, #nfList do
+                    if activeFields[nfList[nfi]] then
+                        alreadyGrowing = true
+                        break
+                    end
+                end
+            end
             -- Phase-aware Comforting priority bias (-7200s early -> -10800s in P4/P5 Blue Pivot!)
             local phaseProfN = (BSS.Farm and type(BSS.Farm.GetPhaseProfile) == "function") and BSS.Farm.GetPhaseProfile(BSS.Stats.Phase) or nil
             local cBias = (phaseProfN and phaseProfN.comfortingBiasSec) or 7200
             local eff = nName == "Comforting" and (sec - cBias) or sec
+            if alreadyGrowing then
+                eff = eff + 14400
+            end
             -- P3_PreSSA45 Coconut Canister Vial Ramp: boost Refreshing Nectar until 2 Refreshing Vials are condensed!
             if nName == "Refreshing" and bees >= 35 and not Cache.HasItem("Accessory", "Coconut Canister") and Cache.GetEggCount("RefreshingVial") < 2 then
                 eff = eff - 9000
