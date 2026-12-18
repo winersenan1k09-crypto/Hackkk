@@ -2206,6 +2206,52 @@ function Nav.WatchVoidAndHealth()
 end
 
 -- Mode 1: Humanoid:MoveTo with Stuck Watchdog + 60ms Bag-Full, Mob-Threat & Zero-Overshoot Token Pickup interrupts
+-- Pure low-FPS WalkTo anti-overshoot segment-pass detector (unit-testable!):
+-- At 2-6 FPS a 42-stud/s character moves 7-21 studs per frame; if segment prevPos->curPos passed through dest XZ within effReach,
+-- the server already collected the token -> return true immediately instead of turning around and oscillating!
+function Nav.PassedThroughTargetXZ(prevPos, curPos, destPos, effReach)
+    local vx = curPos.X - prevPos.X
+    local vz = curPos.Z - prevPos.Z
+    local lenSq = vx * vx + vz * vz
+    local r = tonumber(effReach) or 5.5
+    if lenSq < 0.01 then
+        local dx = destPos.X - curPos.X
+        local dz = destPos.Z - curPos.Z
+        return (dx * dx + dz * dz) <= (r * r)
+    end
+    local t = ((destPos.X - prevPos.X) * vx + (destPos.Z - prevPos.Z) * vz) / lenSq
+    if t < 0 then t = 0 elseif t > 1 then t = 1 end
+    local cx = prevPos.X + t * vx
+    local cz = prevPos.Z + t * vz
+    local dx = destPos.X - cx
+    local dz = destPos.Z - cz
+    return (dx * dx + dz * dz) <= (r * r)
+end
+
+-- Pure low-FPS-safe GlideSegment step calculator (unit-testable!):
+-- Allows dt up to 0.28s (capped at <=34 studs/frame for anti-cheat safety) so 2-6 FPS headless phones fly at 64-115 studs/s
+-- instead of crawling at 13.8 studs/s and timing out mid-air!
+function Nav.ComputeGlideStep(speed, dtRaw)
+    local spd = tonumber(speed) or 115
+    local dt = mmin(0.28, mmax(0.005, tonumber(dtRaw) or 0.016))
+    return mmin(34.0, spd * dt), dt
+end
+
+-- Pure anti-staircase TravelTo cruise altitude calculator (unit-testable!):
+-- Never adds +clearY on top of an already-airborne curY (prevents 86 -> 104 -> 122 mid-air staircasing on interrupted flights!).
+function Nav.ComputeTravelCruiseY(curY, targetY, dist, targetX, targetZ, clearY)
+    local cY = tonumber(clearY) or 18
+    local destClear = targetY + cY
+    local topY = (curY > destClear) and curY or mmax(curY + cY, destClear)
+    if dist > 110 and targetY >= 0 and curY >= 0 then
+        local isCave = (targetY < 15 and targetX > 140 and targetZ > 200)
+        if not isCave and topY < 86 then
+            topY = 86
+        end
+    end
+    return topY
+end
+
 function Nav.WalkTo(targetPos, maxSec, arriveDist, preemptPriority, clampField, ignoreThreat, targetInst)
     if typeof(targetPos) ~= "Vector3" then return "invalid" end
     local dest = clampField and Nav.ClampToField(targetPos, clampField, 2) or targetPos
@@ -2226,7 +2272,9 @@ function Nav.WalkTo(targetPos, maxSec, arriveDist, preemptPriority, clampField, 
     hum:MoveTo(dest)
 
     local lastCheckPos = hrp.Position
-    local lastCheckAt = clock()
+    local prevStepPos = hrp.Position
+    local lastStepAt = clock()
+    local lastCheckAt = lastStepAt
     local stuckSince = 0
     local nextMoveAt = lastCheckAt + 0.24
 
@@ -2266,13 +2314,17 @@ function Nav.WalkTo(targetPos, maxSec, arriveDist, preemptPriority, clampField, 
         end
 
         local cur = r2.Position
+        local frameDt = now - lastStepAt
+        lastStepAt = now
+        local effReach = (frameDt >= 0.14) and mmax(reach, 5.8) or reach
         local dx = dest.X - cur.X
         local dz = dest.Z - cur.Z
         local dy = dest.Y - cur.Y
         local horizSq = dx * dx + dz * dz
-        if horizSq <= (reach * reach) and mabs(dy) <= 12 then
+        if mabs(dy) <= 12 and (horizSq <= (effReach * effReach) or Nav.PassedThroughTargetXZ(prevStepPos, cur, dest, effReach + 1.4)) then
             return "arrived"
         end
+        prevStepPos = cur
 
         if now >= nextMoveAt then
             Nav.EnsureUpright()
@@ -2337,7 +2389,8 @@ local function GlideSegment(hrp, hum, targetPos, speed, maxSec, preemptPriority)
             return "dead"
         end
 
-        local dt = mmin(0.06, mmax(0.005, now - lastTick))
+        local dtRaw = now - lastTick
+        local step = Nav.ComputeGlideStep(speed, dtRaw)
         lastTick = now
 
         local cur = hrp.Position
@@ -2352,9 +2405,10 @@ local function GlideSegment(hrp, hum, targetPos, speed, maxSec, preemptPriority)
             return "arrived"
         end
 
-        -- Anti-rubberband watchdog: if no progress for 2.0s, throttle speed & abort cleanly
-        if (now - progressAt) >= 2.0 then
-            if (lastDist - dist) < 4.0 then
+        -- Anti-rubberband watchdog: only penalize true stall/snapback (NEVER false-penalize steady low-FPS progress!)
+        local stallWin = mmax(2.4, mmin(5.0, dtRaw * 4.0))
+        if (now - progressAt) >= stallWin then
+            if (lastDist - dist) < 1.5 then
                 Nav.TotalStucks = Nav.TotalStucks + 1
                 Nav.AdaptiveSpeedScale = mmax(0.55, Nav.AdaptiveSpeedScale * 0.78)
                 Nav.AdaptiveRecoverAt = now + 60
@@ -2364,7 +2418,6 @@ local function GlideSegment(hrp, hum, targetPos, speed, maxSec, preemptPriority)
             progressAt = now
         end
 
-        local step = speed * dt
         local nextPos = step >= dist and targetPos or (cur + (delta / dist) * step)
         hrp.CFrame = CFrame.new(nextPos)
         WaitFrameStep()
@@ -2403,15 +2456,8 @@ function Nav.TravelTo(targetPos, maxSec, preemptPriority)
 
     local speed = Nav.GetEffectiveSpeed()
     local clearY = tonumber(Config.NavClearanceY) or 18
-    local topY = mmax(hrp.Position.Y, targetPos.Y) + clearY
-    -- Smart ridge clearance: lift to Y>=86 only for longer/ridge-crossing overground hops
-    if dist > 110 and targetPos.Y >= 0 and hrp.Position.Y >= 0 then
-        local isCave = (targetPos.Y < 15 and targetPos.X > 140 and targetPos.Z > 200)
-        if not isCave and topY < 86 then
-            topY = 86
-        end
-    end
-    local budget = tonumber(maxSec) or mmax(8, (dist / speed) * 2.4 + 6)
+    local topY = Nav.ComputeTravelCruiseY(hrp.Position.Y, targetPos.Y, dist, targetPos.X, targetPos.Z, clearY)
+    local budget = mmax(tonumber(maxSec) or 0, (dist / 45) + 12)
     local startAt = clock()
 
     -- Keep Anchored=true continuously across lift -> cruise -> land so gravity never pulls character down mid-flight
