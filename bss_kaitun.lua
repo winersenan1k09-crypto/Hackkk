@@ -5454,9 +5454,13 @@ function Mobs.IsSproutFeasible(fieldName, remPollen, bagCap, bees, focusSpeedrun
         end
     end
     if b >= 35 then return true end
-    if focusSpeedrun ~= false and RED_SPROUT_FIELDS[fieldName] and not isMoon then
-        if remPollen > 350000 then
-            return false, "offcolor_too_huge"
+    if focusSpeedrun ~= false and not BLUE_SPROUT_FIELDS[fieldName] and not isMoon and pRank < 5 then
+        if RED_SPROUT_FIELDS[fieldName] then
+            if remPollen > 350000 then
+                return false, "offcolor_too_huge"
+            end
+        elseif remPollen > 500000 then
+            return false, "white_sprout_too_huge"
         end
     end
     local maxAny = (pRank >= 5 or isMoon) and mmax(5000000, cap * 8.0) or mmax(3500000, cap * 6.0)
@@ -5637,6 +5641,15 @@ function Mobs.RunPuffshroom(preemptPriority)
     Mobs.VisitedPuffFields[fn] = true
     local ok = Nav.TravelToField(fn, preemptPriority)
     if not ok then return false end
+    -- Pre-Sprinkler threat check: lift straight UP if Werewolf/Mantis/Scorpion is waiting in Pumpkin/Cactus/Rose before deploying sprinklers!
+    local _, humPreP, hrpPreP = Nav.GetCharParts()
+    if Config.AutoDodgeFieldMobs and humPreP and hrpPreP and Farm.FindNearbyThreatInField and Farm.DoInFieldThreatDodge then
+        local tpPreP, tnPreP = Farm.FindNearbyThreatInField(hrpPreP.Position, fn)
+        if tpPreP then
+            local dPreP = Farm.DoInFieldThreatDodge(humPreP, hrpPreP, tpPreP, fn, preemptPriority, tnPreP)
+            if dPreP == "bag_full" then return false end
+        end
+    end
     local deadline = clock() + 35
     local puffStep = 1
     Farm.EnsureSprinklers(fn, preemptPriority)
@@ -12739,12 +12752,10 @@ function Hive.TickSmartFeeder(preemptPriority)
     return false
 end
 
--- 7. Promo Code Redeemer (Checks live st.Codes + BSS Group + cross-reload dedup -> ZERO "already redeemed" red spam!)
+-- 7. Promo Code Redeemer (Checks live st.Codes + BSS Group + cross-reload dedup -> ZERO "already redeemed" / expired red spam!)
 local PROMO_CODES = {
     { code = "38217",          groupOnly = false },
     { code = "Bopmaster",      groupOnly = false },
-    { code = "Buzz",           groupOnly = false },
-    { code = "Cog",            groupOnly = false },
     { code = "Connoisseur",    groupOnly = false },
     { code = "Crawlers",       groupOnly = false },
     { code = "Nectar",         groupOnly = false },
