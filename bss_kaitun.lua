@@ -14062,8 +14062,14 @@ function Hive.ShouldBuyQuestTreatsNow(wantAmt, bees, honey, nextGearHoney)
     local b = tonumber(bees) or 0
     local h = tonumber(honey) or 0
     local ng = tonumber(nextGearHoney) or 1e18
-    if b >= 25 and w <= 150 and ng >= 100000000 and h >= 4000000 and (w * 10000) <= (h * 0.25) then
-        return true
+    if b >= 25 and ng >= 100000000 and h >= 4000000 then
+        if w <= 150 and (w * 10000) <= (h * 0.25) then
+            return true
+        end
+        -- Mother Bear Eight To Eight / Family Final Star-Treat sprint: allow up to 800 Treats (<=30% Honey @ >=15M) when nextGear >= 100M!
+        if w <= 800 and h >= 15000000 and (w * 10000) <= (h * 0.30) then
+            return true
+        end
     end
     if b < 25 or h < 25000000 then return false end
     return ng > h * 2.0
@@ -14098,7 +14104,7 @@ function Hive.ComputeAffordableTreatBatch(maxWant, honey, singleTreatCost, batch
         return 0
     end
     local budget = mmax(600, h * 0.22)
-    local maxBatch = (h >= 4000000) and 100 or 10
+    local maxBatch = (h >= 15000000) and 300 or ((h >= 4000000) and 100 or 10)
     local buyAmt = mmin(maxBatch, mmax(1, mfloor(tonumber(maxWant) or 1)))
     while buyAmt >= 1 do
         local costB = batchCostFn(buyAmt)
