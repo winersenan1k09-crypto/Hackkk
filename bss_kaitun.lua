@@ -7499,7 +7499,39 @@ function Mobs.IsHighValueMapPickup(texInfo)
     return HIGH_VALUE_MAP_PICKUPS[name] == true
 end
 
--- 8. Permanent Map Pickups (Bee-Gate & Monster-Cave filtered, one-shot dedup!) + HiddenStickers
+-- Pure DuckkyOpti-safe Permanent Map Pickup Classifier (unit-testable!):
+-- When headless texture stripping sets static FrontDecal.Texture == "", still recognizes the 30-Bee Free Diamond Egg
+-- under Onett's Lid (41.7, 151.1, -531.9) and safe overworld permanent pickups while excluding OOB/secret rooms!
+function Mobs.ShouldCollectPermanentPickup(pos, texInfo, rawTex, focusSpeedrun, bees)
+    if typeof(pos) ~= "Vector3" then return false, "", 0 end
+    local b = tonumber(bees) or 0
+    local is30DiamondLandmark = (pos.Z < -450 and pos.Z > -560 and pos.Y >= 120 and pos.Y <= 220 and pos.X > -40 and pos.X < 120)
+    if is30DiamondLandmark then
+        if b >= 30 then
+            return true, "30ZoneDiamondEgg", 3
+        end
+        return false, "bee_gate_30", 0
+    end
+    local hasTex = type(rawTex) == "string" and rawTex ~= ""
+    if focusSpeedrun == false then
+        return true, (type(texInfo) == "table" and tostring(texInfo.name or "MapPickup")) or "MapPickup", 2
+    end
+    if hasTex then
+        if Mobs.IsHighValueMapPickup(texInfo) then
+            local nm = tostring(texInfo.name)
+            local pri = (nm == "Diamond" or nm == "Mythic" or nm == "Star" or nm == "StarJelly" or nm == "Gold") and 3 or 2
+            return true, nm, pri
+        end
+        return false, "low_value", 0
+    end
+    -- Texture stripped to "" by headless optimizer: allow safe in-bounds overworld permanent pickups only (excludes OOB X>=480 / Gummy Lair / Hive Hub)!
+    if pos.Y > 5 and pos.Y < 350 and mabs(pos.X) < 480 and pos.Z > -560 and pos.Z < 560 then
+        return true, "StrippedMapPickup", 1
+    end
+    return false, "oob_stripped", 0
+end
+
+-- 8. Permanent Map Pickups (Bee-Gate, DuckkyOpti-decal-safe & Monster-Cave filtered, arrival-verified dedup!) + HiddenStickers
 function Mobs.TickPickupsAndStickers(preemptPriority)
     local now = clock()
     local ws = Svc.Workspace
@@ -7522,7 +7554,7 @@ function Mobs.TickPickupsAndStickers(preemptPriority)
         end
     end
 
-    -- Permanent Map Pickups: in FocusBlueSpeedrun grabs ONLY high-value tokens (30-Bee free Diamond Egg, StarJelly, Glitter, Glue, Extracts, Tickets, Stingers)!
+    -- Permanent Map Pickups: grabs 30-Bee Free Diamond Egg, StarJelly, Glitter, Glue, Extracts, Tickets (even when DuckkyOpti stripped static decals!)
     local srPick = Config.FocusBlueSpeedrun ~= false
     if Config.AutoCollectMapPickups and (now - Mobs.LastPickupScanAt) >= 240 and Mobs.CanEngageCombat(1) then
         Mobs.LastPickupScanAt = now
@@ -7531,43 +7563,46 @@ function Mobs.TickPickupsAndStickers(preemptPriority)
         local colF = ws:FindFirstChild("Collectibles")
         if colF then
             local kids = colF:GetChildren()
-            local grabbed = 0
+            local cands = {}
             for i = 1, #kids do
-                if grabbed >= 2 or not BSS.IsRunning() then break end
-                if RetreatToHiveIfLowHP(nil) then break end
                 local p = kids[i]
                 -- Permanent map pickups live outside fields and stay opaque (Transparency < 0.25)
                 if p:IsA("BasePart") and p.Transparency < 0.25 then
                     local pos = p.Position
                     if Nav.FindFieldAtPosition(pos) == nil and Nav.CanAccessPoint(pos, bees) then
-                        local worthIt = not srPick
-                        local tokLabel = "MapPickup"
-                        if srPick then
-                            local dec = p:FindFirstChild("FrontDecal") or p:FindFirstChildOfClass("Decal")
-                            local info = (dec and dec:IsA("Decal")) and Cache.ResolveTextureInfo(dec.Texture) or nil
-                            if Mobs.IsHighValueMapPickup(info) then
-                                worthIt = true
-                                tokLabel = tostring(info.name)
-                            end
-                        end
+                        local dec = p:FindFirstChild("FrontDecal") or p:FindFirstChildOfClass("Decal")
+                        local rawTex = (dec and dec:IsA("Decal")) and tostring(dec.Texture or "") or ""
+                        local info = rawTex ~= "" and Cache.ResolveTextureInfo(rawTex) or nil
+                        local worthIt, tokLabel, pri = Mobs.ShouldCollectPermanentPickup(pos, info, rawTex, srPick, bees)
                         if worthIt then
                             local safe, qKey = Mobs.IsSafeMapPickupPos(pos)
                             if safe and qKey then
-                                Mobs.TriedPickupKeys[qKey] = true
-                                local ok = Nav.TravelTo(pos + Vector3.new(0, 2, 0), 14, preemptPriority)
-                                if ok then
-                                    grabbed = grabbed + 1
-                                    BSS.Stats.TokensCollected = BSS.Stats.TokensCollected + 1
-                                    if srPick then
-                                        BSS.Log("INFO", "Collected high-value map pickup: " .. tokLabel)
-                                    end
-                                    twait(0.25)
-                                end
-                                if RetreatToHiveIfLowHP(nil) then break end
+                                cands[#cands + 1] = { pos = pos, qKey = qKey, label = tokLabel, pri = pri }
                             end
                         end
                     end
                 end
+            end
+            if #cands > 1 then
+                table.sort(cands, function(a, b) return a.pri > b.pri end)
+            end
+            local grabbed = 0
+            for i = 1, #cands do
+                local maxGrab = (cands[i].pri <= 1) and 1 or 2
+                if grabbed >= maxGrab or not BSS.IsRunning() then break end
+                if RetreatToHiveIfLowHP(nil) then break end
+                local c = cands[i]
+                local ok = Nav.TravelTo(c.pos + Vector3.new(0, 2, 0), 14, preemptPriority)
+                if ok then
+                    Mobs.TriedPickupKeys[c.qKey] = true
+                    grabbed = grabbed + 1
+                    BSS.Stats.TokensCollected = BSS.Stats.TokensCollected + 1
+                    if srPick then
+                        BSS.Log("INFO", "Collected high-value map pickup: " .. c.label)
+                    end
+                    twait(0.25)
+                end
+                if RetreatToHiveIfLowHP(nil) then break end
             end
             return grabbed > 0
         end
