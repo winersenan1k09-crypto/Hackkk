@@ -5650,13 +5650,32 @@ function Mobs.FindActiveSprout()
     return bestField, bestPri, bestRem, bestMoon
 end
 
+-- Pure Sprout in-field arrival clock (unit-testable!):
+-- Travel/glide time across the map NEVER counts as "stalled in field"; latches arrivedAt/arrivedRem strictly once inside field!
+function Mobs.AdvanceSproutClock(arrivedAt, arrivedRem, inField, curRem, nowClock)
+    local now = tonumber(nowClock) or clock()
+    local rem = tonumber(curRem)
+    if not inField then
+        return arrivedAt, arrivedRem, 0
+    end
+    if arrivedAt == nil then
+        if rem ~= nil and rem > 0 then
+            return now, rem, 0
+        end
+        return nil, arrivedRem, 0
+    end
+    local baseRem = (type(arrivedRem) == "number" and arrivedRem > 0) and arrivedRem or rem
+    return arrivedAt, baseRem, mmax(0, now - arrivedAt)
+end
+
 -- Pure 15s Early Stalled-Sprout Bailout Evaluator (unit-testable!):
--- Bails out at 15s (saving 30s vs 45s timeout!) whenever a Sprout has 0 progress OR measured ETA > maxEtaSec (default 240s).
+-- Bails out at 15s of IN-FIELD farming (25s grace for <=60K nearly-popped Sprouts!) whenever progress is 0 OR ETA > maxEtaSec (default 240s).
 function Mobs.ShouldAbortSproutEarly(elapsedSec, startRem, curRem, maxEtaSec)
     local el = tonumber(elapsedSec) or 0
     local sR = tonumber(startRem) or 0
     local cR = tonumber(curRem) or 0
-    if el < 15 or sR <= 0 or cR <= 0 then return false end
+    local minEl = (cR > 0 and cR <= 60000) and 25 or 15
+    if el < minEl or sR <= 0 or cR <= 0 then return false end
     local delta = sR - cR
     if delta <= 0 then return true end
     local eta = (cR / delta) * el
@@ -5679,7 +5698,9 @@ function Mobs.RunSprout(preemptPriority)
     if not fn then return false end
     Mobs.LastEventName = "Sprout(" .. fn .. ")"
     local startedAt = clock()
-    local deadline = startedAt + 45
+    local deadline = startedAt + 60
+    local arrivedAt = nil
+    local arrivedRem = nil
     local arrivedChecked = false
     while BSS.IsRunning() and clock() < deadline do
         BSS.TouchHeartbeat("P2_Sprout")
@@ -5705,12 +5726,8 @@ function Mobs.RunSprout(preemptPriority)
             if c then CollectLootInRadius(c, 74, 11.5, nil) end
             return true
         end
-        -- StreamingEnabled post-arrival check: if remPollen was nil from across the map, capture real remPollen once streamed in & check feasibility!
+        -- StreamingEnabled post-arrival check + pure in-field progress clock (NEVER counts cross-map travel as stalled!)
         if type(curRem) == "number" and curRem > 0 then
-            if type(startRem) ~= "number" or startRem <= 0 then
-                startRem = curRem
-                startedAt = clock()
-            end
             if not arrivedChecked then
                 arrivedChecked = true
                 local okFeas = Mobs.IsSproutFeasible(fn, curRem, Cache.GetCapacity(), Cache.GetBeeCount(), Config.FocusBlueSpeedrun ~= false, curMoon or startMoon, curPri or startPri, false)
@@ -5721,7 +5738,15 @@ function Mobs.RunSprout(preemptPriority)
                     return false
                 end
             end
-            if Mobs.ShouldAbortSproutEarly(clock() - startedAt, startRem, curRem, 240) then
+            local _, _, hrpSpr = Nav.GetCharParts()
+            local inFieldNow = (hrpSpr ~= nil) and Nav.IsPointInField(hrpSpr.Position, fn, -4)
+            local prevArr = arrivedAt
+            local inFieldEl = 0
+            arrivedAt, arrivedRem, inFieldEl = Mobs.AdvanceSproutClock(arrivedAt, arrivedRem, inFieldNow, curRem, clock())
+            if prevArr == nil and arrivedAt ~= nil then
+                deadline = mmax(deadline, arrivedAt + 45)
+            end
+            if Mobs.ShouldAbortSproutEarly(inFieldEl, arrivedRem, curRem, 240) then
                 Farm.StopFieldAutoClick()
                 Mobs.SproutBackoffUntil[fn] = clock() + 960
                 BSS.LogThrottled("sprout_slow_" .. fn, 120, "INFO", "Sprout in " .. fn .. " slow/stalled early (rem=" .. tostring(curRem) .. ") -> 960s backoff")
@@ -5737,11 +5762,13 @@ function Mobs.RunSprout(preemptPriority)
         twait(0.05)
     end
     Farm.StopFieldAutoClick()
-    -- Live Sprout Progress Watchdog: if still alive after 45s with ETA > 4 minutes (or zero progress), back off 960s (>15m sprout lifetime) so we NEVER re-enter it!
+    -- Live Sprout Progress Watchdog: if still alive after 45s in-field with ETA > 4 minutes (or zero progress), back off 960s!
     local stillEnd, _, endRem = Mobs.FindActiveSprout()
-    if stillEnd == fn and type(startRem) == "number" and startRem > 0 and type(endRem) == "number" and endRem > 0 then
-        local elapsed = mmax(10, clock() - startedAt)
-        local delta = startRem - endRem
+    local baseStartRem = arrivedRem or startRem
+    local baseStartAt = arrivedAt or startedAt
+    if stillEnd == fn and arrivedAt ~= nil and type(baseStartRem) == "number" and baseStartRem > 0 and type(endRem) == "number" and endRem > 0 then
+        local elapsed = mmax(10, clock() - baseStartAt)
+        local delta = baseStartRem - endRem
         if delta <= 0 or ((endRem / delta) * elapsed) > 240 then
             Mobs.SproutBackoffUntil[fn] = clock() + 960
             BSS.LogThrottled("sprout_slow_" .. fn, 120, "INFO", "Sprout in " .. fn .. " slow/stalled (rem=" .. tostring(endRem) .. ") -> 960s backoff")
@@ -10179,9 +10206,14 @@ local CRAFTABLE_MATS = {
 }
 
 -- 1. Dynamic Material Reservation & Hoarding Brain (Pro-Human Lookahead!)
--- Scans next 4 upcoming GEAR_DAG + next 2 PLANTER_DAG items + strategic endgame locks so NO subsystem burns needed mats!
-function Hive.ComputeMaterialReserves(hasItemFn, getEggFn, bees, hasVicious)
+-- Scans next upcoming GEAR_DAG + next 2 UNOWNED PLANTER_DAG items (skipping currently planted planters!) + strategic endgame locks!
+function Hive.ComputeMaterialReserves(hasItemFn, getEggFn, bees, hasVicious, activePlantersByName)
     local b = tonumber(bees) or 0
+    local actPlanters = activePlantersByName
+    if actPlanters == nil and Quests and type(Quests.GetActivePlanterSnapshot) == "function" then
+        local _, byName = Quests.GetActivePlanterSnapshot()
+        actPlanters = byName
+    end
     local reserves = {
         RoyalJelly = 12,
         MagicBean = 5,
@@ -10206,7 +10238,9 @@ function Hive.ComputeMaterialReserves(hasItemFn, getEggFn, bees, hasVicious)
         reserves.StarJelly = 25
     end
     if not hasTide and b >= 35 then
-        local hasHydro = (tonumber(getEggFn("HydroponicPlanter")) or 0) > 0 or (tonumber(getEggFn("Hydroponic Planter")) or 0) > 0
+        local hasHydro = (type(actPlanters) == "table" and actPlanters["Hydroponic Planter"] == true)
+            or (tonumber(getEggFn("HydroponicPlanter")) or 0) > 0
+            or (tonumber(getEggFn("Hydroponic Planter")) or 0) > 0
         -- Pro Meta: Hydroponic Planter FIRST before Tide Popper (Hydroponic accelerates BE/Wax/Nectar 3x!)
         if not hasHydro then
             reserves.CausticWax = mmax(reserves.CausticWax or 0, 25)
@@ -10277,7 +10311,8 @@ function Hive.ComputeMaterialReserves(hasItemFn, getEggFn, bees, hasVicious)
             local p = pList[i]
             local exactKey = Cache.ResolvePlanterEggKey(p.item)
             local compactKey = string.gsub(p.item, " ", "")
-            if p.bees <= (b + 10)
+            local isPlanted = type(actPlanters) == "table" and actPlanters[p.item] == true
+            if not isPlanted and p.bees <= (b + 10)
                 and (tonumber(getEggFn(exactKey)) or 0) == 0
                 and (tonumber(getEggFn(compactKey)) or 0) == 0
                 and (tonumber(getEggFn(p.item)) or 0) == 0 then
