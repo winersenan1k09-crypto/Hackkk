@@ -7389,6 +7389,7 @@ local Quests = {
     QuestNeedsNPCPool = nil,
     QuestNeedsFlames = false,
     QuestNeedsSprouts = false,
+    QuestNeedsSproutsUrgent = false,
     QuestNeedsSparkles = false,
     QuestNeedsLeaves = false,
     QuestNeedsWildWindy = false,
@@ -7922,6 +7923,7 @@ local function ResetQuestHints()
     Quests.QuestNeedsNPCPool = nil
     Quests.QuestNeedsFlames = false
     Quests.QuestNeedsSprouts = false
+    Quests.QuestNeedsSproutsUrgent = false
     Quests.QuestNeedsSparkles = false
     Quests.QuestNeedsLeaves = false
     Quests.QuestNeedsWildWindy = false
@@ -8299,6 +8301,9 @@ local function ApplyTaskToScores(taskDef, prog, weight, scores, bees, progRow, s
             Quests.QuestNeededTokenTags[tokKey] = true
             if tokKey == "Sprout" then
                 Quests.QuestNeedsSprouts = true
+                if unfinishedCount == 1 and taskPct >= 0.70 and weight >= 1.50 then
+                    Quests.QuestNeedsSproutsUrgent = true
+                end
             elseif tokKey == "Sparkles" then
                 Quests.QuestNeedsSparkles = true
                 local spFields = { "Pine Tree Forest", "Pineapple Patch", "Blue Flower Field", "Sunflower Field", "Dandelion Field" }
@@ -8745,12 +8750,17 @@ end
 
 -- Pure Safe Surplus Magic Bean Sprout Planter Guard (unit-testable!):
 -- Plants a surplus Magic Bean ONLY when a core quest needs Sprout tokens (e.g. Science Bear "Subsidized Agriculture" / Spirit Bear),
--- no Sprout is currently active, player is inside a field with bag < 70%, AND Magic Beans are STRICTLY above gear/planter reserves!
-function Quests.ShouldPlantQuestSproutBean(questNeedsSprouts, magicBeans, beanReserve, inFarmField, hasActiveSprout, bagPct)
+-- no Sprout is currently active, player is inside a field with bag < 70%, AND Magic Beans are STRICTLY above gear/planter reserves
+-- (or >= 2 beans keeping >= 1 when an urgent single-remaining >=70% Translator/Story Sprout task has 0 direct MagicBean gear reserve!).
+function Quests.ShouldPlantQuestSproutBean(questNeedsSprouts, magicBeans, beanReserve, inFarmField, hasActiveSprout, bagPct, isUrgentFinisher)
     if questNeedsSprouts ~= true then return false end
     if hasActiveSprout == true or not inFarmField then return false end
     if (tonumber(bagPct) or 0) >= 0.70 then return false end
-    local keep = mmax(5, tonumber(beanReserve) or 5)
+    local rawRes = tonumber(beanReserve) or 0
+    if isUrgentFinisher == true and rawRes <= 0 then
+        return (tonumber(magicBeans) or 0) >= 2
+    end
+    local keep = mmax(5, rawRes > 0 and rawRes or 5)
     return (tonumber(magicBeans) or 0) > keep
 end
 
@@ -8818,18 +8828,18 @@ function Quests.ExecuteSpecialHandlers(preemptPriority)
         local curFB = hrpB and Nav.FindFieldAtPosition(hrpB.Position) or nil
         local hasSprNow = (BSS.Mobs and type(BSS.Mobs.FindActiveSprout) == "function" and BSS.Mobs.FindActiveSprout() ~= nil) or false
         local bagPctB = (BSS.Farm and type(BSS.Farm.GetBagPct) == "function") and BSS.Farm.GetBagPct() or 0
-        local beanRes = 5
+        local rawBeanRes = 5
         if BSS.Hive and type(BSS.Hive.ComputeMaterialReserves) == "function" then
             local beesB, _, _, vicLvB = Cache.CountBeesAndStats()
             local resB = BSS.Hive.ComputeMaterialReserves(Cache.HasItem, Cache.GetEggCount, beesB, vicLvB > 0)
-            beanRes = mmax(5, tonumber(resB and resB.MagicBean) or 5)
+            rawBeanRes = (type(resB) == "table" and tonumber(resB.MagicBean)) or 0
         end
-        if Quests.ShouldPlantQuestSproutBean(Quests.QuestNeedsSprouts, Cache.GetEggCount("MagicBean"), beanRes, curFB ~= nil, hasSprNow, bagPctB) then
+        if Quests.ShouldPlantQuestSproutBean(Quests.QuestNeedsSprouts, Cache.GetEggCount("MagicBean"), rawBeanRes, curFB ~= nil, hasSprNow, bagPctB, Quests.QuestNeedsSproutsUrgent) then
             Quests.LastQuestBeanAt = clock()
             local okMB = Net.Call1("PlayerActivesCommand", { Name = "Magic Bean" }, 5.0)
             if okMB then
                 Cache.MarkDirty("Eggs")
-                BSS.Log("INFO", "Quest Sprout planted surplus Magic Bean in " .. tostring(curFB) .. " (kept >= " .. tostring(beanRes) .. " reserve)")
+                BSS.Log("INFO", "Quest Sprout planted Magic Bean in " .. tostring(curFB) .. (Quests.QuestNeedsSproutsUrgent and " [Urgent Finisher]" or (" (kept >= " .. tostring(mmax(5, rawBeanRes)) .. " reserve)")))
                 return true
             end
         end
@@ -8882,6 +8892,7 @@ local TOY_TARGETS = {
     { name = "Coconut Dispenser",         gate = 35, cd = 14400, playtime = false, cfg = "AutoDispensers" },
     { name = "Glue Dispenser",            gate = 20, cd = 79200, playtime = false, cfg = "AutoDispensers" },
     { name = "Field Booster",             gate = 25, cd = 2700,  playtime = false, cfg = "AutoFieldBoosters" },
+    { name = "Sprout Summoner",           gate = 0,  cd = 57600, playtime = false, cfg = "AutoDispensers" },
 }
 
 local BEE_COLOR_MAP = {
@@ -8914,6 +8925,9 @@ local TOY_FALLBACK_REQS = {
         { Type = "Have Bees", Amount = 30 },
         { Type = "Have Items", Negate = true, Items = { { Category = "Eggs", Type = "RoboPass", Amount = 10 } } },
     },
+    ["Sprout Summoner"]            = {
+        { Type = "Discover Bees", Rarity = "Legendary", Amount = 8 },
+    },
 }
 
 local function GetBeeColor(beeName)
@@ -8930,7 +8944,15 @@ local function GetBeeColor(beeName)
     return "Colorless"
 end
 
-local function CountDiscoveredBees(discTbl, wantColor)
+local function GetBeeRarity(beeName)
+    local r = Cache.NonEvent29 and Cache.NonEvent29[beeName]
+    if r then return r end
+    if Cache.MythicBees and Cache.MythicBees[beeName] then return "Mythic" end
+    if Cache.EventBees and Cache.EventBees[beeName] then return "Event" end
+    return nil
+end
+
+local function CountDiscoveredBees(discTbl, wantColor, wantRarity)
     if type(discTbl) ~= "table" then return 0 end
     local seen = {}
     local cnt = 0
@@ -8938,7 +8960,9 @@ local function CountDiscoveredBees(discTbl, wantColor)
         local bName = type(v) == "string" and v or (type(k) == "string" and v ~= false and k or nil)
         if bName and not seen[bName] then
             seen[bName] = true
-            if wantColor == nil or GetBeeColor(bName) == wantColor then
+            local colOk = (wantColor == nil) or (GetBeeColor(bName) == wantColor)
+            local rarOk = (wantRarity == nil) or (GetBeeRarity(bName) == wantRarity)
+            if colOk and rarOk then
                 cnt = cnt + 1
             end
         end
@@ -8947,7 +8971,7 @@ local function CountDiscoveredBees(discTbl, wantColor)
 end
 
 -- Pure Toy/Dispenser Requirements Evaluator (unit-testable!):
--- Checks Join Group, Discover Bees (total or by Color), Have Bees, Have Gifted Types, Earn Badges, Have Items (with Negate)!
+-- Checks Join Group, Discover Bees (total, by Color, or by Rarity), Have Bees, Have Gifted Types, Earn Badges, Have Items (with Negate)!
 function Quests.EvaluateToyReqList(reqList, ctx)
     if type(reqList) ~= "table" then return true, "no_reqs" end
     local st = ctx.st or {}
@@ -8960,7 +8984,7 @@ function Quests.EvaluateToyReqList(reqList, ctx)
                 pass = (ctx.inGroup == true)
             elseif rType == "Discover Bees" then
                 local need = tonumber(req.Amount) or 1
-                local have = CountDiscoveredBees(st.DiscoveredBees, req.Color)
+                local have = CountDiscoveredBees(st.DiscoveredBees, req.Color, req.Rarity)
                 pass = have >= need
             elseif rType == "Have Bees" then
                 local need = tonumber(req.Amount) or 1
@@ -11132,6 +11156,11 @@ function Hive.ShouldBuyRoyalJellyFromShop(rjCost, honey, rjCount, bees, holdingF
 
     if b < 35 then
         local missMats = tonumber(missingGearMatCount) or 0
+        -- Cheap 1-RJ Blender finish bridge: if sitting at exact 10 RJ (blocked by 1-RJ floor from crafting 10-RJ Extract/Oil/Enzymes!),
+        -- buy +1 cheap RJ (<=350K, <=5% Honey) at >=5M Honey so Blender fires immediately while keeping the 1-RJ floor intact!
+        if missMats > 0 and rj == 10 and c <= 350000 and h >= 5000000 and c <= (h * 0.05) then
+            return true, 1
+        end
         -- Cheap Royal Jelly (<=350K at 25..34 bees): keep Blender topped to 12 RJ whenever >=10M Honey & not saving for immediate gear!
         if missMats > 0 and rj < 12 and c <= 350000 and h >= 10000000 and c <= (h * 0.035) then
             local batchCheap = mmin(5, mmin(12 - rj, mfloor((h * 0.08) / c)))
@@ -11203,6 +11232,11 @@ function Hive.ComputeBulkLevelTreatBuy(phase, honey, minLv, vicLv, hasGiftedPupp
     local c1 = mmax(1000, tonumber(singleTreatCost) or 10000)
 
     if phase == "P2_Mid35" then
+        -- Newborn catch-up (e.g. newly hatched Lv1..Lv4 Gold/Basic Egg bee in a Lv7+ hive): spend <=8% Honey on cheap Treats to hit Lv5 fast!
+        if mLv < 5 and h >= 3000000 then
+            local nbAmt = mmin(100, mfloor((h * 0.08) / c1))
+            if nbAmt >= 25 then return nbAmt end
+        end
         if (mLv < 8 or (vLv > 0 and vLv < 10)) and h >= 40000000 then
             local amt = mmin(100, mfloor((h * 0.04) / c1))
             return amt >= 25 and amt or 0
@@ -12873,6 +12907,28 @@ function Hive.TickAutoMutation(preemptPriority)
     return false
 end
 
+-- Pure Newborn Bee Catch-Up Selector (unit-testable!):
+-- In a Lv6+ mid/late hive (>=20 bees), returns the lowest-level newborn bee (< Lv5) so cheap catch-up Treats lift it to Lv5 first!
+function Hive.FindNewbornCatchupCell(cells)
+    if type(cells) ~= "table" or #cells < 20 then return nil end
+    local maxLv = 0
+    local nb = nil
+    local nbLv = 999
+    for i = 1, #cells do
+        local c = cells[i]
+        local lv = tonumber(c.lvl) or 1
+        if lv > maxLv then maxLv = lv end
+        if lv < 5 and lv < nbLv then
+            nbLv = lv
+            nb = c
+        end
+    end
+    if maxLv >= 6 and nb ~= nil then
+        return nb
+    end
+    return nil
+end
+
 -- Pure Pro Quest Fruit Target Selector (unit-testable!):
 -- Matches quest fruits (Strawberry/Blueberry/Pineapple/SunflowerSeed) to an UNGIFTED bee whose favorite fruit matches (2x Bond + free Gifted roll chance!)
 function Hive.PickFeederTargetForItem(cells, feedItem, questNeedLv, minViciousLv)
@@ -13147,7 +13203,8 @@ function Hive.TickSmartFeeder(preemptPriority)
         -- NEVER abort field farming for 5-25 Treats or gear-locked fruits! Feed at Hive right after Convert, or fly back ONLY if safeFeedAmt finishes the quest or >= 150!
         if safeFeedAmt >= 1 and Hive.ShouldReturnToHiveForFeed(atHive, safeFeedAmt, wantAmt) then
             local amt = safeFeedAmt
-            local c = Hive.PickFeederTargetForItem(cells, qFeed.item, qNeedLv, tonumber(Config.CoconutCrabMinViciousLv) or 12) or cells[1]
+            local newbornC = (qFeed.item == "Treat") and Hive.FindNewbornCatchupCell(cells) or nil
+            local c = newbornC or Hive.PickFeederTargetForItem(cells, qFeed.item, qNeedLv, tonumber(Config.CoconutCrabMinViciousLv) or 12) or cells[1]
             local okRet = Nav.ReturnToHive(false, preemptPriority)
             if okRet then
                 local okFed = Net.ConstructHiveCell(c.x, c.y, qFeed.item, amt, false, nil)
