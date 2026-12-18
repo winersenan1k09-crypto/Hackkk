@@ -10122,21 +10122,25 @@ function Quests.ComputeNextCraftOrder(getEggFn, reserves, missingCrafted, questC
     return nil, 0, nil
 end
 
-local function ComputeBlenderPlaytime(st)
-    local basePt = tonumber(st.Playtime)
+-- Pure live BlenderGui playtime clock (matches ReplicatedStorage.Gui.BlenderGui verbatim: PlaytimeAtLoad + delta + OfflineProgressTime/OfflineTime!)
+function Quests.ComputeBlenderPlaytime(st, osTimeNow)
+    if type(st) ~= "table" then return 0 end
+    local basePt = tonumber(st.PlaytimeAtLoad)
+        or tonumber(st.Playtime)
         or tonumber(st.PlayTime)
         or (type(st.Totals) == "table" and tonumber(st.Totals.Playtime))
         or 0
     local loadT = tonumber(st.LoadTime) or 0
-    local delta = loadT > 0 and mmax(0, Cache.GetOsTime() - loadT) or 0
-    local off = tonumber(st.OfflineProgressTime) or 0
+    local nowOs = tonumber(osTimeNow) or Cache.GetOsTime()
+    local delta = loadT > 0 and mmax(0, nowOs - loadT) or 0
+    local off = tonumber(st.OfflineProgressTime) or tonumber(st.OfflineTime) or 0
     return basePt + delta + off
 end
 
 function Quests.TickBlender(preemptPriority)
     if not Config.AutoBlender then return false end
     local now = clock()
-    if (now - Quests.LastBlenderAt) < 75 then return false end
+    if (now - Quests.LastBlenderAt) < 30 then return false end
     Quests.LastBlenderAt = now
 
     local bees, _, _, vicLv = Cache.CountBeesAndStats()
@@ -10147,12 +10151,14 @@ function Quests.TickBlender(preemptPriority)
     -- 1. Check active Blender order: collect finished craft via StopOrder ONLY when 100% elapsed!
     local bs = st.BlenderState or st.Blender
     if type(bs) == "table" and type(bs.Recipe) == "string" and (tonumber(bs.Count) or 0) > 0 then
-        local ptNow = ComputeBlenderPlaytime(st)
+        local ptNow = Quests.ComputeBlenderPlaytime(st)
         if Quests.IsBlenderOrderComplete(bs, ptNow, nil) then
             local okStop = Net.Call1("BlenderCommand", "StopOrder", 2.0)
             if okStop then
                 Cache.MarkDirty("BlenderState")
                 Cache.MarkDirty("Eggs")
+                -- Re-check in ~5s once ClientStatCache refreshes BlenderState=nil & new Eggs so Blender chains back-to-back with ~0s idle!
+                Quests.LastBlenderAt = now - 25
                 BSS.Log("INFO", "Blender collected finished order: " .. tostring(bs.Recipe) .. " x" .. tostring(bs.Count))
                 BSS.Stats.CraftPlan = "Done " .. tostring(bs.Recipe)
                 return true
@@ -11100,6 +11106,18 @@ function Hive.HasDiscoveredBee(st, beeName)
     return false
 end
 
+-- Pure Imminent Hive-Slot Shop Hold (unit-testable!):
+-- When >=68% of the Honey needed for Hive Slots #26..#35 (e.g. Slot #28 14.56M / #29 21.2M / #30 30.8M),
+-- briefly pause non-essential RJ/BulkTreat/BasicEgg shop spends so Honey finishes the slot cleanly without ping-pong!
+function Hive.ShouldHoldShopForNextSlot(honey, bees, unlocked, nextSlotCost)
+    local h = tonumber(honey) or 0
+    local b = tonumber(bees) or 0
+    local u = tonumber(unlocked) or b
+    local cost = tonumber(nextSlotCost) or 0
+    if b < u or u >= 35 or cost <= 0 then return false end
+    return h >= (cost * 0.68) and h < cost
+end
+
 -- Pro-human Phase-Aware Royal Jelly Shop Evaluator (unit-testable!):
 -- P2_Mid35 (25..34 bees): buys cheap RJ (up to 45) when >=25M Honey (or up to 15 RJ at >=20M when immediate gear Blender needs RJ!)
 -- P3_PreSSA45 (35+ bees, >=50M): buys up to 500 RJ (for SSA gifted discovery + Blender)
@@ -11438,8 +11456,9 @@ function Hive.TickShopDAG()
     local tgtBShop, tgtTShop = Hive.ComputeBlueRatioTargets(BSS.Stats.UnderfillState)
     local needBlueMythics = ((typeCountsShop.Buoyant or 0) < tgtBShop) or ((typeCountsShop.Tadpole or 0) < tgtTShop)
     local _, missingCraftShop = Hive.ComputeMaterialReserves(Cache.HasItem, Cache.GetEggCount, bees, hasViciousNow)
+    local nearSlotHold = Hive.ShouldHoldShopForNextSlot(honey, bees, unlocked, nextSlotCostT)
     local rjCost = Hive.GetEggHoneyCost("RoyalJelly", st)
-    local wantRJ, rjBatch = Hive.ShouldBuyRoyalJellyFromShop(rjCost, honey, Cache.GetEggCount("RoyalJelly"), bees, savingForGear, curPhaseShop, needBlueMythics, type(missingCraftShop) == "table" and #missingCraftShop or 0)
+    local wantRJ, rjBatch = Hive.ShouldBuyRoyalJellyFromShop(rjCost, honey, Cache.GetEggCount("RoyalJelly"), bees, savingForGear or nearSlotHold, curPhaseShop, needBlueMythics, type(missingCraftShop) == "table" and #missingCraftShop or 0)
     if wantRJ and rjBatch >= 1 then
         if Hive.CanAffordItem("Eggs", "RoyalJelly", rjCost * rjBatch, nil) then
             if Hive.TryBuyItem("Eggs", "RoyalJelly", rjBatch) then return true end
@@ -11449,7 +11468,7 @@ function Hive.TickShopDAG()
     -- 8b. Phase 3+ Gifted Basic Bee Auto-Egg Buyer (buys 1 Basic Egg when full hive & hunting Gifted Basic!)
     local hasBasicGShop = (giftedShop.Basic or 0) >= 1
     local bEggCostShop = Hive.GetBasicEggCost(st)
-    if Config.AutoBasicGiftedRoll and Hive.ShouldBuyBasicEggForGiftedRoll(curPhaseShop, bees, unlocked, hasBasicGShop, Cache.GetEggCount("Basic"), Cache.GetEggCount("RoyalJelly"), honey, savingForGear, bEggCostShop) then
+    if Config.AutoBasicGiftedRoll and Hive.ShouldBuyBasicEggForGiftedRoll(curPhaseShop, bees, unlocked, hasBasicGShop, Cache.GetEggCount("Basic"), Cache.GetEggCount("RoyalJelly"), honey, savingForGear or nearSlotHold, bEggCostShop) then
         if Hive.CanAffordItem("Eggs", "Basic", bEggCostShop, nil) then
             if Hive.TryBuyItem("Eggs", "Basic", 1) then return true end
         end
@@ -11460,7 +11479,7 @@ function Hive.TickShopDAG()
         local _, _, minLvShop, vicLvShop = Cache.CountBeesAndStats()
         local hasGiftedPuppyShop = (giftedShop.Puppy or 0) >= 1
         local t1Cost = Hive.GetTreatBatchCost(1, st)
-        local bulkTreats = Hive.ComputeBulkLevelTreatBuy(curPhaseShop, honey, minLvShop, vicLvShop, hasGiftedPuppyShop, savingForGear, t1Cost)
+        local bulkTreats = Hive.ComputeBulkLevelTreatBuy(curPhaseShop, honey, minLvShop, vicLvShop, hasGiftedPuppyShop, savingForGear or nearSlotHold, t1Cost)
         if bulkTreats >= 25 then
             local totCost = Hive.GetTreatBatchCost(bulkTreats, st)
             if Hive.CanAffordItem("Eggs", "Treat", totCost, nil) then
@@ -11749,8 +11768,15 @@ local function ScoreRollVictimCell(c, typeCounts, giftedCounts)
     elseif rar == "Epic" then sc = sc + 40
     elseif rar == "Legendary" then sc = sc + 15
     end
-    if (typeCounts[c.bee] or 0) >= 2 then sc = sc + 50 end
-    if not CORE_END_BLUE_UNIQUE[c.bee] then sc = sc + 45 end
+    local cnt = typeCounts[c.bee] or 0
+    -- Pro duplicate-first protection: ALWAYS prefer rolling an ungifted/redundant 2nd+ copy (including duplicate Looker/Commander/Bucko)
+    -- BEFORE overwriting a sole unique utility bee (e.g. sole Hasty Bee for Haste)!
+    if cnt >= 2 then
+        sc = sc + 95
+    elseif HASTE_BEES[c.bee] or FOCUS_BEES[c.bee] or c.bee == "Carpenter" or c.bee == "Music" or c.bee == "Baby" then
+        sc = sc - 30
+    end
+    if cnt >= 2 or not CORE_END_BLUE_UNIQUE[c.bee] then sc = sc + 45 end
     sc = sc + (c.y * 3)
     return sc
 end
