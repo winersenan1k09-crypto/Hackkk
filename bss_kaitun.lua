@@ -9709,7 +9709,7 @@ function Quests.TickToys(preemptPriority)
             local rec = Cache.Toys[t.name]
             if rec and rec.pos and Nav.CanAccessPoint(rec.pos, bees) then
                 -- Hard pre-travel eligibility gate: NEVER walk/fly to a dispenser/booster the player does not qualify for (or when Busy)!
-                local busyObj = rec.inst and rec.inst:FindFirstChild("Busy") or nil
+                local busyObj = rec.model and rec.model:FindFirstChild("Busy") or nil
                 local eligible = not (busyObj and busyObj.Value == true) and Quests.IsToyEligible(t.name, bees, stCur)
                 if eligible then
                     local ok = Nav.TravelTo(rec.pos + Vector3.new(0, 3, 0), 16, preemptPriority)
@@ -9747,7 +9747,34 @@ function Quests.TickToys(preemptPriority)
     return false
 end
 
--- 5. Exact Memory Match Solver (pure state machine + live runner)
+-- 5. Exact Memory Match Solver (binary-verified ReplicatedStorage.MemoryMatchGameTypes & Gui.MemoryMatch!)
+-- End-Blue Prize Priority Scorer: when multiple known pairs exist, ALWAYS claim StarJelly/Glitter/Glue/BlueExtract/Stinger/MagicBean first!
+function Quests.ScoreMemoryMatchPrize(tileType)
+    local s = tostring(tileType or "")
+    if s == "" then return 100 end
+    if string.find(s, "Diamond", 1, true) or string.find(s, "Mythic", 1, true) or string.find(s, "StarTreat", 1, true)
+        or string.find(s, "StarJelly", 1, true) or string.find(s, "Turpentine", 1, true) or string.find(s, "SuperSmoothie", 1, true)
+        or string.find(s, "SwirledWax", 1, true) or string.find(s, "CausticWax", 1, true) then
+        return 1000
+    end
+    if string.find(s, "Glitter", 1, true) or string.find(s, "Glue", 1, true) or string.find(s, "BlueExtract", 1, true)
+        or string.find(s, "Stinger", 1, true) or string.find(s, "NightBell", 1, true) or string.find(s, "CloudVial", 1, true)
+        or string.find(s, "MagicBean", 1, true) or string.find(s, "TropicalDrink", 1, true) or string.find(s, "Ticket", 1, true)
+        or string.find(s, "PurplePotion", 1, true) then
+        return 850
+    end
+    if string.find(s, "Oil", 1, true) or string.find(s, "Enzymes", 1, true) or string.find(s, "SoftWax", 1, true)
+        or string.find(s, "HardWax", 1, true) or string.find(s, "Micro", 1, true) or string.find(s, "Dice", 1, true)
+        or string.find(s, "RedExtract", 1, true) or string.find(s, "Whirligig", 1, true) then
+        return 650
+    end
+    if string.find(s, "RoyalJelly", 1, true) or string.find(s, "MoonCharm", 1, true) or string.find(s, "Gumdrops", 1, true)
+        or string.find(s, "JellyBean", 1, true) or string.find(s, "Honeysuckle", 1, true) or string.find(s, "Neonberry", 1, true) then
+        return 450
+    end
+    return 200
+end
+
 function Quests.ComputeMemoryMatchStep(known, matched, totalTiles, firstTile)
     -- If holding a first tile whose partner is already known, match immediately!
     if firstTile ~= nil and known[firstTile] ~= nil then
@@ -9759,17 +9786,27 @@ function Quests.ComputeMemoryMatchStep(known, matched, totalTiles, firstTile)
         end
     end
 
-    -- If starting a new pair and two unmatched tiles share a known item, pick the first one
+    -- If starting a new pair and multiple known pairs exist, claim the HIGHEST-VALUE End-Blue prize pair first!
     if firstTile == nil then
         local seen = {}
+        local bestTile = nil
+        local bestVal = -1
         for idx = 1, totalTiles do
             if not matched[idx] and known[idx] ~= nil then
                 local it = known[idx]
                 if seen[it] ~= nil then
-                    return seen[it]
+                    local val = Quests.ScoreMemoryMatchPrize(it)
+                    if val > bestVal then
+                        bestVal = val
+                        bestTile = seen[it]
+                    end
+                else
+                    seen[it] = idx
                 end
-                seen[it] = idx
             end
+        end
+        if bestTile ~= nil then
+            return bestTile
         end
     end
 
@@ -9789,12 +9826,41 @@ function Quests.ComputeMemoryMatchStep(known, matched, totalTiles, firstTile)
     return nil
 end
 
+-- Exact binary-verified ReplicatedStorage.MemoryMatchGameTypes dimensions & BonusChanceBadges!
 local MEMORY_GAMES = {
-    { name = "Memory Match",         gate = 10, cd = 7200,  cost = 25000,    tiles = 12, pairs = 3 },
-    { name = "Mega Memory Match",    gate = 15, cd = 14400, cost = 500000,   tiles = 16, pairs = 5 },
-    { name = "Night Memory Match",   gate = 30, cd = 28800, cost = 5000000,  tiles = 20, pairs = 5, nightOnly = true },
-    { name = "Extreme Memory Match", gate = 35, cd = 28800, cost = 25000000, tiles = 20, pairs = 5 },
+    {
+        name = "Memory Match", gate = 10, cd = 7200, cost = 25000, tiles = 16, baseChances = 3,
+        bonusBadges = { { "Clover", 2 }, { "Sunflower", 2 }, { "Pumpkin", 2 } },
+    },
+    {
+        name = "Mega Memory Match", gate = 15, cd = 14400, cost = 500000, tiles = 16, baseChances = 3,
+        bonusBadges = { { "Spider", 3 }, { "Cactus", 3 }, { "Sunflower", 3 } },
+    },
+    {
+        name = "Night Memory Match", gate = 30, cd = 28800, cost = 5000000, tiles = 16, baseChances = 3, nightOnly = true,
+        bonusBadges = { { "Pineapple", 4 }, { "Dandelion", 4 }, { "Clover", 4 } },
+    },
+    {
+        name = "Extreme Memory Match", gate = 35, cd = 28800, cost = 25000000, tiles = 20, baseChances = 5,
+        bonusBadges = { { "Spider", 5 }, { "Sunflower", 5 }, { "Pumpkin", 5 } },
+    },
 }
+Quests.MEMORY_GAMES = MEMORY_GAMES
+
+function Quests.ComputeMemoryMatchChances(mg, badgesTbl)
+    if type(mg) ~= "table" then return 3 end
+    local chances = tonumber(mg.baseChances) or 3
+    if type(badgesTbl) == "table" and type(mg.bonusBadges) == "table" then
+        for i = 1, #mg.bonusBadges do
+            local req = mg.bonusBadges[i]
+            local tier = tonumber(badgesTbl[req[1]]) or 0
+            if tier >= (tonumber(req[2]) or 1) then
+                chances = chances + 1
+            end
+        end
+    end
+    return chances
+end
 
 function Quests.IsNightTime()
     local lit = Svc.Lighting
@@ -9924,7 +9990,8 @@ function Quests.TickMemoryMatch(preemptPriority)
                     if okStart and afterTs > beforeTs then
                         local known = {}
                         local matched = {}
-                        local maxPairs = tonumber(mg.pairs) or 5
+                        local badgesTbl = (type(stAfter) == "table" and type(stAfter.Badges) == "table") and stAfter.Badges or nil
+                        local maxPairs = Quests.ComputeMemoryMatchChances(mg, badgesTbl)
                         for _ = 1, maxPairs do
                             if not BSS.IsRunning() then break end
                             BSS.TouchHeartbeat("P3_MemoryMatch")
