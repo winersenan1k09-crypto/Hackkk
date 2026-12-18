@@ -7608,6 +7608,7 @@ local Quests = {
     QuestNeedsCraft = nil,
     QuestNeedsCraftAmount = 1,
     QuestNeedsBeeLevel = 0,
+    QuestNeedsDiscoverBees = 0,
     QuestNeedsNectar = nil,
     QuestNeedsAntChallenge = false,
     QuestNeedsMemoryMatch = false,
@@ -8191,6 +8192,7 @@ local function ResetQuestHints()
     Quests.QuestNeedsCraft = nil
     Quests.QuestNeedsCraftAmount = 1
     Quests.QuestNeedsBeeLevel = 0
+    Quests.QuestNeedsDiscoverBees = 0
     Quests.QuestNeedsNectar = nil
     Quests.QuestNeedsAntChallenge = false
     Quests.QuestNeedsMemoryMatch = false
@@ -8223,7 +8225,30 @@ local function ResetQuestHints()
     table.clear(Quests.QuestMonsterPriority)
 end
 
--- Pure Phase-Aware Pro End-Blue Quest Priority Classifier (unit-testable!):
+-- Pure Generic "Defeat Monsters" Quest Circuit (unit-testable!):
+-- Populates fast-respawn 5m-20m mob circuit (Ladybug, Rhino Beetle, Mantis, Scorpion, Spider) when a quest
+-- like Science Bear #21 "Limits of Language" (/50) has Type="Defeat Monsters" with MonsterType==nil!
+local GENERIC_QUEST_MONSTERS = { "Ladybug", "Rhino Beetle", "Mantis", "Scorpion" }
+
+function Quests.RegisterGenericMonsterQuest(bees, weight, unfinishedCount)
+    local b = tonumber(bees) or 0
+    local w = tonumber(weight) or 1.0
+    local lastBonus = (unfinishedCount == 1) and 1.65 or 1.0
+    local pr = w * lastBonus * 0.90
+    for i = 1, #GENERIC_QUEST_MONSTERS do
+        local m = GENERIC_QUEST_MONSTERS[i]
+        Quests.QuestMonsterSet[m] = true
+        Quests.QuestMonsterPriority[m] = (Quests.QuestMonsterPriority[m] or 0) + pr
+        if not Quests.QuestNeedsMonsterType or (Quests.QuestMonsterPriority[m] > (Quests.QuestMonsterPriority[Quests.QuestNeedsMonsterType] or 0)) then
+            Quests.QuestNeedsMonsterType = m
+        end
+    end
+    if b >= 7 then
+        Quests.QuestMonsterSet["Spider"] = true
+        Quests.QuestMonsterPriority["Spider"] = (Quests.QuestMonsterPriority["Spider"] or 0) + pr * 0.85
+    end
+    return pr
+end
 -- Dynamically shifts NPC priorities like a human pro across P0/P1 (0->25), P2 (25->35), P3 (35->45 pre-SSA), and P4/P5 (End-Blue)!
 -- Returns (weight, suppressSideHints, skipOverlap, tierTag)
 function Quests.EvaluateQuestPriority(qName, qData, bees, focusSpeedrun, phase)
@@ -8709,20 +8734,30 @@ local function ApplyTaskToScores(taskDef, prog, weight, scores, bees, progRow, s
                 amount = remU,
             }
         end
-    elseif tType == "Defeat Monsters" and type(taskDef.MonsterType) == "string" then
-        local mType = tostring(taskDef.MonsterType)
-        if string.find(mType, "Ant", 1, true) then
-            local _, _, _, vicLvA, _, _, avgLvA = Cache.CountBeesAndStats()
-            if Quests.IsAntQuestReadyForHive(mType, bees, avgLvA, vicLvA) then
-                Quests.QuestNeedsAntChallenge = true
+    elseif tType == "Defeat Monsters" then
+        local mType = (type(taskDef.MonsterType) == "string" and taskDef.MonsterType ~= "") and tostring(taskDef.MonsterType) or nil
+        if mType then
+            if string.find(mType, "Ant", 1, true) then
+                local _, _, _, vicLvA, _, _, avgLvA = Cache.CountBeesAndStats()
+                if Quests.IsAntQuestReadyForHive(mType, bees, avgLvA, vicLvA) then
+                    Quests.QuestNeedsAntChallenge = true
+                end
+            else
+                local lastBonus = (unfinishedCount == 1) and 1.65 or 1.0
+                Quests.QuestMonsterSet[mType] = true
+                Quests.QuestMonsterPriority[mType] = (Quests.QuestMonsterPriority[mType] or 0) + (weight * lastBonus)
+                if not Quests.QuestNeedsMonsterType or (Quests.QuestMonsterPriority[mType] > (Quests.QuestMonsterPriority[Quests.QuestNeedsMonsterType] or 0)) then
+                    Quests.QuestNeedsMonsterType = mType
+                end
             end
         else
-            local lastBonus = (unfinishedCount == 1) and 1.65 or 1.0
-            Quests.QuestMonsterSet[mType] = true
-            Quests.QuestMonsterPriority[mType] = (Quests.QuestMonsterPriority[mType] or 0) + (weight * lastBonus)
-            if not Quests.QuestNeedsMonsterType or (Quests.QuestMonsterPriority[mType] > (Quests.QuestMonsterPriority[Quests.QuestNeedsMonsterType] or 0)) then
-                Quests.QuestNeedsMonsterType = mType
-            end
+            -- Generic ANY-monster task (e.g. Science Bear #21 "Limits of Language" Defeat Monsters /50!)
+            Quests.RegisterGenericMonsterQuest(bees, weight, unfinishedCount)
+        end
+    elseif tType == "Discover Bees" then
+        local reqDisc = tonumber(taskDef.Amount) or 25
+        if reqDisc > (Quests.QuestNeedsDiscoverBees or 0) then
+            Quests.QuestNeedsDiscoverBees = reqDisc
         end
     elseif string.find(tType, "Bubble", 1, true) then
         for fn, sc in pairs(scores) do
@@ -12791,6 +12826,17 @@ function Hive.PickEventBeeSlot(eventEgg, hc, unlocked, cells, typeCounts, gifted
     return nil, nil
 end
 
+-- Pure Quest Bee-Discovery RJ Guard (unit-testable!):
+-- When an active quest (e.g. Science Bear #21 "Limits of Language" Discover Bees /25) needs more discovered types,
+-- allow HiveArchitect to roll a safe redundant non-gifted duplicate filler while preserving >= min(rjFloor, 10) RJ!
+function Hive.ShouldRollForQuestDiscovery(bees, questDiscoverNeed, rjCount, rjFloor)
+    local b = tonumber(bees) or 0
+    local need = tonumber(questDiscoverNeed) or 0
+    if b < 12 or b >= 45 or need <= 0 then return false end
+    local effFloor = mmin(tonumber(rjFloor) or 10, 10)
+    return (tonumber(rjCount) or 0) > effFloor
+end
+
 -- Live HiveBrain Execution Tick (runs safely at own Hive)
 function Hive.TickHiveBrain(preemptPriority)
     if not Config.AutoHiveBrain then return false end
@@ -12912,25 +12958,31 @@ function Hive.TickHiveBrain(preemptPriority)
         end
     end
 
-    -- Step A3: Pro Hive Architect (12..34 bees):
+    -- Step A3: Pro Hive Architect (12..34 bees, or up to 44 bees when a quest needs Discover Bees):
     -- Replaces redundant ungifted duplicates of already-Gifted non-stackers, Demon Bees, 2nd+ weak Rares/Epics,
     -- and (at 18+ bees when 0 Music or 0 Carpenter) zero-synergy trash Rares using surplus RJ above reserve floor!
     local dynRes = Hive.ComputeMaterialReserves(Cache.HasItem, Cache.GetEggCount, #cells, (typeCounts.Vicious or 0) > 0)
     local covEarly = Hive.AnalyzeBuffCoverage(typeCounts, giftedCounts)
     local rjFloor = Hive.ComputeEarlyHiveArchitectFloor(#cells, covEarly, dynRes.RoyalJelly)
-    local earlyRollCd = (#cells >= 18 and (covEarly.melody == 0 or covEarly.marks == 0)) and 25 or 60
-    if #cells >= 12 and #cells < 35 and rjEarly > rjFloor and (clock() - Hive.LastEarlyRollAt) >= earlyRollCd then
+    local qDiscNeed = (BSS.Quests and tonumber(BSS.Quests.QuestNeedsDiscoverBees)) or 0
+    local wantQuestDisc = Hive.ShouldRollForQuestDiscovery(#cells, qDiscNeed, rjEarly, rjFloor)
+    local earlyRollCd = (wantQuestDisc or (#cells >= 18 and (covEarly.melody == 0 or covEarly.marks == 0))) and 25 or 60
+    local canEarlyStep = (#cells >= 12 and #cells < 35 and rjEarly > rjFloor) or wantQuestDisc
+    if canEarlyStep and (clock() - Hive.LastEarlyRollAt) >= earlyRollCd then
         -- Pro Mixed-Hive Core Pillars: 3+ Music, 3+ Carpenter, 2+ BabyLove, 2+ Haste, 3+ Focus, 4+ BlueBoost!
-        local needCoreBuff = (covEarly.melody < 3) or (covEarly.marks < 3) or (covEarly.haste < 2) or (covEarly.focus < 3) or (covEarly.blueBoost < 4) or (covEarly.babyLove < 2)
+        local needCoreBuff = wantQuestDisc or (covEarly.melody < 3) or (covEarly.marks < 3) or (covEarly.haste < 2) or (covEarly.focus < 3) or (covEarly.blueBoost < 4) or (covEarly.babyLove < 2)
         if needCoreBuff then
             local dupVictim = Hive.PickEarlyDuplicateVictim(cells, typeCounts, giftedCounts, phase, Cache.GetEggCount("Star"), Cache.GetGiftedDiscoveredCount())
+            if not dupVictim and wantQuestDisc then
+                dupVictim = Hive.PickBestRollVictim(cells, typeCounts, giftedCounts, phase, Cache.GetEggCount("Star"), Cache.GetGiftedDiscoveredCount())
+            end
             if dupVictim then
                 Hive.LastEarlyRollAt = clock()
                 local okRet = Nav.ReturnToHive(false, preemptPriority)
                 if okRet then
                     Hive.ConfigureAutoJellySafe("none")
                     Net.ConstructHiveCell(dupVictim.x, dupVictim.y, "RoyalJelly", 1, false, nil)
-                    BSS.Log("INFO", "HiveArchitect upgraded redundant " .. dupVictim.bee .. " at (" .. tostring(dupVictim.x) .. "," .. tostring(dupVictim.y) .. ") with surplus RJ")
+                    BSS.Log("INFO", "HiveArchitect upgraded redundant " .. dupVictim.bee .. " at (" .. tostring(dupVictim.x) .. "," .. tostring(dupVictim.y) .. ") with surplus RJ" .. (wantQuestDisc and " [QuestDiscover]" or ""))
                     return true
                 end
             end
