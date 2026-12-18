@@ -11020,10 +11020,13 @@ function Hive.ShouldHoldForCollector(bees, honey, basicCost, hasItemFn, hasMatsF
     if Hive.ShouldSprintBeeGate(bees, bees + 1) then return false, nil end
     local h = tonumber(honey) or 0
     local bc = tonumber(basicCost) or 1e18
+    local sr = Config.FocusBlueSpeedrun ~= false
     for i = 1, #GEAR_DAG do
         local g = GEAR_DAG[i]
+        local skipG = (g.earlySkip == true and sr)
+            or (g.speedrunSkip == true and sr and Config.SkipHoneycombBelt ~= false)
         local isKey = (g.cat == "Collector") or (g.cat == "Accessory" and HIGH_ROI_CONTAINERS[g.item] == true)
-        if isKey and bees >= g.bees and not hasItemFn(g.cat, g.item) then
+        if not skipG and isKey and bees >= g.bees and not hasItemFn(g.cat, g.item) then
             if g.honey <= bc * 1.65 and h >= g.honey * 0.48 and hasMatsFn(g.mats) then
                 return true, g.item
             end
@@ -12997,6 +13000,20 @@ function Hive.ShouldContinueFeederToLevelShortcut(actedOnQFeed, qNeedLv, atHive)
     return actedOnQFeed == true and (tonumber(qNeedLv) or 0) > 0 and atHive == true
 end
 
+-- Pure next-affordable-mat gear honey lookup (unit-testable!):
+-- Respects IsGearPrerequisiteMet (skips earlySkip Magnet/Canister & speedrunSkip Honeycomb Belt!) so TickSmartFeeder never sees 5.5K Magnet!
+function Hive.FindNextAffordableMatGearHoney(bees, hasItemFn, hasMatsFn, hasVicious)
+    local b = tonumber(bees) or 0
+    local nextGearH = 1e18
+    for gi = 1, #GEAR_DAG do
+        local g = GEAR_DAG[gi]
+        if b >= g.bees and not hasItemFn(g.cat, g.item) and Hive.IsGearPrerequisiteMet(g, hasItemFn, 0, hasVicious) and hasMatsFn(g.mats) then
+            if g.honey < nextGearH then nextGearH = g.honey end
+        end
+    end
+    return nextGearH
+end
+
 function Hive.TickSmartFeeder(preemptPriority)
     if not Config.AutoSmartFeeder then return false end
     local now = clock()
@@ -13009,7 +13026,7 @@ function Hive.TickSmartFeeder(preemptPriority)
 
     local st = Cache.GetStats(false)
     if not st or type(st.Honeycomb) ~= "table" then return false end
-    local cells, _, giftedCounts = Hive.ParseHiveCells(st.Honeycomb)
+    local cells, typeCountsF, giftedCounts = Hive.ParseHiveCells(st.Honeycomb)
     if #cells == 0 then return false end
 
     local didQFeed = false
@@ -13017,19 +13034,15 @@ function Hive.TickSmartFeeder(preemptPriority)
     if type(qFeed) == "table" and type(qFeed.item) == "string" then
         local haveF = Cache.GetEggCount(qFeed.item)
         local wantAmt = mmax(1, tonumber(qFeed.amount) or 1)
-        -- Pro Economic Guard: NEVER siphon Honey from immediate gear (Mondo Belt Bag 12.4M / Golden Rake 20M) into 10-Treat nibbles!
+        -- Pro Economic Guard: NEVER siphon Honey from immediate gear (Mondo Belt / Golden Rake / Silver Soakers), while ignoring earlySkip fillers!
         local honeyNow = Cache.GetHoney()
-        local nextGearH = 1e18
-        for gi = 1, #GEAR_DAG do
-            local g = GEAR_DAG[gi]
-            if #cells >= g.bees and not Cache.HasItem(g.cat, g.item) and HasMats(g.mats) then
-                if g.honey < nextGearH then nextGearH = g.honey end
-            end
-        end
-        local canBuyQuestTreats = Hive.ShouldBuyQuestTreatsNow(wantAmt, #cells, honeyNow, nextGearH)
-        if haveF < 1 and qFeed.item == "Treat" and canBuyQuestTreats and Config.AutoBuyQuestTreats ~= false and atHive and (now - Hive.LastTreatBuyAt) >= 90 then
+        local hasVicF = ((typeCountsF.Vicious or 0) > 0) or Cache.HasItem("Eggs", "ViciousBee")
+        local nextGearH = Hive.FindNextAffordableMatGearHoney(#cells, Cache.HasItem, HasMats, hasVicF)
+        local deficitF = mmax(0, wantAmt - haveF)
+        local canBuyQuestTreats = deficitF > 0 and Hive.ShouldBuyQuestTreatsNow(deficitF, #cells, honeyNow, nextGearH)
+        if deficitF > 0 and qFeed.item == "Treat" and canBuyQuestTreats and Config.AutoBuyQuestTreats ~= false and atHive and (now - Hive.LastTreatBuyAt) >= 90 then
             local c1 = Hive.GetTreatBatchCost(1, st)
-            local chosenAmt = Hive.ComputeAffordableTreatBatch(wantAmt, honeyNow, c1, GetTreatCostForSelf)
+            local chosenAmt = Hive.ComputeAffordableTreatBatch(deficitF, honeyNow, c1, GetTreatCostForSelf)
             if chosenAmt >= 1 then
                 Hive.LastTreatBuyAt = now
                 if Hive.TryBuyItem("Eggs", "Treat", chosenAmt) then
