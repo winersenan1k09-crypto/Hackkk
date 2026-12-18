@@ -6541,6 +6541,19 @@ function Mobs.IsCommandoReady(bees, maxLv, minLv, kills, speedrun, avgLv, viciou
     return (k < 3 and mx >= (reqLv - 1)) or (b >= 22 and effLv >= (reqLv - 1) and mx >= (reqLv + 1))
 end
 
+-- Pure Ant Challenge Blue-Boost deferral helper (unit-testable!):
+-- At 15+ bees, ONLY high-tier Blue Boosts (Pine Tree Forest / Bamboo Field > 60s) defer Ant Challenge;
+-- starter 0-bee Blue Flower Field boost NEVER delays Translator/Ant quests for 15 minutes!
+function Mobs.ShouldDeferAntForBlueBoost(bees, pineRem, bambooRem, blueFlowerRem)
+    if (tonumber(pineRem) or 0) > 60 or (tonumber(bambooRem) or 0) > 60 then
+        return true
+    end
+    if (tonumber(bees) or 0) < 15 and (tonumber(blueFlowerRem) or 0) > 60 then
+        return true
+    end
+    return false
+end
+
 -- Pure Ant Challenge Entry Safety Guard (unit-testable!):
 -- Entering Ant Challenge instantly WIPES the player's entire Pollen bag to 0 for 0 Honey!
 -- Strictly requires bagPct < 0.25 (enter right after convert!) and NEVER abandons an active 2x Blue Field Boost!
@@ -6959,22 +6972,26 @@ function Mobs.RunBossIfReady(preemptPriority, forceAntChallenge)
         local toy = Cache.Toys["Ant Challenge"]
         local busyVal = (toy and toy.model) and toy.model:FindFirstChild("Busy") or nil
         local isBusyNow = busyVal and busyVal:IsA("BoolValue") and busyVal.Value == true
-        local hasBlueBoostAnt = (Cache.GetFieldBoostRemaining("Pine Tree Forest") > 60)
-            or (Cache.GetFieldBoostRemaining("Bamboo Field") > 60)
-            or (Cache.GetFieldBoostRemaining("Blue Flower Field") > 60)
+        local hasBlueBoostAnt = Mobs.ShouldDeferAntForBlueBoost(
+            bees,
+            Cache.GetFieldBoostRemaining("Pine Tree Forest"),
+            Cache.GetFieldBoostRemaining("Bamboo Field"),
+            Cache.GetFieldBoostRemaining("Blue Flower Field")
+        )
         if toy and toy.pos and Mobs.CanEnterAntChallenge(Farm.GetBagPct(), isBusyNow, antPassesNow, bees, hasBlueBoostAnt) then
                 Mobs.LastEventName = "AntChallenge"
-                Mobs.LastAntRunAt = clock()
                 local ok = Nav.TravelTo(toy.pos + Vector3.new(0, 3, 0), 16, preemptPriority)
                 if ok then
+                    Mobs.LastAntRunAt = clock()
+                    twait(0.25)
                     local passBefore = Cache.GetEggCount("AntPass")
                     Net.Call1("ToyEvent", "Ant Challenge", 3.0)
                     local wsA = Svc.Workspace
                     local antField = wsA and wsA:FindFirstChild("FlowerZones") and wsA.FlowerZones:FindFirstChild("Ant Field")
                     local antCenter = (antField and antField:IsA("BasePart")) and (antField.Position + Vector3.new(0, 3.5, 0)) or Vector3.new(95.8, 33.2, 594.6)
-                    -- Confirm server accepted & teleported player into Ant Field (up to 3.0s grace on low-FPS phones!)
+                    -- Confirm server accepted & teleported player into Ant Field (up to 5.5s grace on 0.5-2 FPS cloud phones!)
                     local enteredAnt = false
-                    local enterDeadline = clock() + 3.0
+                    local enterDeadline = clock() + 5.5
                     while BSS.IsRunning() and clock() < enterDeadline do
                         local _, _, hrpE = Nav.GetCharParts()
                         if hrpE and (hrpE.Position - antCenter).Magnitude <= 75 then
@@ -6992,8 +7009,10 @@ function Mobs.RunBossIfReady(preemptPriority, forceAntChallenge)
                         enteredAnt = Cache.GetEggCount("AntPass") < passBefore
                     end
                     if not enteredAnt then
+                        BSS.LogThrottled("ant_enter_fail", 120, "INFO", "Ant Challenge entry not accepted -> retry later")
                         return false
                     end
+                    BSS.Log("INFO", "Entered Ant Challenge (AntPasses left: " .. tostring(mmax(0, passBefore - 1)) .. ")")
                     -- Pro Ant Challenge tip: immediately drop owned Sprinkler inside Ant Field for faster flower regen & 150+ Supreme Amulet score!
                     local stAnt = Cache.GetStats(false)
                     if stAnt and type(stAnt.EquippedSprinkler) == "string" and stAnt.EquippedSprinkler ~= "" then
@@ -7100,6 +7119,7 @@ function Mobs.RunBossIfReady(preemptPriority, forceAntChallenge)
                     Cache.MarkDirty("Quests")
                     Cache.MarkDirty("Eggs")
                     Cache.MarkDirty("Amulets")
+                    BSS.Log("INFO", "Completed Ant Challenge (" .. tostring(math.floor(clock() - antStartAt + 0.5)) .. "s)")
                     return true
                 end
             end
@@ -13027,6 +13047,13 @@ function Hive.ShouldRollForQuestDiscovery(bees, questDiscoverNeed, rjCount, rjFl
 end
 
 -- Live HiveBrain Execution Tick (runs safely at own Hive)
+-- Pure Gifted Basic Bee active-roll detector (unit-testable!):
+-- Yields Step A2 straight to Step B ROLL_BASIC_GIFTED for ANY 1..20 Basic Egg batch (matches ComputeBasicEggGiftedBatch 4..20)!
+function Hive.IsActivelyRollingGiftedBasic(autoBasicRoll, bees, hasBasicGifted, basicEggs)
+    if autoBasicRoll ~= true or hasBasicGifted == true then return false end
+    return (tonumber(bees) or 0) >= 25 and (tonumber(basicEggs) or 0) >= 1
+end
+
 function Hive.TickHiveBrain(preemptPriority)
     if not Config.AutoHiveBrain then return false end
     local now = clock()
@@ -13119,9 +13146,10 @@ function Hive.TickHiveBrain(preemptPriority)
     end
 
     -- Step A2: Ungifted Basic -> RoyalJelly upgrade across ALL slots 1..50 (1..14 bees upgrades at >=1 RJ for instant early power!)
+    -- Yield straight to Step B ROLL_BASIC_GIFTED whenever actively rolling Basic Eggs (1..20 batch!) for Gifted Basic Bee (+20% Pollen)!
     local rjEarly = Cache.GetEggCount("RoyalJelly")
     local wantQuestRJ = Quests.QuestNeedsRoyalJelly == true
-    local rollingGiftedBasic = Cache.GetEggCount("Basic") >= 20
+    local rollingGiftedBasic = Hive.IsActivelyRollingGiftedBasic(Config.AutoBasicGiftedRoll == true, #cells, (giftedCounts.Basic or 0) >= 1, Cache.GetEggCount("Basic"))
     local minBasicRJ = (#cells <= 14) and 1 or 3
     if (wantQuestRJ and rjEarly >= 1) or (#cells >= 1 and #cells <= 50 and not rollingGiftedBasic and rjEarly >= minBasicRJ) then
         local basicVictim = nil
