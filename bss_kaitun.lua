@@ -5389,19 +5389,25 @@ function Mobs.ClassifySproutColor(r, g, b)
 end
 
 -- Pure Sprout Solo-Feasibility Guard (unit-testable!):
--- Blocks unpoppable giant Red/off-color Sprouts (e.g. 10M-50M Red Sprout on a 27-bee Bubble Wand account!) from locking P2_WorldEvent for hours!
-function Mobs.IsSproutFeasible(fieldName, remPollen, bagCap, bees, focusSpeedrun, isMoon, pri)
+-- Blocks unpoppable/slow Red/off-color Sprouts (>350K on <35-bee Blue build, or >150K off-color during an active 2x Blue Field Boost!)
+-- so P2_WorldEvent NEVER hijacks 15m Blue Field Boosts or starves Planters/Pine Tree!
+function Mobs.IsSproutFeasible(fieldName, remPollen, bagCap, bees, focusSpeedrun, isMoon, pri, hasActiveBlueBoost)
     if remPollen == nil or remPollen <= 0 then return true end
     local b = tonumber(bees) or 0
     local cap = mmax(100000, tonumber(bagCap) or 250000)
+    local pRank = tonumber(pri) or 1
+    if focusSpeedrun ~= false and hasActiveBlueBoost == true and not BLUE_SPROUT_FIELDS[fieldName] and not isMoon and pRank < 5 then
+        if remPollen > 150000 then
+            return false, "protect_blue_boost"
+        end
+    end
     if b >= 35 then return true end
     if focusSpeedrun ~= false and RED_SPROUT_FIELDS[fieldName] and not isMoon then
-        local redCap = mmax(1200000, cap * 2.5)
-        if remPollen > redCap then
+        if remPollen > 350000 then
             return false, "offcolor_too_huge"
         end
     end
-    local maxAny = ((tonumber(pri) or 1) >= 5 or isMoon) and mmax(5000000, cap * 8.0) or mmax(3500000, cap * 6.0)
+    local maxAny = (pRank >= 5 or isMoon) and mmax(5000000, cap * 8.0) or mmax(3500000, cap * 6.0)
     if remPollen > maxAny then
         return false, "giant_sprout_wall"
     end
@@ -5449,6 +5455,9 @@ function Mobs.FindActiveSprout()
     local focusSr = Config.FocusBlueSpeedrun ~= false
     local bees = Cache.GetBeeCount()
     local bagCap = Cache.GetCapacity()
+    local hasBlueBoost = (Cache.GetFieldBoostRemaining("Pine Tree Forest") > 60)
+        or (Cache.GetFieldBoostRemaining("Bamboo Field") > 60)
+        or (Cache.GetFieldBoostRemaining("Blue Flower Field") > 60)
     local nowS = clock()
     for i = 1, #kids do
         local s = kids[i]
@@ -5476,7 +5485,7 @@ function Mobs.FindActiveSprout()
                     local qNeedSpr = BSS.Quests and BSS.Quests.QuestNeedsSprouts == true
                     if (not isMoon or Config.AutoMoonSprouts)
                         and Mobs.ShouldChaseSprout(fn, pri, isMoon, focusSr, bees, qNeedSpr)
-                        and Mobs.IsSproutFeasible(fn, remPol, bagCap, bees, focusSr, isMoon, pri)
+                        and Mobs.IsSproutFeasible(fn, remPol, bagCap, bees, focusSr, isMoon, pri, hasBlueBoost)
                         and pri > bestPri then
                         bestPri = pri
                         bestField = fn
@@ -5521,14 +5530,14 @@ function Mobs.RunSprout(preemptPriority)
         twait(0.10)
     end
     Farm.StopFieldAutoClick()
-    -- Live Sprout Progress Watchdog: if still alive after 45s with ETA > 4 minutes (or zero progress), back off 240s so P3_Upkeep & Pine Tree never starve!
+    -- Live Sprout Progress Watchdog: if still alive after 45s with ETA > 4 minutes (or zero progress), back off 960s (>15m sprout lifetime) so we NEVER re-enter it!
     local stillEnd, _, endRem = Mobs.FindActiveSprout()
     if stillEnd == fn and type(startRem) == "number" and startRem > 0 and type(endRem) == "number" and endRem > 0 then
         local elapsed = mmax(10, clock() - startedAt)
         local delta = startRem - endRem
         if delta <= 0 or ((endRem / delta) * elapsed) > 240 then
-            Mobs.SproutBackoffUntil[fn] = clock() + 240
-            BSS.LogThrottled("sprout_slow_" .. fn, 120, "INFO", "Sprout in " .. fn .. " slow/stalled (rem=" .. tostring(endRem) .. ") -> 240s backoff")
+            Mobs.SproutBackoffUntil[fn] = clock() + 960
+            BSS.LogThrottled("sprout_slow_" .. fn, 120, "INFO", "Sprout in " .. fn .. " slow/stalled (rem=" .. tostring(endRem) .. ") -> 960s backoff")
         end
     end
     return true
@@ -13545,6 +13554,26 @@ function Arbiter.ShouldDeferSproutForQuests(nowClock, lastQuestTalkAt, hasHigher
     return (nowClock - (tonumber(lastQuestTalkAt) or -1e9)) >= 60
 end
 
+-- Never leave Planter slots empty (0-1 active while idle planters sit in bag!) just to chase a Sprout!
+function Arbiter.ShouldDeferSproutForPlanters(activePlanters, hasIdlePlanterInBag, hasHigherEvent)
+    if hasHigherEvent then return false end
+    return (tonumber(activePlanters) or 0) < 2 and hasIdlePlanterInBag == true
+end
+
+local IDLE_PLANTER_KEYS = {
+    "HydroponicPlanter", "PesticidePlanter", "TackyPlanter", "Blue ClayPlanter",
+    "Red ClayPlanter", "CandyPlanter", "PlasticPlanter", "PaperPlanter", "TicketPlanter",
+}
+
+local function HasIdlePlanterInInventory()
+    for i = 1, #IDLE_PLANTER_KEYS do
+        if Cache.GetEggCount(IDLE_PLANTER_KEYS[i]) > 0 then
+            return true
+        end
+    end
+    return false
+end
+
 local function RunP2WorldEvents()
     local hasVic = Mobs.FindActiveVicious() ~= nil
     local hasWin = Mobs.FindActiveWindy and (Mobs.FindActiveWindy() ~= nil) or false
@@ -13562,8 +13591,10 @@ local function RunP2WorldEvents()
             end
         end
     end
-    -- Never let a long-running Sprout starve P5_Quests turn-ins for > 60s!
-    if hasSpr and Arbiter.ShouldDeferSproutForQuests(clock(), Quests.LastTalkAt, hasVic or hasWin or hasPuf or hasMondo) then
+    local hasHigherEv = hasVic or hasWin or hasPuf or hasMondo
+    -- Never let a long-running Sprout starve P5_Quests turn-ins (>60s) or empty Planter replants!
+    if hasSpr and (Arbiter.ShouldDeferSproutForQuests(clock(), Quests.LastTalkAt, hasHigherEv)
+        or (Config.AutoPlanters and Arbiter.ShouldDeferSproutForPlanters(Quests.ActivePlanterCount, HasIdlePlanterInInventory(), hasHigherEv))) then
         return false
     end
     if not (hasVic or hasWin or hasSpr or hasPuf or hasMondo) then
