@@ -117,7 +117,7 @@ local BSS_DEFAULTS = {
     AutoShopDAG = true,
     AutoReplaceBestGear = true,
     SkipSparkStaff = true,
-    SkipHoneyMask = true,
+    SkipHoneyMask = false,
     SkipHoneycombBelt = true,
     DelayCrimsonGuard = true,
     FreezeSlotsAt45BeforeSSA = true,
@@ -126,6 +126,7 @@ local BSS_DEFAULTS = {
     AutoJellyGiftedDiscovery = true,
     AutoStarEggMythicTrick = true,
     AutoEventBeeTickets = true,
+    BuyPuppyBee = false,
     AutoTicketDispenser = true,
     TicketMaxMinutesOfIncome = 15,
     AutoRollSSA = true,
@@ -136,7 +137,7 @@ local BSS_DEFAULTS = {
     AutoUnderfillOverfillTune = true,
     AutoSmartFeeder = true,
     AutoBuyQuestTreats = true,
-    RequirePuppyAndMoonForBulkLv = true,
+    RequirePuppyAndMoonForBulkLv = false,
     AutoMutations = true,
     AutoBeequips = true,
     AutoAmulets = true,
@@ -8132,7 +8133,8 @@ function Quests.ComputeGearSprintBonus(honey, bees, hasItemFn, getEggFn, speedru
     local eggFn = type(getEggFn) == "function" and getEggFn or Cache.GetEggCount
     local u = tonumber(unlocked)
     if u ~= nil and b == u and type(Cache.GetHiveSlotCost) == "function" then
-        local hasFreeHighEgg = b >= 25 and b < 35 and ((tonumber(eggFn("Gold")) or 0) > 0 or (tonumber(eggFn("Mythic")) or 0) > 0)
+        local goldKeep = (Config.SkipHoneyMask ~= true and (type(hasItemFn) ~= "function" or not hasItemFn("Accessory", "Honey Mask"))) and 5 or 0
+        local hasFreeHighEgg = b >= 25 and b < 35 and ((tonumber(eggFn("Gold")) or 0) > goldKeep or (tonumber(eggFn("Mythic")) or 0) > 0)
         if b == 29 or b == 34 or hasFreeHighEgg then
             local slotCost = Cache.GetHiveSlotCost(b + 1)
             if slotCost > 0 and h >= (slotCost * 0.78) and h < slotCost then
@@ -10349,7 +10351,8 @@ function Hive.ComputeMaterialReserves(hasItemFn, getEggFn, bees, hasVicious, act
         for mat, req in pairs(mats) do
             if type(req) == "number" and req > 0 then
                 local isRawFruit = (mat == "Blueberry" or mat == "Strawberry" or mat == "Pineapple" or mat == "SunflowerSeed")
-                if (not isRawFruit) or reserveRawFruits then
+                -- Never reserve Honey Mask's 9,999 Treats in general reserves (would block Mother Bear / Eight To Eight feeding; bought in bulk right before Honey Mask!)
+                if mat ~= "Treat" and ((not isRawFruit) or reserveRawFruits) then
                     if mat == "Stinger" and not hasVicious then
                         reserves.Stinger = mmax(reserves.Stinger or 0, 250)
                     else
@@ -10385,6 +10388,7 @@ function Hive.ComputeMaterialReserves(hasItemFn, getEggFn, bees, hasVicious, act
             local g = gList[i]
             local skipGear = (g.speedrunSkip == true and Config.FocusBlueSpeedrun ~= false and Config.SkipHoneycombBelt ~= false)
                 or (g.earlySkip == true and Config.FocusBlueSpeedrun ~= false)
+                or (g.honeyMaskItem == true and Config.SkipHoneyMask == true)
                 or (g.requiresVicious == true and hasVicious == false)
             if not skipGear and g.bees <= (b + 15) and not hasItemFn(g.cat, g.item) and type(g.mats) == "table" then
                 gearFound = gearFound + 1
@@ -10562,6 +10566,8 @@ local GEAR_DAG = {
     { cat = "Sprinkler",  item = "Silver Soakers",        honey = 22222222,    bees = 15 },
     -- Pro Speedrun skips Honeycomb Belt (saves 50 Glue + 50 Enzymes + 25 Oil -> goes straight from Mondo Belt Bag to Petal Belt!)
     { cat = "Accessory",  item = "Honeycomb Belt",        honey = 75000000,    bees = 20, mats = { Enzymes = 50, Glue = 50, Oil = 25 }, speedrunSkip = true },
+    -- Honey Mask (verified live ItemPackages: 100M Honey, 9,999 Treats, 50 Oil, 25 Enzymes, 5 Gold Eggs — Coin Scatter for mixed midgame quests & Gummy Mask passive!)
+    { cat = "Accessory",  item = "Honey Mask",            honey = 100000000,   bees = 15, mats = { Treat = 9999, Oil = 50, Enzymes = 25, Gold = 5 }, honeyMaskItem = true },
     { cat = "Accessory",  item = "Bubble Mask",           honey = 100000000,   bees = 15, mats = { BlueExtract = 50, Blueberry = 500, Glitter = 15, Oil = 25 } },
     { cat = "Collector",  item = "Porcelain Dipper",      honey = 150000000,   bees = 25 },
     -- Hard Pro Stinger Lock: NEVER spend 100 Stingers on Cobalt Guard before owning Vicious Bee (250 Stingers)!
@@ -10700,7 +10706,20 @@ function Hive.ComputeNextTicketPurchase(tickets, st, cells, giftedCounts, gifted
         end
     end
 
-    -- Phase B: Gift Tabby Bee FIRST with Star Treat (1000 Tickets) BEFORE buying Puppy/Photon!
+    -- Phase A2: Honey Mask Gold Egg fallback (100 Tickets each, ONLY after Tabby+Cobalt+Festive AND once Oil>=40 & Enzymes>=20, if account hatched free Gold Eggs!)
+    if Config.SkipHoneyMask ~= true and not hasItemFn("Accessory", "Honey Mask") then
+        local goldHave = tonumber(getEggFn("Gold")) or 0
+        local oilHave = tonumber(getEggFn("Oil")) or 0
+        local enzHave = tonumber(getEggFn("Enzymes")) or 0
+        if goldHave < 5 and oilHave >= 40 and enzHave >= 20 then
+            if tix >= 100 then
+                return "Gold", 100, "honey_mask_gold_egg"
+            end
+            return nil, 100, "saving_GoldEgg_HoneyMask"
+        end
+    end
+
+    -- Phase B: Gift Tabby Bee FIRST with Star Treat (1000 Tickets) BEFORE optional Puppy/Photon!
     local haveStarTreat = tonumber(getEggFn("StarTreat")) or 0
     local tabbyGifted = type(giftedCounts) == "table" and (giftedCounts.Tabby or 0) >= 1
     if not tabbyGifted and haveStarTreat == 0 then
@@ -10713,8 +10732,8 @@ function Hive.ComputeNextTicketPurchase(tickets, st, cells, giftedCounts, gifted
         end
     end
 
-    -- Phase C: Puppy Bee (500 Tickets — +20% Bond From Treats + SSA slot!)
-    if not OwnsEvent("PuppyBee", "Puppy") then
+    -- Phase C: Optional Puppy Bee (500 Tickets — OFF by default via Config.BuyPuppyBee = false per owner directive!)
+    if Config.BuyPuppyBee == true and not OwnsEvent("PuppyBee", "Puppy") then
         if tix >= 500 then
             return "PuppyBee", 500, "core_event"
         end
@@ -11243,6 +11262,9 @@ function Hive.ComputeBulkLevelTreatBuy(phase, honey, minLv, vicLv, hasGiftedPupp
     local vLv = tonumber(vicLv) or 0
     local c1 = mmax(1000, tonumber(singleTreatCost) or 10000)
 
+    local needPuppyGate = (Config.RequirePuppyAndMoonForBulkLv == true) and (Config.BuyPuppyBee == true)
+    local puppyOk = (hasGiftedPuppy == true) or (not needPuppyGate)
+
     if phase == "P2_Mid35" then
         -- Newborn catch-up (e.g. newly hatched Lv1..Lv4 Gold/Basic Egg bee in a Lv7+ hive): spend <=8% Honey on cheap Treats to hit Lv5 fast!
         if mLv < 5 and h >= 3000000 then
@@ -11257,18 +11279,18 @@ function Hive.ComputeBulkLevelTreatBuy(phase, honey, minLv, vicLv, hasGiftedPupp
         if ((vLv > 0 and vLv < 12) or mLv < 10) and h >= 150000000 then
             local amt = mmin(500, mfloor((h * 0.05) / c1))
             return amt >= 50 and amt or 0
-        elseif mLv < 12 and (hasGiftedPuppy or h >= 1500000000) and h >= 1500000000 then
+        elseif mLv < 12 and (puppyOk or h >= 1500000000) and h >= 1500000000 then
             -- Push 35..45 hive cleanly to Lv11-12 so all bees hit Lv12 Coconut Crab reliably!
             local amt = mmin(2500, mfloor((h * 0.05) / c1))
             return amt >= 200 and amt or 0
         end
     elseif phase == "P4_BluePivot" then
-        if hasGiftedPuppy and mLv < 17 and h >= 5000000000 then
+        if puppyOk and mLv < 17 and h >= 5000000000 then
             local amt = mmin(10000, mfloor((h * 0.06) / c1))
             return amt >= 500 and amt or 0
         end
     elseif phase == "P5_EndBlue50" then
-        if hasGiftedPuppy and mLv < 20 and h >= 100000000000 then
+        if puppyOk and mLv < 20 and h >= 100000000000 then
             local amt = mmin(100000, mfloor((h * 0.05) / c1))
             return amt >= 5000 and amt or 0
         end
@@ -11285,6 +11307,9 @@ function Hive.IsGearPrerequisiteMet(g, hasItemFn, buckoDoneCount, hasVicious)
         return false
     end
     if g.speedrunSkip == true and Config.FocusBlueSpeedrun ~= false and Config.SkipHoneycombBelt ~= false then
+        return false
+    end
+    if g.honeyMaskItem == true and Config.SkipHoneyMask == true then
         return false
     end
     if g.requiresVicious == true and hasVicious == false then
@@ -11311,6 +11336,30 @@ local function FormatGoalHoney(n)
     return tostring(mfloor(v))
 end
 
+-- Pure Honey Mask Gold-Egg Reserve Helper (unit-testable!):
+-- Protects 5 free Gold Eggs until Honey Mask is owned (saves 500 Tickets on fresh accounts!) unless SkipHoneyMask == true.
+function Hive.GetGoldEggReserve(hasHoneyMask)
+    if Config.SkipHoneyMask == true or hasHoneyMask == true then
+        return 0
+    end
+    return 5
+end
+
+-- Pure Honey Mask 9,999-Treat Bulk Buyer (unit-testable!):
+-- Once Oil>=50, Enzymes>=25, Gold>=5 AND Honey can afford BOTH missing Treats AND the 100M Honey Mask in one sweep, buys batches of up to 1,000 Treats!
+function Hive.ComputeHoneyMaskTreatBuy(hasHoneyMask, bees, honey, oil, enzymes, gold, treats, singleTreatCost)
+    if Config.SkipHoneyMask == true or hasHoneyMask == true then return 0 end
+    if (tonumber(bees) or 0) < 15 then return 0 end
+    if (tonumber(oil) or 0) < 50 or (tonumber(enzymes) or 0) < 25 or (tonumber(gold) or 0) < 5 then return 0 end
+    local curT = mmax(0, mfloor(tonumber(treats) or 0))
+    local deficit = 9999 - curT
+    if deficit <= 0 then return 0 end
+    local c1 = mmax(1000, tonumber(singleTreatCost) or 10000)
+    local totalNeedH = 100000000 + (deficit * c1)
+    if (tonumber(honey) or 0) < totalNeedH then return 0 end
+    return mmin(1000, deficit)
+end
+
 function Hive.ComputeNextGoalSummary(bees, unlocked, hasItemFn)
     local b = tonumber(bees) or 0
     local u = tonumber(unlocked) or 25
@@ -11321,6 +11370,7 @@ function Hive.ComputeNextGoalSummary(bees, unlocked, hasItemFn)
         local g = GEAR_DAG[i]
         local skipGear = (g.speedrunSkip == true and Config.FocusBlueSpeedrun ~= false and Config.SkipHoneycombBelt ~= false)
             or (g.earlySkip == true and Config.FocusBlueSpeedrun ~= false)
+            or (g.honeyMaskItem == true and Config.SkipHoneyMask == true)
         if not skipGear and b >= g.bees and not hasItemFn(g.cat, g.item) then
             -- Between Silver Soakers (22.22M) & Bubble Mask (100M), Hive Slots #28..#30 (14.56M..30.8M) are the active immediate goal!
             if b >= 25 and b == u and u < 30 and g.honey >= 100000000 and type(Cache.GetHiveSlotCost) == "function" then
@@ -11395,6 +11445,22 @@ function Hive.TickShopDAG()
     if wantBasicEgg and not holdForCol and Hive.CanAffordItem("Eggs", "Basic", basicCost, nil) then
         local ok = Hive.TryBuyItem("Eggs", "Basic", 1)
         if ok then return true end
+    end
+
+    -- 2c. Honey Mask 9,999-Treat Finisher (buys missing Treats cleanly once Oil>=50, Enzymes>=25, Gold>=5 & Honey>=100M+Treats!)
+    local hmTreats = Hive.ComputeHoneyMaskTreatBuy(
+        Cache.HasItem("Accessory", "Honey Mask"), bees, honey,
+        Cache.GetEggCount("Oil"), Cache.GetEggCount("Enzymes"), Cache.GetEggCount("Gold"),
+        Cache.GetEggCount("Treat"), Hive.GetTreatBatchCost(1, st)
+    )
+    if hmTreats >= 1 then
+        local hmTotCost = Hive.GetTreatBatchCost(hmTreats, st)
+        if Hive.CanAffordItem("Eggs", "Treat", hmTotCost, nil) then
+            if Hive.TryBuyItem("Eggs", "Treat", hmTreats) then
+                BSS.Log("INFO", "Honey Mask Prep bought Treat x" .. tostring(hmTreats))
+                return true
+            end
+        end
     end
 
     -- 3. Remaining Gear DAG items (enforces Petal Belt before Petal Wand & 250 Bucko Quests for Tide Popper!)
@@ -11549,15 +11615,17 @@ function Hive.TickShopDAG()
 end
 
 -- Pure Empty-Slot Basic Egg Guard (unit-testable!):
--- NEVER spend up to 10M Honey on a Basic Egg when an empty hive slot can be filled for FREE by an owned Silver/Gold/Mythic/Basic Egg!
-function Hive.NeedsBasicEggForEmptySlot(bees, unlocked, getEggFn)
+-- NEVER spend up to 10M Honey on a Basic Egg when an empty hive slot can be filled for FREE by an owned Silver/Mythic/Basic Egg or surplus Gold Egg (> Honey Mask reserve)!
+function Hive.NeedsBasicEggForEmptySlot(bees, unlocked, getEggFn, hasHoneyMask)
     local b = tonumber(bees) or 0
     local u = tonumber(unlocked) or 25
     if b >= u or u > 50 then return false end
     local fn = type(getEggFn) == "function" and getEggFn or Cache.GetEggCount
+    local hasHM = (hasHoneyMask == true) or (hasHoneyMask == nil and Cache.HasItem("Accessory", "Honey Mask"))
+    local goldReserve = Hive.GetGoldEggReserve(hasHM)
     if (tonumber(fn("Basic")) or 0) > 0 then return false end
     if (tonumber(fn("Silver")) or 0) > 0 then return false end
-    if (tonumber(fn("Gold")) or 0) > 0 then return false end
+    if (tonumber(fn("Gold")) or 0) > goldReserve then return false end
     if (tonumber(fn("Mythic")) or 0) > 0 then return false end
     return true
 end
@@ -12046,13 +12114,13 @@ function Hive.TickHiveBrain(preemptPriority)
         end
     end
 
-    -- Step A1: Fill remaining empty slots (Mythic -> Gold -> Silver -> Basic)
+    -- Step A1: Fill remaining empty slots (Mythic -> surplus Gold above Honey Mask 5-egg reserve -> Silver -> Basic)
     if #cells < unlocked then
+        local goldKeepH = Hive.GetGoldEggReserve(Cache.HasItem("Accessory", "Honey Mask"))
         local eggToHatch = nil
         if Cache.GetEggCount("Mythic") > 0 then
             eggToHatch = "Mythic"
-        elseif Cache.GetEggCount("Gold") > 0 then
-            -- End-Blue skips Honey Mask, so free Gold Eggs safely accelerate early hive power!
+        elseif Cache.GetEggCount("Gold") > goldKeepH then
             eggToHatch = "Gold"
         elseif Cache.GetEggCount("Silver") > 0 then
             eggToHatch = "Silver"
@@ -13249,6 +13317,17 @@ function Hive.TickSmartFeeder(preemptPriority)
     end
 
     local treats = Cache.GetEggCount("Treat")
+    -- If almost ready to buy Honey Mask (Oil>=40, Enzymes>=20, Gold>=5, Honey>=150M), save non-quest Treats up to 9,999!
+    local holdTreatsForHoneyMask = Config.SkipHoneyMask ~= true
+        and not Cache.HasItem("Accessory", "Honey Mask")
+        and Cache.GetEggCount("Oil") >= 40
+        and Cache.GetEggCount("Enzymes") >= 20
+        and Cache.GetEggCount("Gold") >= 5
+        and Cache.GetHoney() >= 150000000
+        and treats < 9999
+    if holdTreatsForHoneyMask then
+        treats = 0
+    end
     local targetCell = Hive.PickFeederTargetCell(cells, qNeedLv, tonumber(Config.CoconutCrabMinViciousLv) or 12)
     if not targetCell then return didQFeed end
 
