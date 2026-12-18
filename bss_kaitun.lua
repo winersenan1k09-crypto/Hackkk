@@ -2820,6 +2820,11 @@ local Farm = {
     LastBagResetAt = clock(),
     CurrentRunPeak = 0,
     LastTelemetryResetAt = clock(),
+    -- Pre-allocated Field Mark synergy buffers (zero GC)
+    _mx = table.create(12, 0),
+    _my = table.create(12, 0),
+    _mz = table.create(12, 0),
+    _mn = table.create(12, ""),
 }
 BSS.Farm = Farm
 
@@ -3343,6 +3348,16 @@ local function CountOwnSprinklersInField(fieldName)
     return cnt
 end
 
+-- Pure Sprinkler Polygon Radius (unit-testable!):
+-- Matches optimal 2025/2026 flower regen geometry: Basic/Saturator=0, Silver Soakers(2)=9, Golden Gushers(3)=12, Diamond Drenchers(4)=14!
+function Farm.ComputeSprinklerRadius(wantCount)
+    local w = mfloor(tonumber(wantCount) or 0)
+    if w <= 1 then return 0 end
+    if w == 2 then return 9 end
+    if w == 3 then return 12 end
+    return 14
+end
+
 function Farm.EnsureSprinklers(fieldName, preemptPriority)
     if not Config.AutoSprinkler then return false end
     local now = clock()
@@ -3364,7 +3379,7 @@ function Farm.EnsureSprinklers(fieldName, preemptPriority)
 
     local center = Nav.GetFieldCenter(fieldName)
     if not center then return false end
-    local radius = want == 1 and 0 or 14
+    local radius = Farm.ComputeSprinklerRadius(want)
 
     local placedAny = false
     for idx = existing + 1, want do
@@ -3407,14 +3422,35 @@ function Farm.RankSprinklerName(name)
     return 0
 end
 
--- Locate best pro-human stand zone: (1) Field Balloon -> (2) Active Cloud / Mark -> (3) Highest-Tier Active Sprinkler (Saturator > Drencher > Gusher > Soaker > Basic)!
+-- Pure Pro Field Mark Synergy Scorer (unit-testable!):
+-- Ranks Guiding Star (500) > Festive Mark (420) > Honey Mark (340 @ bag>=40% else 220) > Pollen Mark (240) + 110*overlaps (Carpenter 2x/3x Mark Surge)!
+function Farm.ScoreFieldMark(name, bagPct, overlapCount)
+    if type(name) ~= "string" then return 0 end
+    local ov = mmax(0, mfloor(tonumber(overlapCount) or 0))
+    if name == "Guiding Star" then
+        return 500 + ov * 110
+    end
+    if string.find(name, "Festive", 1, true) then
+        return 420 + ov * 110
+    end
+    if string.find(name, "Honey", 1, true) then
+        local base = ((tonumber(bagPct) or 0) >= 0.40) and 340 or 220
+        return base + ov * 110
+    end
+    if string.find(name, "Mark", 1, true) then
+        return 240 + ov * 110
+    end
+    return 0
+end
+
+-- Locate best pro-human stand zone: (1) Field Balloon -> (2) Active Cloud / Highest-Value Overlapping Mark -> (3) Highest-Tier Active Sprinkler!
 -- Returns (anchorPos, isTightBuff): tight buff zones weave tightly (9-11 studs) inside aura; normal/sprinkler weaves broadly (15-20 studs)!
 function Farm.GetBestFieldStandAnchor(fieldName)
     local bal = Farm.GetBestFieldBalloonPos(fieldName)
     if bal then return bal, true end
     local ws = Svc.Workspace
     if not ws then return nil, false end
-    -- Prefer active Cloud (huge flower boost + pollen regen!) or Pollen/Honey/Festive Mark (+50%..+150% Pollen buff!)
+    -- Prefer active Cloud (huge flower boost + pollen regen!) or Guiding Star / Festive / 2x-3x Overlapping Carpenter Marks!
     local cloudF = ws:FindFirstChild("Clouds")
     if cloudF then
         local cKids = cloudF:GetChildren()
@@ -3431,16 +3467,46 @@ function Farm.GetBestFieldStandAnchor(fieldName)
     local partF = ws:FindFirstChild("Particles")
     if partF then
         local pKids = partF:GetChildren()
+        local mx, my, mz, mn = Farm._mx, Farm._my, Farm._mz, Farm._mn
+        local mCnt = 0
+        local centerG = Nav.GetFieldCenter(fieldName)
         for i = 1, #pKids do
             local m = pKids[i]
-            if m.Name == "Guiding Star" or string.find(m.Name, "Mark", 1, true) then
+            local mName = m.Name
+            if mName == "Guiding Star" or string.find(mName, "Mark", 1, true) then
                 local mp = m:IsA("BasePart") and m or m:FindFirstChildWhichIsA("BasePart")
-                if mp and Nav.IsPointInField(mp.Position, fieldName, 2) then
-                    local centerG = Nav.GetFieldCenter(fieldName)
-                    local gy = (m.Name == "Guiding Star" and centerG) and (centerG.Y) or (mp.Position.Y + 2.5)
-                    return Vector3.new(mp.Position.X, gy, mp.Position.Z), true
+                if mp and Nav.IsPointInField(mp.Position, fieldName, 2) and mCnt < 12 then
+                    mCnt = mCnt + 1
+                    mx[mCnt] = mp.Position.X
+                    my[mCnt] = (mName == "Guiding Star" and centerG) and centerG.Y or (mp.Position.Y + 2.5)
+                    mz[mCnt] = mp.Position.Z
+                    mn[mCnt] = mName
                 end
             end
+        end
+        if mCnt > 0 then
+            local bagPctM = Farm.GetBagPct()
+            local bestIdx = 1
+            local bestSc = -1
+            for i = 1, mCnt do
+                local ov = 0
+                local ix, iz = mx[i], mz[i]
+                for j = 1, mCnt do
+                    if j ~= i then
+                        local ddx = mx[j] - ix
+                        local ddz = mz[j] - iz
+                        if (ddx * ddx + ddz * ddz) <= 256 then
+                            ov = ov + 1
+                        end
+                    end
+                end
+                local scM = Farm.ScoreFieldMark(mn[i], bagPctM, ov)
+                if scM > bestSc then
+                    bestSc = scM
+                    bestIdx = i
+                end
+            end
+            return Vector3.new(mx[bestIdx], my[bestIdx], mz[bestIdx]), true
         end
     end
     local gad = ws:FindFirstChild("Gadgets")
@@ -3517,11 +3583,50 @@ function Farm.GetQuestTokenBonus(kindName, neededTags)
     return 0
 end
 
+-- Pure Bubble / GoldenBubble Classifier (unit-testable!):
+-- Detects Bubble Mask / Diamond Mask Golden Bubbles by exact name OR golden Color3 tint (r>=0.85, g>=0.65, b<=0.40) -> S-Tier 940 base!
+function Farm.ClassifyBubbleParticle(pName, r, g, b)
+    if type(pName) ~= "string" then return nil, 0 end
+    if pName == "GoldenBubble" or pName == "GoldBubble" then
+        return "GoldenBubble", 940
+    end
+    if pName == "Bubble" then
+        local rv = tonumber(r) or 0
+        local gv = tonumber(g) or 0
+        local bv = tonumber(b) or 1
+        if rv >= 0.85 and gv >= 0.65 and bv <= 0.40 then
+            return "GoldenBubble", 940
+        end
+        return "Bubble", 620
+    end
+    return nil, 0
+end
+
+-- Pure Endgame Blue Buff Guardian (unit-testable!):
+-- In P4/P5, blocks non-quest generic field mob detours whenever Tide Blessing (<600s w/ Tide Popper) or Bubble Bloat (<900s) needs protection!
+function Farm.ShouldProtectBlueBuffs(phase, hasTidePopper, tideBlessingRemSec, bubbleBloatRemSec)
+    if phase ~= "P4_BluePivot" and phase ~= "P5_EndBlue50" then
+        return false, "early_phase"
+    end
+    local tideRem = tonumber(tideBlessingRemSec) or 0
+    if hasTidePopper == true and tideRem > 0 and tideRem < 600 then
+        return true, "tide_blessing_low"
+    end
+    local bloatRem = tonumber(bubbleBloatRemSec) or 0
+    if bloatRem > 0 and bloatRem < 900 then
+        return true, "bubble_bloat_low"
+    end
+    return false, "buffs_healthy"
+end
+
 -- Pure token/bubble/precision priority scorer (unit-testable!)
--- Supports dynamic Token Link chain multiplier, expiring ability stack refresh (+450) & Quest Token Magnet (+360..+480)!
-function Farm.ComputeTargetScore(baseScore, dist, isPopStar, kind, fieldTokCount, buffExpiring, questBonus)
+-- Supports GoldenBubble (S-Tier 940 / 1390 Pop Star), low-Bloat bubble surge (+140), Token Link chain, expiring stack refresh (+450) & Quest Magnet!
+function Farm.ComputeTargetScore(baseScore, dist, isPopStar, kind, fieldTokCount, buffExpiring, questBonus, bloatLow)
     local sc = tonumber(baseScore) or 420
-    if kind == "Bubble" then
+    if kind == "GoldenBubble" then
+        sc = isPopStar and 1390 or 940
+        if bloatLow == true then sc = sc + 140 end
+    elseif kind == "Bubble" then
         if isPopStar then
             -- Pro Blue Pop Star mechanic: popping bubbles scales Pop Star multiplier up to x6-x10!
             sc = 965
@@ -3529,6 +3634,7 @@ function Farm.ComputeTargetScore(baseScore, dist, isPopStar, kind, fieldTokCount
             local prof = Farm.GetPhaseProfile(BSS.Stats.Phase)
             sc = (Config.FocusBlueSpeedrun ~= false) and prof.bubbleScore or 620
         end
+        if bloatLow == true then sc = sc + 140 end
     elseif kind == "Precision" then
         sc = 860
     elseif kind == "FuzzBomb" then
@@ -3547,8 +3653,8 @@ function Farm.ComputeTargetScore(baseScore, dist, isPopStar, kind, fieldTokCount
     if type(questBonus) == "number" and questBonus > 0 then
         sc = sc + questBonus
     end
-    -- S-Tier tokens (>= 980) and active Pop Star Bubbles use gentler distance decay so character sprints to grow Pop Star stacks!
-    local decay = (sc >= 980) and 0.024 or ((isPopStar and kind == "Bubble") and 0.028 or 0.045)
+    -- S-Tier tokens (>= 940) and active Pop Star Bubbles use gentler distance decay so character sprints to grow Pop Star stacks!
+    local decay = (sc >= 940) and 0.024 or ((isPopStar and kind == "Bubble") and 0.028 or 0.045)
     local penalty = 1.0 + mmax(0, dist) * decay
     return sc / penalty
 end
@@ -3660,12 +3766,14 @@ function Farm.ScanFieldTargets(fieldName, myPos)
         end
     end
 
-    -- 2. Workspace.Particles ("Bubble", "FuzzBomb", "Flame", plus Quest "Sparkle" & "Leaf" hunters for Spirit/Science Bear!)
+    -- 2. Workspace.Particles ("GoldenBubble", "Bubble", "FuzzBomb", "Flame", plus Quest "Sparkle" & "Leaf" hunters!)
     local partF = ws:FindFirstChild("Particles")
     if partF then
         local needFlames = BSS.Quests and BSS.Quests.QuestNeedsFlames == true
         local needSparkles = BSS.Quests and BSS.Quests.QuestNeedsSparkles == true
         local needLeaves = BSS.Quests and BSS.Quests.QuestNeedsLeaves == true
+        local bloatRem = Cache.GetBuffRemaining("Bubble Bloat")
+        local bloatLow = bloatRem > 0 and bloatRem < 600
         local kids = partF:GetChildren()
         for i = 1, #kids do
             if count >= MAX_TOK then break end
@@ -3673,8 +3781,14 @@ function Farm.ScanFieldTargets(fieldName, myPos)
             local pName = p.Name
             local pKind = nil
             local pBase = 0
-            if Config.AutoPopBubbles and pName == "Bubble" then
-                pKind = "Bubble"; pBase = 620
+            local part = nil
+            if Config.AutoPopBubbles and (pName == "Bubble" or pName == "GoldenBubble" or pName == "GoldBubble") then
+                part = p:IsA("BasePart") and p or p:FindFirstChildWhichIsA("BasePart")
+                local colP = part and part.Color or nil
+                local cr = colP and colP.R or 0
+                local cg = colP and colP.G or 0
+                local cb = colP and colP.B or 1
+                pKind, pBase = Farm.ClassifyBubbleParticle(pName, cr, cg, cb)
             elseif pName == "FuzzBomb" or string.find(pName, "Fuzzy", 1, true) then
                 pKind = "FuzzBomb"; pBase = 720
             elseif needFlames and (pName == "Flame" or string.find(pName, "Flame", 1, true)) then
@@ -3685,7 +3799,9 @@ function Farm.ScanFieldTargets(fieldName, myPos)
                 pKind = "Leaf"; pBase = 840
             end
             if pKind ~= nil then
-                local part = p:IsA("BasePart") and p or p:FindFirstChildWhichIsA("BasePart")
+                if not part then
+                    part = p:IsA("BasePart") and p or p:FindFirstChildWhichIsA("BasePart")
+                end
                 if part then
                     local pos = part.Position
                     local nearHazard = false
@@ -3705,7 +3821,7 @@ function Farm.ScanFieldTargets(fieldName, myPos)
                         TokX[count] = pos.X
                         TokY[count] = pos.Y
                         TokZ[count] = pos.Z
-                        TokScore[count] = Farm.ComputeTargetScore(pBase, dist, popActive, pKind)
+                        TokScore[count] = Farm.ComputeTargetScore(pBase, dist, popActive, pKind, 0, false, 0, bloatLow)
                         TokKind[count] = pKind
                         TokInst[count] = part
                     end
@@ -4394,6 +4510,7 @@ local Farm = BSS.Farm
 local clock = os.clock
 local mabs = math.abs
 local mmax = math.max
+local mmin = math.min
 local twait = task.wait
 
 local Mobs = {
@@ -5827,12 +5944,14 @@ end
 
 -- Pure Pro Puffshroom Feasibility & Priority Scorer (unit-testable!):
 -- Skips unpoppable high-level Puffshrooms (> maxBeeLv+3 when <35 bees unless <=250K snipe),
--- prioritizes feasible Rare/Epic/Legendary/Mythic + fast-pop low-level + unvisited + Blue fields!
+-- uses true 2025/2026 Wax/Turpentine rarity tiers (Common=0, Rare=45, Epic=160, Legendary=300, Mythic=460) + unvisited + Blue fields!
+local PUFF_RARITY_BONUS = { 0, 45, 160, 300, 460 }
+
 function Mobs.ScorePuffshroomCandidate(fieldName, level, rarityRank, remPollen, bees, maxBeeLv, alreadyVisited)
     local b = tonumber(bees) or 0
     local mx = mmax(1, tonumber(maxBeeLv) or 7)
     local lv = mmax(1, tonumber(level) or 1)
-    local rar = mmax(1, tonumber(rarityRank) or 1)
+    local rar = mmin(5, mmax(1, tonumber(rarityRank) or 1))
     local rem = tonumber(remPollen)
     if b < 35 and lv > (mx + 3) and not (rem ~= nil and rem > 0 and rem <= 250000) then
         return nil, "too_high_level"
@@ -5841,7 +5960,7 @@ function Mobs.ScorePuffshroomCandidate(fieldName, level, rarityRank, remPollen, 
     if not alreadyVisited then sc = sc + 45 end
     if BLUE_SPROUT_FIELDS[fieldName] then sc = sc + 30 end
     if lv <= (mx + 2) or b >= 35 then
-        sc = sc + (rar - 1) * 28
+        sc = sc + (PUFF_RARITY_BONUS[rar] or 0)
     end
     sc = sc - (lv * 9)
     if rem ~= nil and rem > 0 and rem <= 100000 then
@@ -5877,10 +5996,12 @@ function Mobs.FindActivePuffshroom()
         return nil, nil
     end
     local bees, maxLv = Cache.CountBeesAndStats()
+    local onlyEpicPlus = false
     if Config.FocusBlueSpeedrun ~= false then
         local qPuff = BSS.Quests and BSS.Quests.QuestNeedsPuffshrooms == true
         if not qPuff and bees < 30 then
-            return nil, nil
+            -- Pro Speedrun: skip Common/Rare Puffshrooms <30 bees, but NEVER miss a feasible Epic/Legendary/Mythic (Wax/Turpentine)!
+            onlyEpicPlus = true
         end
     end
     local bestPos = nil
@@ -5894,11 +6015,13 @@ function Mobs.FindActivePuffshroom()
             if fn and Mobs.IsSafeEventField(fn) then
                 local guiTxt = ReadPuffshroomGuiText(m)
                 local pLv, pRar, pRem = Mobs.ParsePuffshroomInfo(m.Name, guiTxt)
-                local sc = Mobs.ScorePuffshroomCandidate(fn, pLv, pRar, pRem, bees, maxLv, Mobs.VisitedPuffFields[fn] == true)
-                if sc ~= nil and sc > bestScore then
-                    bestScore = sc
-                    bestPos = part.Position
-                    bestField = fn
+                if (not onlyEpicPlus) or pRar >= 3 then
+                    local sc = Mobs.ScorePuffshroomCandidate(fn, pLv, pRar, pRem, bees, maxLv, Mobs.VisitedPuffFields[fn] == true)
+                    if sc ~= nil and sc > bestScore then
+                        bestScore = sc
+                        bestPos = part.Position
+                        bestField = fn
+                    end
                 end
             end
         end
@@ -6742,6 +6865,11 @@ function Mobs.RunBossIfReady(preemptPriority, forceAntChallenge)
                     if not enteredAnt then
                         return false
                     end
+                    -- Pro Ant Challenge tip: immediately drop owned Sprinkler inside Ant Field for faster flower regen & 150+ Supreme Amulet score!
+                    local stAnt = Cache.GetStats(false)
+                    if stAnt and type(stAnt.EquippedSprinkler) == "string" and stAnt.EquippedSprinkler ~= "" then
+                        Net.Call1("PlayerActivesCommand", { Name = "Sprinkler Builder" }, 0.45)
+                    end
                     local obsFolder = toy.model and toy.model:FindFirstChild("Obstacles")
                     local colF = wsA and wsA:FindFirstChild("Collectibles")
                     local monF = wsA and wsA:FindFirstChild("Monsters")
@@ -6974,6 +7102,18 @@ function Mobs.RunFieldMobLoop(preemptPriority)
     local questCadence = speedrun and (topQuestPrio >= 2.8 and 45 or 90) or 30
     local canQuestPass = hasQuestMon and (now - Mobs.LastMobLoopAt) >= questCadence
     local canGenericPass = (not speedrun) and ((now - Mobs.LastGenericMobAt) >= 150)
+    -- Pro Endgame Blue Buff Guard: in P4/P5, NEVER drop Pine Tree Forest's Tide Blessing (<600s) or Bubble Bloat (<900s) for non-quest generic field mobs!
+    if canGenericPass and Farm and type(Farm.ShouldProtectBlueBuffs) == "function" then
+        local protectBuffs = Farm.ShouldProtectBlueBuffs(
+            BSS.Stats.Phase,
+            Cache.HasItem("Collector", "Tide Popper"),
+            Cache.GetBuffRemaining("Tide Blessing"),
+            Cache.GetBuffRemaining("Bubble Bloat")
+        )
+        if protectBuffs then
+            canGenericPass = false
+        end
+    end
     if not canQuestPass and not canGenericPass then return false end
 
     local bees, maxLv = Cache.CountBeesAndStats()
@@ -7418,6 +7558,7 @@ local Quests = {
     QuestNeedsPlanterFields = {},
     LastQuestActiveItemAt = -1e9,
     LastQuestBeanAt = -1e9,
+    LastAntPassShrineAt = -1e9,
     QuestMonsterSet = {},
     QuestMonsterPriority = {},
     QuestFocusName = "",
@@ -7681,8 +7822,10 @@ function Quests.ShouldAcceptQuestNPC(npcName, bees, phase, focusSpeedrun, hasDap
         if sr and b < 30 then
             return false, "speedrun_defer_polar_until_30bees"
         end
-        if sr and done >= 200 then
-            return false, "polar_power_cap_200"
+        -- Pro 2025/2026 Polar Power scaling: 200 in P2/P3 -> 500 in P4_BluePivot -> 1000 in P5_EndBlue50 (infinite bee energy!)
+        local polarCap = (phase == "P5_EndBlue50") and 1000 or ((phase == "P4_BluePivot") and 500 or 200)
+        if sr and done >= polarCap then
+            return false, "polar_power_cap_" .. tostring(polarCap)
         end
         return true, "ok"
     end
@@ -8785,6 +8928,18 @@ function Quests.ShouldPlantQuestSproutBean(questNeedsSprouts, magicBeans, beanRe
     return (tonumber(magicBeans) or 0) > keep
 end
 
+-- Pure Pro Surplus AntPass -> Wind Shrine Stinger Converter (unit-testable!):
+-- Free Ant Pass Dispenser caps at 10 passes (every 2h); donating 1 surplus pass (>=9, keeping >=8) at 35+ bees converts capped passes into bonus Stingers!
+function Quests.ShouldDonateSurplusAntPassForStingers(bees, antPasses, hasVicious, hasCobaltGuard, hasCrimsonGuard, hasTidePopper, secSinceLast)
+    if (tonumber(bees) or 0) < 35 then return false, "bee_gate" end
+    if (tonumber(antPasses) or 0) < 9 then return false, "keep_reserve" end
+    if (tonumber(secSinceLast) or 0) < 3600 then return false, "cooldown" end
+    if hasVicious == true and hasCobaltGuard == true and hasCrimsonGuard == true and hasTidePopper == true then
+        return false, "stingers_done"
+    end
+    return true, "ok"
+end
+
 -- Execute Special Quest Actions (Wind Shrine donation, Gumdrops Goo, Jelly Bean share, Quest FieldDice/MagicBean/CloudVial!)
 function Quests.ExecuteSpecialHandlers(preemptPriority)
     -- 1. Quest Wind Shrine Donation (supports multiple donation tasks per quest; NEVER donates Diamond/Star eggs!)
@@ -8800,6 +8955,26 @@ function Quests.ExecuteSpecialHandlers(preemptPriority)
             if okD then
                 Cache.MarkDirty()
                 BSS.Log("INFO", "Quest WindShrineDonation: " .. spec.item .. " x" .. tostring(spec.amount))
+                return true
+            end
+        end
+        -- 1b. Pro Surplus AntPass -> Wind Shrine Stinger Farm (converts capped 9..10 Ant Passes into bonus Stingers without losing quest buffer!)
+        local beesS, _, _, vicLvS = Cache.CountBeesAndStats()
+        local hasVicS = (vicLvS > 0) or Cache.HasItem("Eggs", "ViciousBee")
+        if Quests.ShouldDonateSurplusAntPassForStingers(
+            beesS, Cache.GetEggCount("AntPass"), hasVicS,
+            Cache.HasItem("Accessory", "Cobalt Guard"), Cache.HasItem("Accessory", "Crimson Guard"),
+            Cache.HasItem("Collector", "Tide Popper"), clock() - Quests.LastAntPassShrineAt
+        ) then
+            local shrineA = Cache.Toys["Wind Shrine"]
+            if shrineA and shrineA.pos then
+                Nav.TravelTo(shrineA.pos + Vector3.new(0, 3, 0), 18, preemptPriority)
+            end
+            local okAP = Net.Call2("WindShrineDonation", "AntPass", 1, 5.0)
+            if okAP then
+                Quests.LastAntPassShrineAt = clock()
+                Cache.MarkDirty("Eggs")
+                BSS.Log("INFO", "Surplus AntPass x1 -> Wind Shrine [Stinger Farm]")
                 return true
             end
         end
@@ -12027,6 +12202,15 @@ function Hive.ComputeTargetBabyCount(giftedTadpoles)
     return 2
 end
 
+-- Pro 2025/2026 Diamond Meta Target Evaluator (unit-testable!):
+-- In P5_EndBlue50 when OVERFILL or >=18 Buoyants, keeps 2 Diamond Bees (massive Honey Mask / Shimmering Honey Balloon Convert); otherwise 1!
+function Hive.ComputeTargetDiamondCount(phase, underfillState, buoyants)
+    if phase == "P5_EndBlue50" and (underfillState == "OVERFILL" or (tonumber(buoyants) or 0) >= 18) then
+        return 2
+    end
+    return 1
+end
+
 -- Pro 2025/2026 Late-Blue Event Bee Drop Evaluator (unit-testable!):
 -- P0..P4: ALL Event Bees strictly protected.
 -- P5_EndBlue50 (24+ Buoyant/Tadpole, Lv17+): drops Photon/Crimson, drops Cobalt when UNDERFILL (instant convert burns balloons!),
@@ -12115,13 +12299,26 @@ function Hive.IsSafeRollSlot(cell, typeCounts, giftedCounts, phase, starEggs, gi
     end
 
     -- Sole Gifted protection: ALWAYS keep 29/29 physical non-event gifted until Star Eggs == 0 AND 40/40 SSA!
+    -- Hyper-endgame P5_EndBlue50 (28+ Buoyant+Tadpole): allows rotating out redundant Frosty (bubbles fully replace Frosty bombs)!
+    local isCoreUnique = CORE_END_BLUE_UNIQUE[t]
+    if isCoreUnique and t == "Frosty" and phase == "P5_EndBlue50" and ((tc.Buoyant or 0) + (tc.Tadpole or 0)) >= 28 then
+        isCoreUnique = false
+    end
     if cell.gifted and (gc[t] or 0) <= 1 then
         local canPivotGifted = (phase == "P4_BluePivot" or phase == "P5_EndBlue50")
             and (tonumber(starEggs) or 0) == 0
             and (tonumber(giftedDisc) or 0) >= 40
-            and not CORE_END_BLUE_UNIQUE[t]
+            and not isCoreUnique
         if not canPivotGifted then
             return false, "sole_gifted_type"
+        end
+    end
+
+    -- 2025/2026 Diamond Meta Guard: in P4/P5, protect up to ComputeTargetDiamondCount (1 normal, 2 at P5 OVERFILL / 18+ Buoyant)!
+    if t == "Diamond" and (phase == "P4_BluePivot" or phase == "P5_EndBlue50") then
+        local tgtDia = Hive.ComputeTargetDiamondCount(phase, BSS.Stats.UnderfillState, tc.Buoyant or 0)
+        if (tc.Diamond or 0) <= tgtDia then
+            return false, "core_diamond_meta"
         end
     end
 
@@ -12685,12 +12882,13 @@ local function GetAmuletTierRank(aType)
     return 0
 end
 
--- Pro 2025/2026 Blue SSA Scorer (returns statCount 0..5, hasPop, qualityScore 0..130, hasPopShower!):
--- Rewards Dual-Passive Pop Star + Star Shower (+30) AND weights Blue Pollen > Convert Rate > Pollen > BAR > Crit Chance!
+-- Pro 2025/2026 Blue SSA Scorer (returns statCount 0..5, hasPop, qualityScore 0..130, hasPopDual!):
+-- Rewards Dual-Passive Pop Star + Star Shower (+30) & Pop Star + Guiding Star (+20), weighting Blue Pollen > Convert Rate > Pollen > BAR > Crit Chance!
 function Hive.ScoreBlueSSA(amuletData)
     if type(amuletData) ~= "table" then return 0, false, 0, false end
     local hasPop = false
     local hasShower = false
+    local hasGuiding = false
     local score = 0
     local quality = 0
     local gotBlue, gotConv, gotCrit, gotBar, gotPollen = false, false, false, false, false
@@ -12708,6 +12906,8 @@ function Hive.ScoreBlueSSA(amuletData)
                         hasPop = true
                     elseif p.Ability == "Star Shower" then
                         hasShower = true
+                    elseif p.Ability == "Guiding Star" then
+                        hasGuiding = true
                     end
                 elseif mt == "PollenBonus" then
                     if p and p.Color == "Blue" and not gotBlue then
@@ -12730,9 +12930,13 @@ function Hive.ScoreBlueSSA(amuletData)
                 end
             end
         end
-        local hasPopShower = hasPop and hasShower
-        if hasPopShower then quality = quality + 30 end
-        return score, hasPop, mfloor(quality + 0.5), hasPopShower
+        local hasPopDual = hasPop and (hasShower or hasGuiding)
+        if hasPop and hasShower then
+            quality = quality + 30
+        elseif hasPop and hasGuiding then
+            quality = quality + 20
+        end
+        return score, hasPop, mfloor(quality + 0.5), hasPopDual
     end
 
     -- 2. Offline / flat schema fallback (Passives + Stats)
@@ -12740,11 +12944,13 @@ function Hive.ScoreBlueSSA(amuletData)
     if type(passives) == "string" then
         hasPop = string.find(tostring(passives), "Pop Star", 1, true) ~= nil
         hasShower = string.find(tostring(passives), "Star Shower", 1, true) ~= nil
+        hasGuiding = string.find(tostring(passives), "Guiding Star", 1, true) ~= nil
     elseif type(passives) == "table" then
         for _, p in pairs(passives) do
             if type(p) == "string" then
                 if string.find(p, "Pop Star", 1, true) then hasPop = true end
                 if string.find(p, "Star Shower", 1, true) then hasShower = true end
+                if string.find(p, "Guiding Star", 1, true) then hasGuiding = true end
             end
         end
     end
@@ -12773,9 +12979,13 @@ function Hive.ScoreBlueSSA(amuletData)
             end
         end
     end
-    local hasPopShower = hasPop and hasShower
-    if hasPopShower then quality = quality + 30 end
-    return score, hasPop, mfloor(quality + 0.5), hasPopShower
+    local hasPopDual = hasPop and (hasShower or hasGuiding)
+    if hasPop and hasShower then
+        quality = quality + 30
+    elseif hasPop and hasGuiding then
+        quality = quality + 20
+    end
+    return score, hasPop, mfloor(quality + 0.5), hasPopDual
 end
 
 -- Pro 2025/2026 Multi-Amulet Blue Scorer (Moon: +250K Cap + HPP + BondFromTreats; Ant: Crit+Convert+Blue; KingBeetle: Convert+Attack; Shell/Stick: Convert+Blue+Cap!)
@@ -12803,11 +13013,16 @@ function Hive.ScoreBlueAmulet(amuletType, am, minBeeLv)
                 local pct = n > 1 and n or (n * 100)
                 local w = (lv < 18) and 32 or 10
                 sc = sc + mmin(w, (pct / 10) * w)
+            elseif string.find(k, "speed", 1, true) then
+                -- Pro Blue Moon Amulet: Player Movespeed (+8%) boosts token/bubble pickup velocity!
+                local pct = n > 1 and n or (n * 100)
+                sc = sc + mmin(16, (pct / 8) * 16)
+            elseif col == "" and string.find(k, "pollen", 1, true) and not string.find(k, "red", 1, true) and not string.find(k, "white", 1, true) and not string.find(k, "blue", 1, true) then
+                sc = sc + 18
             elseif col == "white" or string.find(k, "white", 1, true) or col == "blue" or string.find(k, "blue", 1, true) then
                 sc = sc + 12
-            elseif string.find(k, "instant", 1, true) then
-                sc = sc + 10
             end
+            -- Pro Blue Meta: NEVER reward Instant Conversion on Moon Amulet (IC hurts Buoyant Balloon filling!)
             return
         end
         if isAnt then
@@ -12836,15 +13051,23 @@ function Hive.ScoreBlueAmulet(amuletType, am, minBeeLv)
             end
             return
         end
-        -- Shell / Stick Bug / Star (non-SSA) / Cog Amulets
+        -- Shell / Stick Bug / Star (non-SSA) / Cog Amulets (2025/2026 Pro Blue: Convert + Blue + BAR + HPP + Cap + Crit + Pollen + Goo!)
         if string.find(k, "convert", 1, true) or string.find(k, "production", 1, true) then
             sc = sc + 32
         elseif col == "blue" or (string.find(k, "blue", 1, true) and string.find(k, "pollen", 1, true)) then
             sc = sc + 30
+        elseif string.find(k, "ability", 1, true) then
+            sc = sc + 28
+        elseif string.find(k, "honeyperpollen", 1, true) or (string.find(k, "honey", 1, true) and string.find(k, "pollen", 1, true)) then
+            sc = sc + 26
         elseif string.find(k, "capacity", 1, true) or string.find(k, "container", 1, true) then
             sc = sc + 24
+        elseif string.find(k, "crit", 1, true) then
+            sc = sc + 22
         elseif col == "" and string.find(k, "pollen", 1, true) and not string.find(k, "red", 1, true) then
             sc = sc + 18
+        elseif string.find(k, "goo", 1, true) then
+            sc = sc + 14
         else
             sc = sc + mmin(10, n)
         end
@@ -12885,9 +13108,16 @@ function Hive.ShouldAcceptIncomingAmulet(amuletType, currentAmulet, incomingAmul
         local newScore, newPop, newQual, newDual = Hive.ScoreBlueSSA(incomingAmulet)
         if curPop and not newPop then return false end
         if newPop and not curPop then return true end
-        -- Prefer Pop Star + Star Shower dual passive over solo Pop Star when stat count >= 3!
-        if newDual and not curDual and newScore >= 3 then return true end
-        if curDual and not newDual and curScore >= 3 then return false end
+        -- Pro 2025/2026 SSA Dual vs Solo rule:
+        -- NEVER overwrite a 5/5 Solo Pop Star with a weak <=3/5 Dual; accept 4/5+ Dual over 5/5 Solo and 3/5+ Dual over <=4/5 Solo!
+        if newDual and not curDual then
+            if newScore >= 4 or (newScore >= 3 and curScore < 5) then return true end
+            return false
+        end
+        if curDual and not newDual then
+            if curScore >= 4 or (curScore >= 3 and newScore < 5) then return false end
+            return true
+        end
         if newScore ~= curScore then return newScore > curScore end
         return newQual > curQual
     end
