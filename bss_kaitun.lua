@@ -2356,7 +2356,7 @@ function Nav.ComputeLowFpsWalkStep(curPos, destPos, frameDt, walkSpeed, fieldY)
     return Vector3.new(curPos.X + dx * scale, safeY, curPos.Z + dz * scale), false
 end
 
-function Nav.WalkTo(targetPos, maxSec, arriveDist, preemptPriority, clampField, ignoreThreat, targetInst)
+function Nav.WalkTo(targetPos, maxSec, arriveDist, preemptPriority, clampField, ignoreThreat, targetInst, ignoreBagFull)
     if typeof(targetPos) ~= "Vector3" then return "invalid" end
     local dest = clampField and Nav.ClampToField(targetPos, clampField, 2) or targetPos
     local deadline = clock() + (tonumber(maxSec) or 6)
@@ -2395,8 +2395,8 @@ function Nav.WalkTo(targetPos, maxSec, arriveDist, preemptPriority, clampField, 
         if preemptPriority ~= nil and BSS.IsPreemptedByHigher(prio) then
             return "preempted"
         end
-        -- Immediate bag-full break inside fields so we NEVER spam "Pollen container full"
-        if clampField ~= nil and BSS.Farm and Config.AutoConvert and not BSS.Farm.Converting then
+        -- Immediate bag-full break inside fields so we NEVER spam "Pollen container full" (bypassed ONLY for ignoreBagFull loot sweeps!)
+        if clampField ~= nil and not ignoreBagFull and BSS.Farm and Config.AutoConvert and not BSS.Farm.Converting then
             if BSS.Farm.GetBagPct() >= (Config.ConvertEnterPct or 0.98) and not Cache.IsPopStarActive() then
                 BSS.Farm.StopFieldAutoClick()
                 return "bag_full"
@@ -4721,13 +4721,16 @@ local function CollectLootInRadius(centerPos, radius, maxSec, preemptPriority)
         triedKeys[LootKeyArr[pick]] = true
         local foundPos = Vector3.new(LootPosX[pick], LootPosY[pick], LootPosZ[pick])
         local foundInst = LootInstArr[pick]
-        -- Pass live foundInst + lootField so WalkTo zero-overshoot pivots immediately & uses Low-FPS assist inside fields!
-        local st = Nav.WalkTo(foundPos, 1.6, 4.6, preemptPriority, lootField, true, foundInst)
+        -- Pass ignoreBagFull=true so Planter/Sprout/Boss loot (Soft Wax, Stingers, Tickets, Glitter, Nectar) is ALWAYS scooped even at 100% bag!
+        local st = Nav.WalkTo(foundPos, 1.6, 4.6, preemptPriority, lootField, true, foundInst, true)
         if st == "preempted" or st == "stopped" or st == "dead" then
             break
         end
         if st == "arrived" then
             BSS.Stats.TokensCollected = BSS.Stats.TokensCollected + 1
+        end
+        if RetreatToHiveIfLowHP(preemptPriority) then
+            break
         end
         -- Mandatory yield prevents zero-yield Script Timeout if collectible is already <= 4.6 studs away!
         twait(0.03)
@@ -14597,9 +14600,20 @@ local function MainLoopRunner()
     end
 end
 
--- Pure OS-Suspend-Aware Thread Hang Detector (unit-testable!):
--- On Android multi-window background throttling (0 FPS), the OS suspends BOTH MainLoopRunner AND RunService.Heartbeat together.
--- Subtracting the current Heartbeat frame gap prevents false kills on wake while still catching genuine script freezes immediately!
+-- Pure OS-Suspend-Aware Thread Hang Detector & Permanent Suspend Credit (unit-testable!):
+-- On Android multi-window background throttling (0-1 FPS), the OS suspends BOTH MainLoopRunner AND RunService.Heartbeat together.
+-- Permanently crediting >=8s OS suspend gaps onto LastHeartbeatAt prevents Frame-2 false kills right after resume,
+-- while genuine script freezes during normal running frames (<8s gaps) are still caught immediately at 65s!
+function Arbiter.CreditSuspendGap(lastBeatAt, frameGap, minSuspendSec)
+    local beat = tonumber(lastBeatAt) or 0
+    local gap = tonumber(frameGap) or 0
+    local minGap = tonumber(minSuspendSec) or 8.0
+    if gap >= minGap then
+        return beat + gap, true
+    end
+    return beat, false
+end
+
 function Arbiter.IsTrueThreadHang(staleSec, lastFrameGap, thresholdSec)
     local stale = tonumber(staleSec) or 0
     local gap = math.max(0, tonumber(lastFrameGap) or 0)
@@ -14658,6 +14672,11 @@ local function OnSupervisorHeartbeat()
     local now = clock()
     local frameGap = now - (tonumber(Arbiter.LastSupervisorBeatAt) or now)
     Arbiter.LastSupervisorBeatAt = now
+    -- Permanently credit >=8s OS window-suspend freezes so Frame 2 after resume NEVER false-kills MainLoopRunner!
+    local creditedBeat, wasSuspend = Arbiter.CreditSuspendGap(BSS.LastHeartbeatAt, frameGap, 8.0)
+    if wasSuspend then
+        BSS.LastHeartbeatAt = creditedBeat
+    end
     if (now - Arbiter.LastSupervisorCheckAt) < 2.0 then return end
     Arbiter.LastSupervisorCheckAt = now
     Arbiter.SupervisorCheck(now, false, frameGap)
