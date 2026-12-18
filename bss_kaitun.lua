@@ -1384,12 +1384,14 @@ function Cache.GetBuffRemaining(buffName)
     if type(buffs) == "table" then
         for _, b in pairs(buffs) do
             if type(b) == "table" and b.Type == buffName then
+                local combo = mmax(1, tonumber(b.Combo) or 1)
                 local dur = tonumber(b.Dur)
                 local start = tonumber(b.Start)
                 if dur and start then
-                    return mmax(0, dur - (nowOs - start))
+                    local rem = mmax(0, dur - (nowOs - start))
+                    return rem, (rem > 0 and combo or 0)
                 end
-                return dur or 1
+                return dur or 1, combo
             end
         end
     end
@@ -1440,16 +1442,24 @@ local FIELD_MINI_BOOST_NAMES = {
 }
 
 function Cache.GetFieldBoostRemaining(fieldName)
-    if type(fieldName) ~= "string" then return 0 end
-    local best = Cache.GetBuffRemaining(fieldName .. " Boost")
+    if type(fieldName) ~= "string" then return 0, 0 end
+    local best, bestCombo = Cache.GetBuffRemaining(fieldName .. " Boost")
+    best = tonumber(best) or 0
+    bestCombo = tonumber(bestCombo) or (best > 0 and 1 or 0)
     local mini = FIELD_MINI_BOOST_NAMES[fieldName]
     if mini then
-        local rMini = Cache.GetBuffRemaining(mini)
+        local rMini, cMini = Cache.GetBuffRemaining(mini)
+        rMini = tonumber(rMini) or 0
+        cMini = tonumber(cMini) or (rMini > 0 and 1 or 0)
         if rMini > best then best = rMini end
+        if rMini > 0 and cMini > bestCombo then bestCombo = cMini end
     end
-    local rWinds = Cache.GetBuffRemaining(fieldName .. " Winds")
+    local rWinds, cWinds = Cache.GetBuffRemaining(fieldName .. " Winds")
+    rWinds = tonumber(rWinds) or 0
+    cWinds = tonumber(cWinds) or (rWinds > 0 and 1 or 0)
     if rWinds > best then best = rWinds end
-    return best
+    if rWinds > 0 and cWinds > bestCombo then bestCombo = cWinds end
+    return best, (best > 0 and mmax(1, bestCombo) or 0)
 end
 
 -- Pre-allocated table for expiring stackable buffs (zero GC in hot farm loop!)
@@ -2137,8 +2147,8 @@ function Nav.CanAccessPoint(pos, overrideBees)
     if typeof(pos) ~= "Vector3" then return false end
     -- Hard exclude Hive Hub (Z ~ -10000), Brick Fields (X ~ -47000), Gummy Lair (Y > 25000), void
     if mabs(pos.Z) > 3500 or mabs(pos.X) > 3500 or pos.Y > 1000 or pos.Y < -60 then return false end
-    -- Hard exclude Ant Field interior (Z > 515; allows Free Ant Pass Dispenser at Z=494 for >=20 bees)
-    if pos.Z > 515 and pos.X > -20 and pos.X < 220 then return false end
+    -- Hard exclude Ant Field interior (live Ant Field Z=[569.5..619.7]; allows Free Ant Pass Z=494 & Ant Challenge platform Z=544.5 for >=20 bees!)
+    if pos.Z > 549 and pos.X > -20 and pos.X < 220 then return false end
     local bees = type(overrideBees) == "number" and overrideBees or Cache.GetBeeCount()
     if pos.Z > 450 and pos.X > 60 and pos.X < 200 then
         return bees >= 20
@@ -3239,7 +3249,18 @@ function Farm.EnsureSprinklers(fieldName, preemptPriority)
     return true
 end
 
--- Locate best pro-human stand zone: (1) Field Balloon -> (2) Active Cloud / Mark -> (3) Active Sprinkler!
+-- Pure Sprinkler tier ranker (unit-testable!): prefers pro players' Supreme Saturator / Golden Gushers over own Basic Sprinkler!
+function Farm.RankSprinklerName(name)
+    if type(name) ~= "string" then return 0 end
+    if string.find(name, "Saturator", 1, true) then return 5 end
+    if string.find(name, "Drencher", 1, true) then return 4 end
+    if string.find(name, "Gusher", 1, true) then return 3 end
+    if string.find(name, "Soaker", 1, true) then return 2 end
+    if string.find(name, "Sprinkler", 1, true) then return 1 end
+    return 0
+end
+
+-- Locate best pro-human stand zone: (1) Field Balloon -> (2) Active Cloud / Mark -> (3) Highest-Tier Active Sprinkler (Saturator > Drencher > Gusher > Soaker > Basic)!
 -- Returns (anchorPos, isTightBuff): tight buff zones weave tightly (9-11 studs) inside aura; normal/sprinkler weaves broadly (15-20 studs)!
 function Farm.GetBestFieldStandAnchor(fieldName)
     local bal = Farm.GetBestFieldBalloonPos(fieldName)
@@ -3275,15 +3296,22 @@ function Farm.GetBestFieldStandAnchor(fieldName)
     end
     local gad = ws:FindFirstChild("Gadgets")
     if gad then
+        local bestPos = nil
+        local bestRank = 0
         local kids = gad:GetChildren()
         for i = 1, #kids do
             local g = kids[i]
-            if string.find(g.Name, "Sprinkler", 1, true) or string.find(g.Name, "Soaker", 1, true) or string.find(g.Name, "Gusher", 1, true) or string.find(g.Name, "Drencher", 1, true) or string.find(g.Name, "Saturator", 1, true) then
+            local r = Farm.RankSprinklerName(g.Name)
+            if r > bestRank then
                 local part = g:IsA("BasePart") and g or g:FindFirstChildWhichIsA("BasePart")
                 if part and Nav.IsPointInField(part.Position, fieldName, 2) then
-                    return Vector3.new(part.Position.X, part.Position.Y + 2.5, part.Position.Z), false
+                    bestRank = r
+                    bestPos = Vector3.new(part.Position.X, part.Position.Y + 2.5, part.Position.Z)
                 end
             end
+        end
+        if bestPos then
+            return bestPos, bestRank >= 4
         end
     end
     return nil, false
@@ -5623,13 +5651,14 @@ function Mobs.IsCommandoReady(bees, maxLv, minLv, kills, speedrun, avgLv, viciou
 end
 
 -- Pure Ant Challenge overhead hover position (unit-testable!):
--- Orbits cleanly inside Ant Field (radius 18) at antCenter.Y + 10.0 (fieldY + 13.5: clears Lawn Mowers & Ants 100%, stays inside Ant Field vertical bounds!)
+-- Verified live Ant Field size = 127.6 x 50.2 (pos [95.8, 29.7, 594.6]):
+-- Elliptical orbit (rx=26, rz=13) at antCenter.Y + 10.0 (fieldY + 13.5) clears Lawn Mowers & Ants 100% with >=12 stud wall margin!
 function Mobs.ComputeAntChallengeHoverPos(antCenter, angle)
     local ang = tonumber(angle) or 0
     return Vector3.new(
-        antCenter.X + math.cos(ang) * 18,
+        antCenter.X + math.cos(ang) * 26,
         antCenter.Y + 10.0,
-        antCenter.Z + math.sin(ang) * 18
+        antCenter.Z + math.sin(ang) * 13
     )
 end
 
@@ -5977,28 +6006,56 @@ function Mobs.RunBossIfReady(preemptPriority, forceAntChallenge)
     if Config.AutoAntChallenge and bees >= 20 and antWanted and ((forceAntChallenge and (clock() - Mobs.LastAntRunAt) >= 35) or (clock() - Mobs.LastAntRunAt) > 3600) then
         if Cache.GetEggCount("AntPass") > 0 then
             local toy = Cache.Toys["Ant Challenge"]
-            if toy and toy.pos then
+            local busyVal = (toy and toy.model) and toy.model:FindFirstChild("Busy") or nil
+            local isBusyNow = busyVal and busyVal:IsA("BoolValue") and busyVal.Value == true
+            if toy and toy.pos and not isBusyNow then
                 Mobs.LastEventName = "AntChallenge"
                 Mobs.LastAntRunAt = clock()
                 local ok = Nav.TravelTo(toy.pos + Vector3.new(0, 3, 0), 16, preemptPriority)
                 if ok then
+                    local passBefore = Cache.GetEggCount("AntPass")
                     Net.Call1("ToyEvent", "Ant Challenge", 3.0)
-                    twait(1.2)
                     local wsA = Svc.Workspace
                     local antField = wsA and wsA:FindFirstChild("FlowerZones") and wsA.FlowerZones:FindFirstChild("Ant Field")
-                    local antCenter = (antField and antField:IsA("BasePart")) and (antField.Position + Vector3.new(0, 3.5, 0)) or Vector3.new(96, 33, 470)
+                    local antCenter = (antField and antField:IsA("BasePart")) and (antField.Position + Vector3.new(0, 3.5, 0)) or Vector3.new(95.8, 33.2, 594.6)
+                    -- Confirm server accepted & teleported player into Ant Field (up to 3.0s grace on low-FPS phones!)
+                    local enteredAnt = false
+                    local enterDeadline = clock() + 3.0
+                    while BSS.IsRunning() and clock() < enterDeadline do
+                        local _, _, hrpE = Nav.GetCharParts()
+                        if hrpE and (hrpE.Position - antCenter).Magnitude <= 75 then
+                            enteredAnt = true
+                            break
+                        end
+                        if busyVal and busyVal:IsA("BoolValue") and busyVal.Value == true then
+                            enteredAnt = true
+                            break
+                        end
+                        twait(0.20)
+                    end
+                    if not enteredAnt then
+                        Cache.MarkDirty("Eggs")
+                        enteredAnt = Cache.GetEggCount("AntPass") < passBefore
+                    end
+                    if not enteredAnt then
+                        return false
+                    end
                     local obsFolder = toy.model and toy.model:FindFirstChild("Obstacles")
                     local colF = wsA and wsA:FindFirstChild("Collectibles")
                     local monF = wsA and wsA:FindFirstChild("Monsters")
-                    local deadline = clock() + 140
+                    local antStartAt = clock()
+                    local deadline = antStartAt + 140
                     local ang = 0
-                    local antLastStepAt = clock()
+                    local antLastStepAt = antStartAt
                     Farm.StartFieldAutoClick()
                     while BSS.IsRunning() and clock() < deadline do
                         BSS.TouchHeartbeat("P4_AntChallenge")
                         if BSS.HUD and type(BSS.HUD.Tick) == "function" then BSS.HUD.Tick() end
                         local _, humA, hrp = Nav.GetCharParts()
                         if not humA or not hrp or (hrp.Position - antCenter).Magnitude > 110 then
+                            break
+                        end
+                        if busyVal and busyVal:IsA("BoolValue") and busyVal.Value == false and (clock() - antStartAt) >= 6.0 then
                             break
                         end
                         if useHover and type(Nav.HoverStep) == "function" then
@@ -7555,6 +7612,28 @@ local function ApplyTaskToScores(taskDef, prog, weight, scores, bees, progRow, s
     end
 end
 
+-- Pure Combo-Scaled Field Boost Bonus Evaluator (unit-testable!):
+-- Scales Blue/White Field Boosts by live stack combo (x1=+580, x2=+860, x3+=+1120 for Blue!) so a 15m Pine Tree Boost
+-- is NEVER abandoned for a slow off-color Red field grind, while capping Clover/Red boosts!
+function Quests.ComputeFieldBoostBonus(fieldColor, fieldGate, boostRem, boostCombo, speedrun, bees)
+    if (tonumber(boostRem) or 0) <= 15 then return 0 end
+    local c = mmax(1, mmin(4, tonumber(boostCombo) or 1))
+    local b = tonumber(bees) or 0
+    local g = tonumber(fieldGate) or 0
+    if speedrun and b >= 15 then
+        if fieldColor == "Blue" then
+            if c >= 3 then return 1120 elseif c == 2 then return 860 else return 580 end
+        elseif fieldColor == "Red" or g == 0 then
+            return (c >= 2) and 140 or 80
+        else
+            if c >= 3 then return 740 elseif c == 2 then return 540 else return 320 end
+        end
+    elseif speedrun and fieldColor == "Red" then
+        return (c >= 2) and 140 or 80
+    end
+    return (c >= 3) and 920 or ((c == 2) and 680 or 420)
+end
+
 function Quests.ScoreBestField(overrideBees)
     if not Cache.FieldsBuilt then Cache.BuildWorldIndexes() end
     ResetQuestHints()
@@ -7583,24 +7662,14 @@ function Quests.ScoreBestField(overrideBees)
             -- Never default-farm Stump Field early unless Stump Snail disabled/quest demands
             if fn == "Stump Field" then base = 1 end
 
-            -- Active Field Booster / Mini-Boost / Winds Buff synergy:
-            -- In Blue Speedrun (>=15 bees): +420 for Blue fields, +320 for high-tier White/Mixed, capped +80 for Red & 0-bee non-Blue fields (never abandon Pine Tree for Clover!)
-            local boostRem = Cache.GetFieldBoostRemaining and Cache.GetFieldBoostRemaining(fn) or Cache.GetBuffRemaining(fn .. " Boost")
-            if boostRem > 15 then
-                if speedrun and bees >= 15 then
-                    if fDef and fDef.color == "Blue" then
-                        base = base + 420
-                    elseif fDef and (fDef.color == "Red" or fDef.gate == 0) then
-                        base = base + 80
-                    else
-                        base = base + 320
-                    end
-                elseif speedrun and fDef and fDef.color == "Red" then
-                    base = base + 80
-                else
-                    base = base + 420
-                end
+            -- Active Field Booster / Mini-Boost / Winds Buff synergy (combo-scaled x1/x2/x3+!)
+            local boostRem, boostCombo = 0, 0
+            if Cache.GetFieldBoostRemaining then
+                boostRem, boostCombo = Cache.GetFieldBoostRemaining(fn)
+            else
+                boostRem, boostCombo = Cache.GetBuffRemaining(fn .. " Boost")
             end
+            base = base + Quests.ComputeFieldBoostBonus(fDef and fDef.color or "White", fDef and fDef.gate or 0, boostRem, boostCombo, speedrun, bees)
             scores[fn] = base
         end
     end
@@ -7696,7 +7765,10 @@ function Quests.ScoreBestField(overrideBees)
     end
     for fn, cnt in pairs(overlapCount) do
         if cnt >= 2 and scores[fn] then
-            scores[fn] = scores[fn] + (cnt - 1) * 420
+            local fDefOv = Cache.Fields[fn]
+            -- During an active Blue Field Boost (Pine Tree / Bamboo), dampen off-color Red multi-quest overlap so we milk the 15m 2x/3x Blue Boost first!
+            local ovPer = (hasBlueBoostActive and Config.FocusBlueSpeedrun ~= false and fDefOv and fDefOv.color == "Red") and 140 or 420
+            scores[fn] = scores[fn] + (cnt - 1) * ovPer
         end
     end
     Quests.ActiveQuestCount = actionableCnt
