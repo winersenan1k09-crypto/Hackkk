@@ -7614,6 +7614,7 @@ local Quests = {
     LastQuestActiveItemAt = -1e9,
     LastQuestBeanAt = -1e9,
     LastAntPassShrineAt = -1e9,
+    LastWindShrineAt = -1e9,
     QuestMonsterSet = {},
     QuestMonsterPriority = {},
     QuestFocusName = "",
@@ -9039,42 +9040,111 @@ function Quests.ShouldDonateSurplusAntPassForStingers(bees, antPasses, hasViciou
     return true, "ok"
 end
 
--- Execute Special Quest Actions (Wind Shrine donation, Gumdrops Goo, Jelly Bean share, Quest FieldDice/MagicBean/CloudVial!)
-function Quests.ExecuteSpecialHandlers(preemptPriority)
-    -- 1. Quest Wind Shrine Donation (supports multiple donation tasks per quest; NEVER donates Diamond/Star eggs!)
-    if Config.AutoQuestWindShrine and Cache.GetBeeCount() >= 35 then
-        local dList = #Quests.QuestNeedsWindShrines > 0 and Quests.QuestNeedsWindShrines or (Quests.QuestNeedsWindShrine and { Quests.QuestNeedsWindShrine } or nil)
-        local spec = dList and Quests.PickSafeWindShrineDonation(dList, Cache.GetEggCount) or nil
-        if spec then
-            local shrine = Cache.Toys["Wind Shrine"]
-            if shrine and shrine.pos then
-                Nav.TravelTo(shrine.pos + Vector3.new(0, 3, 0), 18, preemptPriority)
-            end
-            local okD = Net.Call2("WindShrineDonation", spec.item, spec.amount, 5.0)
-            if okD then
-                Cache.MarkDirty()
-                BSS.Log("INFO", "Quest WindShrineDonation: " .. spec.item .. " x" .. tostring(spec.amount))
-                return true
+-- Pure exact Wind Shrine server+local cooldown calculator (binary-verified ReplicatedStorage.NPCs.WindShrineInit!):
+-- Reads StatTools.GetLastCooldownTime(st, "WindShrine") (with st.SystemCooldowns/Cooldowns fallback) + WindShrineCooldown.Value (3600s)
+function Quests.GetWindShrineCooldownSec(st, nowOs, localSecSinceLast, cdLength)
+    local cdLen = tonumber(cdLength) or 3600
+    if cdLen <= 0 then cdLen = 3600 end
+    local rem = 0
+    if type(st) == "table" then
+        local lastSrv = 0
+        local stTools = Cache.GetMod("StatTools")
+        if type(stTools) == "table" and type(stTools.GetLastCooldownTime) == "function" then
+            local okC, valC = BSS.CallAsGame2(stTools.GetLastCooldownTime, st, "WindShrine")
+            if okC and type(valC) == "number" and valC > 0 then
+                lastSrv = valC
             end
         end
-        -- 1b. Pro Surplus AntPass -> Wind Shrine Stinger Farm (converts capped 9..10 Ant Passes into bonus Stingers without losing quest buffer!)
-        local beesS, _, _, vicLvS = Cache.CountBeesAndStats()
-        local hasVicS = (vicLvS > 0) or Cache.HasItem("Eggs", "ViciousBee")
-        if Quests.ShouldDonateSurplusAntPassForStingers(
-            beesS, Cache.GetEggCount("AntPass"), hasVicS,
-            Cache.HasItem("Accessory", "Cobalt Guard"), Cache.HasItem("Accessory", "Crimson Guard"),
-            Cache.HasItem("Collector", "Tide Popper"), clock() - Quests.LastAntPassShrineAt
-        ) then
-            local shrineA = Cache.Toys["Wind Shrine"]
-            if shrineA and shrineA.pos then
-                Nav.TravelTo(shrineA.pos + Vector3.new(0, 3, 0), 18, preemptPriority)
+        if lastSrv <= 0 and type(st.SystemCooldowns) == "table" then
+            lastSrv = tonumber(st.SystemCooldowns.WindShrine) or 0
+        end
+        if lastSrv <= 0 and type(st.Cooldowns) == "table" then
+            lastSrv = tonumber(st.Cooldowns.WindShrine) or 0
+        end
+        if lastSrv > 0 then
+            local curOs = tonumber(nowOs) or Cache.GetOsTime()
+            local srvRem = cdLen - (curOs - lastSrv)
+            if srvRem > rem then rem = srvRem end
+        end
+    end
+    local locElap = tonumber(localSecSinceLast)
+    if locElap and locElap >= 0 and locElap < 1e8 then
+        local locRem = cdLen - locElap
+        if locRem > rem then rem = locRem end
+    end
+    return rem > 0 and rem or 0
+end
+
+-- Pure Pro Cloud Vial 10-Cap Overflow -> Wind Shrine Converter (unit-testable!):
+-- Cloud Vials hard-cap at 10 (deleting new Wild Windy / Sticker Stack drops); donating 1 vial at >=9 keeps >=8 reserve while farming FREE Field Winds + Favor!
+function Quests.ShouldDonateSurplusCloudVial(bees, cloudVials, secSinceLast)
+    if (tonumber(bees) or 0) < 35 then return false, "bee_gate" end
+    if (tonumber(cloudVials) or 0) < 9 then return false, "keep_reserve" end
+    if (tonumber(secSinceLast) or 0) < 3600 then return false, "cooldown" end
+    return true, "ok"
+end
+
+-- Execute Special Quest Actions (Wind Shrine donation, Gumdrops Goo, Jelly Bean share, Quest FieldDice/MagicBean/CloudVial!)
+function Quests.ExecuteSpecialHandlers(preemptPriority)
+    -- 1. Wind Shrine (server-persisted 1h cooldown gate -> Quest Donation > Surplus AntPass Stinger Farm > Surplus CloudVial 10-Cap Overflow!)
+    if Config.AutoQuestWindShrine and Cache.GetBeeCount() >= 35 then
+        local rsW = Svc.ReplicatedStorage
+        local wscObj = rsW and rsW:FindFirstChild("WindShrineCooldown") or nil
+        local shrineCdLen = (wscObj and tonumber(wscObj.Value)) or 3600
+        local shrineRem = Quests.GetWindShrineCooldownSec(
+            Cache.GetStats(false), Cache.GetOsTime(), clock() - Quests.LastWindShrineAt, shrineCdLen
+        )
+        if shrineRem <= 0 then
+            local dList = #Quests.QuestNeedsWindShrines > 0 and Quests.QuestNeedsWindShrines or (Quests.QuestNeedsWindShrine and { Quests.QuestNeedsWindShrine } or nil)
+            local spec = dList and Quests.PickSafeWindShrineDonation(dList, Cache.GetEggCount) or nil
+            if spec then
+                local shrine = Cache.Toys["Wind Shrine"]
+                if shrine and shrine.pos then
+                    Nav.TravelTo(shrine.pos + Vector3.new(0, 3, 0), 18, preemptPriority)
+                end
+                local okD = Net.Call2("WindShrineDonation", spec.item, spec.amount, 5.0)
+                if okD then
+                    Quests.LastWindShrineAt = clock()
+                    Cache.MarkDirty()
+                    BSS.Log("INFO", "Quest WindShrineDonation: " .. spec.item .. " x" .. tostring(spec.amount))
+                    return true
+                end
             end
-            local okAP = Net.Call2("WindShrineDonation", "AntPass", 1, 5.0)
-            if okAP then
-                Quests.LastAntPassShrineAt = clock()
-                Cache.MarkDirty("Eggs")
-                BSS.Log("INFO", "Surplus AntPass x1 -> Wind Shrine [Stinger Farm]")
-                return true
+            -- 1b. Pro Surplus AntPass -> Wind Shrine Stinger Farm (converts capped 9..10 Ant Passes into bonus Stingers without losing quest buffer!)
+            local beesS, _, _, vicLvS = Cache.CountBeesAndStats()
+            local hasVicS = (vicLvS > 0) or Cache.HasItem("Eggs", "ViciousBee")
+            local apElap = mmin(clock() - Quests.LastAntPassShrineAt, clock() - Quests.LastWindShrineAt)
+            if Quests.ShouldDonateSurplusAntPassForStingers(
+                beesS, Cache.GetEggCount("AntPass"), hasVicS,
+                Cache.HasItem("Accessory", "Cobalt Guard"), Cache.HasItem("Accessory", "Crimson Guard"),
+                Cache.HasItem("Collector", "Tide Popper"), apElap
+            ) then
+                local shrineA = Cache.Toys["Wind Shrine"]
+                if shrineA and shrineA.pos then
+                    Nav.TravelTo(shrineA.pos + Vector3.new(0, 3, 0), 18, preemptPriority)
+                end
+                local okAP = Net.Call2("WindShrineDonation", "AntPass", 1, 5.0)
+                if okAP then
+                    Quests.LastAntPassShrineAt = clock()
+                    Quests.LastWindShrineAt = clock()
+                    Cache.MarkDirty("Eggs")
+                    BSS.Log("INFO", "Surplus AntPass x1 -> Wind Shrine [Stinger Farm]")
+                    return true
+                end
+            end
+            -- 1c. Pro Cloud Vial 10-Cap Overflow -> Wind Shrine (keeps >=8 reserve, converts 9..10 cap overflow into FREE Field Winds + Shrine Favor!)
+            if Quests.ShouldDonateSurplusCloudVial(beesS, Cache.GetEggCount("CloudVial"), clock() - Quests.LastWindShrineAt) then
+                local shrineC = Cache.Toys["Wind Shrine"]
+                if shrineC and shrineC.pos then
+                    Nav.TravelTo(shrineC.pos + Vector3.new(0, 3, 0), 18, preemptPriority)
+                end
+                local okCV = Net.Call2("WindShrineDonation", "CloudVial", 1, 5.0)
+                if okCV then
+                    Quests.LastWindShrineAt = clock()
+                    Cache.MarkDirty("Eggs")
+                    BSS.Log("INFO", "Surplus CloudVial x1 -> Wind Shrine [10-Cap Overflow -> Winds+Favor]")
+                    return true
+                end
             end
         end
     end
@@ -10190,6 +10260,28 @@ function Quests.ShouldHarvestPlanter(growthPct, isSmoking, isBonusSlot, minBlueN
     return false
 end
 
+-- Pure Pro Nectar Condenser Policy (binary-verified ReplicatedStorage.LocalNectarCondenser & NectarTypes!):
+-- Condenser deducts 12h (43200s) and hard-caps at 10 vials; Nectar buffs scale by (rem/24h)^0.7.
+-- NEVER wipe Comforting/Motivating/Satisfying from 12h -> 0h! Condense at >=20h (leaves >=8h active buff)
+-- for base stockpile (<2 vials), >=22h (leaves >=10h) up to 8 vials (24h cap overflow), with ONE 12h sprint
+-- exception for Refreshing Vials (<2) until Coconut Canister is owned!
+function Quests.ShouldCondenseNectar(nectarName, nectarSec, vialCount, hasCocoCanister)
+    local sec = tonumber(nectarSec) or 0
+    local vials = tonumber(vialCount) or 0
+    if vials >= 8 then return false, "vial_cap_guard" end
+    if sec < 43200 then return false, "under_12h" end
+    if nectarName == "Refreshing" and hasCocoCanister == false and vials < 2 then
+        return true, "coco_canister_sprint"
+    end
+    if vials < 2 and sec >= 72000 then
+        return true, "safe_20h_vial"
+    end
+    if sec >= 79200 then
+        return true, "overflow_22h_bank"
+    end
+    return false, "preserve_active_buff"
+end
+
 local rawGetUpvalue = type(getupvalue) == "function" and getupvalue or (type(debug) == "table" and rawget(debug, "getupvalue") or nil)
 
 -- Normalize live LocalPlanters Type ("Plastic" -> "Plastic Planter", "Blue Clay" -> "Blue Clay Planter")
@@ -10412,17 +10504,26 @@ function Quests.TickPlantersAndNectars(preemptPriority)
         end
     end
 
-    -- 3. Nectar Condenser (35+ bees, >= 12h = 43200s nectar -> Nectar Vial)
+    -- 3. Nectar Condenser (35+ bees, safe 20h buff-preserving / 22h overflow / 12h Coco Refreshing sprint + proximity travel!)
     if Config.AutoNectarCondenser and bees >= 35 then
+        local hasCocoCan = Cache.HasItem("Accessory", "Coconut Canister")
         for i = 1, #BLUE_NECTAR_ORDER do
             local nName = BLUE_NECTAR_ORDER[i]
             local sec = nectarSecs[nName] or 0
             local vialKey = nName .. "Vial"
-            if sec >= 43200 and Cache.GetEggCount(vialKey) < 2 then
-                Net.Call1("NectarCondenser", nName, 5.0)
-                Cache.MarkDirty()
-                BSS.Log("INFO", "Condensed " .. nName .. " Nectar into Vial")
-                return true
+            local okCond, condReason = Quests.ShouldCondenseNectar(nName, sec, Cache.GetEggCount(vialKey), hasCocoCan)
+            if okCond then
+                local condToy = Cache.Toys["Nectar Condenser"]
+                local canFire = true
+                if condToy and condToy.pos then
+                    canFire = Nav.TravelTo(condToy.pos + Vector3.new(0, 3, 0), 18, preemptPriority)
+                end
+                if canFire then
+                    Net.Call1("NectarCondenser", nName, 5.0)
+                    Cache.MarkDirty()
+                    BSS.Log("INFO", "Condensed " .. nName .. " Nectar into Vial [" .. tostring(condReason) .. "]")
+                    return true
+                end
             end
         end
     end
