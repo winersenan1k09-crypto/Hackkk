@@ -9484,6 +9484,16 @@ function Quests.GetWindShrineCooldownSec(st, nowOs, localSecSinceLast, cdLength)
     return rem > 0 and rem or 0
 end
 
+-- Pure Pro 3rd Spirit Petal -> Wind Shrine Guard (unit-testable, Tovek v3 EggTypes DonatableToWindShrine=true):
+-- Strictly protects Petal #1 (Petal Belt) and Petal #2 (Petal Wand); donates ONLY Petal #3 once BOTH Belt & Wand (or Tide Popper) are owned!
+function Quests.ShouldDonateThirdSpiritPetal(bees, spiritPetals, hasPetalBelt, hasPetalWand, hasTidePopper)
+    if (tonumber(bees) or 0) < 35 then return false, "bee_gate" end
+    if (tonumber(spiritPetals) or 0) < 1 then return false, "no_petal" end
+    if hasPetalBelt ~= true then return false, "save_for_petal_belt" end
+    if hasPetalWand ~= true and hasTidePopper ~= true then return false, "save_for_petal_wand" end
+    return true, "ok"
+end
+
 -- Pure Pro Cloud Vial 10-Cap Overflow -> Wind Shrine Converter (unit-testable!):
 -- Cloud Vials hard-cap at 10 (deleting new Wild Windy / Sticker Stack drops); donating 1 vial at >=9 keeps >=8 reserve while farming FREE Field Winds + Favor!
 function Quests.ShouldDonateSurplusCloudVial(bees, cloudVials, secSinceLast)
@@ -9519,8 +9529,26 @@ function Quests.ExecuteSpecialHandlers(preemptPriority)
                     return true
                 end
             end
-            -- 1b. Pro Surplus AntPass -> Wind Shrine Stinger Farm (converts capped 9..10 Ant Passes into bonus Stingers without losing quest buffer!)
+            -- 1a2. Pro 3rd Spirit Petal -> Wind Shrine (ONLY after Petal Belt + Petal Wand/Tide Popper are owned -> unlocks Windy Bee!)
             local beesS, _, _, vicLvS = Cache.CountBeesAndStats()
+            if Quests.ShouldDonateThirdSpiritPetal(
+                beesS, Cache.GetEggCount("SpiritPetal"),
+                Cache.HasItem("Accessory", "Petal Belt"),
+                Cache.HasItem("Collector", "Petal Wand"),
+                Cache.HasItem("Collector", "Tide Popper")
+            ) then
+                local shrineP = Cache.Toys["Wind Shrine"]
+                if shrineP and shrineP.pos then
+                    Nav.TravelTo(shrineP.pos + Vector3.new(0, 3, 0), 18, preemptPriority)
+                end
+                if Net.Call2("WindShrineDonation", "SpiritPetal", 1, 5.0) then
+                    Quests.LastWindShrineAt = clock()
+                    Cache.MarkDirty("Eggs")
+                    BSS.Log("INFO", "3rd SpiritPetal x1 -> Wind Shrine [Windy Bee Unlock!]")
+                    return true
+                end
+            end
+            -- 1b. Pro Surplus AntPass -> Wind Shrine Stinger Farm (converts capped 9..10 Ant Passes into bonus Stingers without losing quest buffer!)
             local hasVicS = (vicLvS > 0) or Cache.HasItem("Eggs", "ViciousBee")
             local apElap = mmin(clock() - Quests.LastAntPassShrineAt, clock() - Quests.LastWindShrineAt)
             if Quests.ShouldDonateSurplusAntPassForStingers(
@@ -10820,7 +10848,7 @@ end
 -- NEVER wipe Comforting/Motivating/Satisfying from 12h -> 0h! Condense at >=20h (leaves >=8h active buff)
 -- for base stockpile (<2 vials), >=22h (leaves >=10h) up to 8 vials (24h cap overflow), with ONE 12h sprint
 -- exception for Refreshing Vials (<2) until Coconut Canister is owned!
-function Quests.ShouldCondenseNectar(nectarName, nectarSec, vialCount, hasCocoCanister)
+function Quests.ShouldCondenseNectar(nectarName, nectarSec, vialCount, hasCocoCanister, hasTidePopper)
     local sec = tonumber(nectarSec) or 0
     local vials = tonumber(vialCount) or 0
     if vials >= 8 then return false, "vial_cap_guard" end
@@ -10828,8 +10856,9 @@ function Quests.ShouldCondenseNectar(nectarName, nectarSec, vialCount, hasCocoCa
     if nectarName == "Refreshing" and hasCocoCanister == false and vials < 2 then
         return true, "coco_canister_sprint"
     end
-    if vials < 2 and sec >= 72000 then
-        return true, "safe_20h_vial"
+    local safeTarget = (nectarName == "Comforting" and hasTidePopper == false) and 3 or 2
+    if vials < safeTarget and sec >= 72000 then
+        return true, (safeTarget == 3 and vials == 2) and "tide_popper_3rd_vial" or "safe_20h_vial"
     end
     if sec >= 79200 then
         return true, "overflow_22h_bank"
@@ -11066,11 +11095,12 @@ function Quests.TickPlantersAndNectars(preemptPriority)
     -- 3. Nectar Condenser (35+ bees, safe 20h buff-preserving / 22h overflow / 12h Coco Refreshing sprint + proximity travel!)
     if Config.AutoNectarCondenser and bees >= 35 then
         local hasCocoCan = Cache.HasItem("Accessory", "Coconut Canister")
+        local hasTide = Cache.HasItem("Collector", "Tide Popper")
         for i = 1, #BLUE_NECTAR_ORDER do
             local nName = BLUE_NECTAR_ORDER[i]
             local sec = nectarSecs[nName] or 0
             local vialKey = nName .. "Vial"
-            local okCond, condReason = Quests.ShouldCondenseNectar(nName, sec, Cache.GetEggCount(vialKey), hasCocoCan)
+            local okCond, condReason = Quests.ShouldCondenseNectar(nName, sec, Cache.GetEggCount(vialKey), hasCocoCan, hasTide)
             if okCond then
                 local condToy = Cache.Toys["Nectar Condenser"]
                 local canFire = true
@@ -11504,19 +11534,6 @@ function Hive.ComputeMaterialReserves(hasItemFn, getEggFn, bees, hasVicious, act
         reserves.Glue = 100
         reserves.StarJelly = 25
     end
-    if not hasTide and b >= 35 then
-        local hasHydro = (type(actPlanters) == "table" and actPlanters["Hydroponic Planter"] == true)
-            or (tonumber(getEggFn("HydroponicPlanter")) or 0) > 0
-            or (tonumber(getEggFn("Hydroponic Planter")) or 0) > 0
-        -- Pro Meta: Hydroponic Planter FIRST before Tide Popper (Hydroponic accelerates BE/Wax/Nectar 3x!)
-        if not hasHydro then
-            reserves.CausticWax = mmax(reserves.CausticWax or 0, 25)
-            reserves.SuperSmoothie = mmax(reserves.SuperSmoothie or 0, 5)
-        else
-            reserves.SwirledWax = mmax(reserves.SwirledWax or 0, 75)
-            reserves.SuperSmoothie = mmax(reserves.SuperSmoothie or 0, 50)
-        end
-    end
     if not hasVicious then
         reserves.Stinger = 250
     end
@@ -11589,7 +11606,8 @@ function Hive.ComputeMaterialReserves(hasItemFn, getEggFn, bees, hasVicious, act
             local exactKey = Cache.ResolvePlanterEggKey(p.item)
             local compactKey = string.gsub(p.item, " ", "")
             local isPlanted = type(actPlanters) == "table" and actPlanters[p.item] == true
-            if not isPlanted and p.bees <= (b + 10)
+            local pReqOk = (type(p.requiresItem) ~= "table") or hasItemFn(p.requiresItem.cat, p.requiresItem.item)
+            if pReqOk and not isPlanted and p.bees <= (b + 10)
                 and (tonumber(getEggFn(exactKey)) or 0) == 0
                 and (tonumber(getEggFn(compactKey)) or 0) == 0
                 and (tonumber(getEggFn(p.item)) or 0) == 0 then
@@ -11597,6 +11615,20 @@ function Hive.ComputeMaterialReserves(hasItemFn, getEggFn, bees, hasVicious, act
                 planFound = planFound + 1
                 if planFound >= 2 then break end
             end
+        end
+    end
+
+    if not hasTide and b >= 35 then
+        local hasHydro = (type(actPlanters) == "table" and actPlanters["Hydroponic Planter"] == true)
+            or (tonumber(getEggFn("HydroponicPlanter")) or 0) > 0
+            or (tonumber(getEggFn("Hydroponic Planter")) or 0) > 0
+        -- Pro Meta: Hydroponic Planter FIRST (25 CausticWax + 1 Turpentine), then Tide Popper (75 SwirledWax + 50 SuperSmoothie) without double-counting!
+        if not hasHydro then
+            reserves.CausticWax = mmax(reserves.CausticWax or 0, 25)
+            reserves.Turpentine = mmax(reserves.Turpentine or 0, 1)
+        else
+            reserves.SwirledWax = mmax(reserves.SwirledWax or 0, 75)
+            reserves.SuperSmoothie = mmax(reserves.SuperSmoothie or 0, 50)
         end
     end
 
@@ -11765,31 +11797,32 @@ local GEAR_DAG = {
     { cat = "Accessory",  item = "Diamond Mask",          honey = 5000000000,  bees = 35, mats = { BlueExtract = 250, Oil = 150, Glitter = 100, Diamond = 5, ComfortingVial = 1 } },
     { cat = "Accessory",  item = "Crimson Guard",         honey = 200000000,   bees = 35, mats = { RedExtract = 100, Stinger = 100, Oil = 50, Glitter = 25 }, requiresVicious = true, requiresItem = { cat = "Accessory", item = "Diamond Mask" } },
     { cat = "Accessory",  item = "Petal Belt",            honey = 15000000000, bees = 35, mats = { SpiritPetal = 1, StarJelly = 25, Glitter = 50, Glue = 100 } },
-    { cat = "Accessory",  item = "Coconut Canister",      honey = 25000000000, bees = 35, mats = { TropicalDrink = 150, BlueExtract = 150, RedExtract = 150, RefreshingVial = 2 } },
+    { cat = "Accessory",  item = "Coconut Canister",      honey = 25000000000, bees = 35, mats = { Coconut = 250, TropicalDrink = 150, BlueExtract = 150, RedExtract = 150, RefreshingVial = 2 } },
     -- Pro 35->45 Rule: NEVER spend 50 Tropical Drinks + 100 Glue + 100 Oil on Coconut Clogs before owning Coconut Canister!
     { cat = "Accessory",  item = "Coconut Clogs",         honey = 10000000000, bees = 35, mats = { Coconut = 150, TropicalDrink = 50, Glue = 100, Oil = 100, RefreshingVial = 1 }, requiresItem = { cat = "Accessory", item = "Coconut Canister" } },
     { cat = "Sprinkler",  item = "Diamond Drenchers",     honey = 4444444444,  bees = 35 },
     { cat = "Sprinkler",  item = "The Supreme Saturator", honey = 55555555555, bees = 35 },
     { cat = "Collector",  item = "Petal Wand",            honey = 1500000000,    bees = 35, mats = { SpiritPetal = 1, StarJelly = 10, Glitter = 25, Enzymes = 75 }, requiresItem = { cat = "Accessory", item = "Petal Belt" } },
     -- Pro 2025/2026 Endgame Order: Tide Popper BEFORE Gummy Boots (never burn 500 Glue / 250 BE / 250 Glitter on Boots before Tide Popper!)
-    { cat = "Collector",  item = "Tide Popper",           honey = 2500000000000, bees = 35, mats = { BlueExtract = 1500, Stinger = 150, TropicalDrink = 150, SwirledWax = 75, SuperSmoothie = 50 }, buckoQuests = 250, requiresVicious = true },
+    { cat = "Collector",  item = "Tide Popper",           honey = 2500000000000, bees = 35, mats = { BlueExtract = 1500, Stinger = 150, TropicalDrink = 150, SwirledWax = 75, SuperSmoothie = 50, ComfortingVial = 3 }, buckoQuests = 250, requiresVicious = true },
     { cat = "Accessory",  item = "Gummy Boots",           honey = 100000000000,  bees = 35, mats = { Glue = 500, Glitter = 250, RedExtract = 250, BlueExtract = 250, SatisfyingVial = 1, MotivatingVial = 1 }, requiresItem = { cat = "Collector", item = "Tide Popper" } },
 }
 
 local PLANTER_DAG = {
-    { item = "Plastic Planter",    honey = 750000,       bees = 10, mats = { MagicBean = 3, SoftWax = 1 } },
-    { item = "Candy Planter",      honey = 5000000,      bees = 10, mats = { MagicBean = 5, Gumdrops = 30, JellyBeans = 3, SoftWax = 5 } },
-    { item = "Blue Clay Planter",  honey = 10000000,     bees = 15, mats = { MagicBean = 5, BlueExtract = 15, SoftWax = 20 } },
-    { item = "Red Clay Planter",   honey = 10000000,     bees = 15, mats = { MagicBean = 5, RedExtract = 15, SoftWax = 20 } },
-    { item = "Tacky Planter",      honey = 50000000,     bees = 15, mats = { MagicBean = 10, PurplePotion = 1, HardWax = 5, SoftWax = 20 } },
-    { item = "Pesticide Planter",  honey = 750000000,    bees = 20, mats = { MagicBean = 25, Neonberry = 25, Glue = 15, CausticWax = 3, HardWax = 10 } },
-    { item = "Hydroponic Planter", honey = 75000000000,  bees = 35, mats = { MagicBean = 75, BlueExtract = 750, SoftWax = 500, CausticWax = 25, SuperSmoothie = 5 } },
+    { item = "Plastic Planter",    honey = 750000,        bees = 10, mats = { MagicBean = 3, SoftWax = 1 } },
+    { item = "Candy Planter",      honey = 5000000,       bees = 10, mats = { MagicBean = 5, Gumdrops = 30, JellyBeans = 3, SoftWax = 5 } },
+    { item = "Blue Clay Planter",  honey = 10000000,      bees = 15, mats = { MagicBean = 5, BlueExtract = 15, SoftWax = 20 } },
+    { item = "Red Clay Planter",   honey = 10000000,      bees = 15, mats = { MagicBean = 5, RedExtract = 15, SoftWax = 20 } },
+    { item = "Tacky Planter",      honey = 50000000,      bees = 15, mats = { MagicBean = 10, PurplePotion = 1, HardWax = 5, SoftWax = 20 } },
+    { item = "Pesticide Planter",  honey = 750000000,     bees = 20, mats = { MagicBean = 25, Neonberry = 25, Glue = 15, CausticWax = 3, HardWax = 10 } },
+    { item = "Hydroponic Planter", honey = 750000000000,  bees = 35, mats = { MagicBean = 75, BlueExtract = 750, SoftWax = 500, CausticWax = 25, Turpentine = 1 } },
+    { item = "Petal Planter",      honey = 5000000000000, bees = 35, mats = { MagicBean = 100, Glitter = 100, SoftWax = 250, SwirledWax = 50, SuperSmoothie = 25 }, requiresItem = { cat = "Collector", item = "Tide Popper" } },
 }
 Hive.GEAR_DAG = GEAR_DAG
 Hive.PLANTER_DAG = PLANTER_DAG
 
--- Optimal End-Blue Ticket Event Order: Tabby (500) -> Cobalt (250, unlocks 5/5 Blue Booster!) -> Festive (500) ->
--- StarTreat #1 (1000 -> Gift Tabby!) -> Puppy (500) -> StarTreats (1000 -> Gift Gummy/Festive/Puppy/Vicious/Mythics!) -> Photon (500)
+-- Optimal End-Blue Ticket Event Order (Inv28 locked): Tabby (500) -> Cobalt (250) -> Photon (500) -> Festive (500) ->
+-- GoldEgg fallback (100 if Honey Mask unowned) -> StarTreat #1 (1000 -> Gift Tabby!) -> StarTreats (Gummy/Festive/Vicious/Mythics!)
 local TICKET_EVENT_ORDER = {
     { egg = "TabbyBee",   bee = "Tabby",   cost = 500 },
     { egg = "CobaltBee",  bee = "Cobalt",  cost = 250 },
@@ -12823,7 +12856,7 @@ function Hive.TickShopDAG()
             local invCnt = Cache.GetEggCount(exactKey) + (compactKey ~= exactKey and Cache.GetEggCount(compactKey) or 0) + Cache.GetEggCount(p.item)
             if invCnt > 0 then
                 ownedPermCount = ownedPermCount + 1
-            elseif not isPlanted and bees >= p.bees then
+            elseif not isPlanted and bees >= p.bees and (type(p.requiresItem) ~= "table" or Cache.HasItem(p.requiresItem.cat, p.requiresItem.item)) then
                 if Hive.CanAffordItem("Eggs", exactKey, p.honey, p.mats) then
                     if Hive.TryBuyItem("Eggs", exactKey, 1) then return true end
                 end
@@ -12846,7 +12879,7 @@ function Hive.TickShopDAG()
         if Hive.TryBuyItem("HiveSlot", "HiveSlot", 1) then return true end
     end
 
-    -- 6. Pro End-Blue Ticket Tent Event Bees & Star Treat Buyer (Tabby -> Cobalt -> Festive -> StarTreat(Tabby*) -> Puppy -> StarTreats -> Photon!)
+    -- 6. Pro End-Blue Ticket Tent Event Bees & Star Treat Buyer (Tabby -> Cobalt -> Photon -> Festive -> GoldEgg -> StarTreats!)
     local missingEventBee = false
     local savingEventTag = nil
     if Config.AutoEventBeeTickets then
@@ -16353,7 +16386,7 @@ function Arbiter.ShouldDeferSproutForPlanters(activePlanters, hasIdlePlanterInBa
 end
 
 local URGENT_HIVE_EGGS = {
-    "StarTreat", "TabbyBee", "CobaltBee", "FestiveBee", "PuppyBee", "PhotonBee", "ViciousBee", "GummyBee",
+    "StarTreat", "TabbyBee", "CobaltBee", "FestiveBee", "PuppyBee", "PhotonBee", "ViciousBee", "GummyBee", "WindyBee",
 }
 
 function Arbiter.HasUrgentHiveEventEgg(getEggFn)
@@ -16367,7 +16400,7 @@ function Arbiter.HasUrgentHiveEventEgg(getEggFn)
 end
 
 local IDLE_PLANTER_KEYS = {
-    "HydroponicPlanter", "PesticidePlanter", "TackyPlanter", "Blue ClayPlanter",
+    "HydroponicPlanter", "PetalPlanter", "PesticidePlanter", "TackyPlanter", "Blue ClayPlanter",
     "Red ClayPlanter", "CandyPlanter", "PlasticPlanter", "PaperPlanter", "TicketPlanter",
 }
 
@@ -16554,7 +16587,7 @@ local function RunP6FarmAndP7Upgrade()
             local platPosH = Nav.GetInstPosition(platH)
             local _, _, hrpH = Nav.GetCharParts()
             local nearHive = (platPosH ~= nil and hrpH ~= nil and (hrpH.Position - platPosH).Magnitude <= 38)
-            local hasEventOrStar = (Cache.GetEggCount("StarTreat") > 0 or Cache.GetEggCount("TabbyBee") > 0 or Cache.GetEggCount("CobaltBee") > 0 or Cache.GetEggCount("FestiveBee") > 0 or Cache.GetEggCount("PuppyBee") > 0 or Cache.GetEggCount("ViciousBee") > 0 or Cache.GetEggCount("GummyBee") > 0)
+            local hasEventOrStar = Arbiter.HasUrgentHiveEventEgg()
             local hasEgg = hasEventOrStar or ((Cache.GetBeeCount() < Cache.GetUnlockedCells()) and (Cache.GetEggCount("Basic") > 0 or Cache.GetEggCount("Gold") > 0 or Cache.GetEggCount("Silver") > 0 or Cache.GetEggCount("Mythic") > 0))
             local feedResP7 = nil
             if Quests and (Quests.QuestNeedsFeedItem ~= nil or (type(Quests.QuestNeedsFeedItems) == "table" and #Quests.QuestNeedsFeedItems > 0))
