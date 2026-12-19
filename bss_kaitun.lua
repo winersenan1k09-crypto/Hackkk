@@ -15554,13 +15554,16 @@ function Hive.TickBeequipsAndStickers()
 
                 local caseSize = tonumber(bq.CaseSize) or 1
                 local btMod = GetBeequipTypesModule()
+                local wantWaxNow = type(Quests.QuestNeedsWaxItems) == "table" and next(Quests.QuestNeedsWaxItems) ~= nil
+                local hasStgWax = wantWaxNow and type(bq.Storage) == "table" and #bq.Storage > 0
                 -- Pick highest-ranked unequipped Beequip that has a valid eligible unoccupied host bee!
                 local bestNorm = nil
                 local bestTarget = nil
                 local bestScore = -1
                 for _, rawEntry in pairs(caseList) do
                     local norm = Hive.NormalizeBeequipCaseEntry(rawEntry)
-                    if norm and not norm.isEquipped and norm.name ~= "" then
+                    local rawWax = (type(rawEntry) == "table" and type(rawEntry.File) == "table" and type(rawEntry.File.W) == "table") and #rawEntry.File.W or 0
+                    if norm and not norm.isEquipped and norm.name ~= "" and not (hasStgWax and rawWax >= 5) then
                         local basePri = BLUE_BEEQUIP_PRIORITY[norm.name] or ((Quests.QuestNeedsEquipBeequip or equippedCount < caseSize) and 35 or 0)
                         if basePri > 0 then
                             local reqFn = nil
@@ -15615,8 +15618,8 @@ function Hive.TickBeequipsAndStickers()
                         if stAct and stIds then
                             Net.Call2("BeequipEvent", stAct, { BeequipIDs = stIds }, 1.0)
                             if stAct == "Unequip" then
-                                twait(0.35)
-                                Net.Call2("BeequipEvent", "Store", { BeequipIDs = stIds }, 1.0)
+                                task.wait(0.35)
+                                Net.Call2("BeequipEvent", "Store", { BeequipIDs = stIds }, 0)
                             end
                             Cache.MarkDirty("Beequips")
                             Cache.MarkDirty("Honeycomb")
