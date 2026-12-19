@@ -7179,22 +7179,24 @@ function Mobs.ShouldUseFieldMobHover(monsterName)
 end
 
 -- Pure field-mob aerial hover position calculator (unit-testable!):
---   Werewolf               -> groundY+20.5 across Cactus/Pumpkin/Pine/WerewolfCave (clears giant leap 100%, anti-reset!)
---   Ladybug / Rhino Beetle -> groundY+12.5 (0 melee hits on brand-new accounts, Lv1 starter bees keep 100% DPS!)
---   Mantis/Scorpion/Spider -> groundY+21.5 (clears Mantis 18-19 stud vertical leaps 100%!)
+--   Werewolf               -> max(groundY+20.5, mobPos.Y+15.0) across Cactus/Pumpkin/Pine/WerewolfCave (clears giant leap 100%, anti-reset!)
+--   Ladybug / Rhino Beetle -> max(groundY+12.5, mobPos.Y+9.5) (clears elevated MushroomBush Y=9.3 & starter hives with 0 melee hits!)
+--   Mantis/Scorpion/Spider -> max(groundY+21.5, mobPos.Y+15.0) (clears elevated bushes & Mantis 18-19 stud vertical leaps 100%!)
 function Mobs.ComputeFieldMobHoverPos(mobPos, monsterName, fieldName, groundY)
     local g = tonumber(groundY) or (mobPos.Y - 3)
     if monsterName == "Werewolf" or (type(monsterName) == "string" and string.sub(monsterName, 1, 8) == "Werewolf") then
-        local hY = g + 20.5
+        local hY = math.max(g + 20.5, mobPos.Y + 15.0)
         local cx = math.max(-368, math.min(-126, mobPos.X))
         local cz = math.max(-242, math.min(-70, mobPos.Z))
         return Vector3.new(cx, hY, cz)
     end
     local hOff = 21.5
+    local minClear = 15.0
     if type(monsterName) == "string" and (string.sub(monsterName, 1, 7) == "Ladybug" or string.sub(monsterName, 1, 5) == "Rhino") then
         hOff = 12.5
+        minClear = 9.5
     end
-    local hY = g + hOff
+    local hY = math.max(g + hOff, mobPos.Y + minClear)
     local cand = Vector3.new(mobPos.X, hY, mobPos.Z)
     if fieldName then
         local cl = Nav.ClampToField(cand, fieldName, 6)
@@ -7332,6 +7334,9 @@ function Mobs.RunFieldMobLoop(preemptPriority)
                                 local aggroStart = clock()
                                 local aggroEnd = aggroStart + 6.0
                                 local aggStepAt = aggroStart
+                                -- Respect elevated spawners (e.g. MushroomBush Y=9.3 vs Mushroom Field Y=2.0) so aggro hover never dips into Ladybug hitbox!
+                                local spY = (sp.pos and sp.pos.Y) or mobGroundY
+                                local effAggroGroundY = mmax(mobGroundY, mmax(aggroTarget.Y, spY))
                                 while BSS.IsRunning() and clock() < aggroEnd do
                                     local monEarly = FindLiveFieldMonster(item.monster, item.field)
                                     if monEarly then break end
@@ -7339,8 +7344,8 @@ function Mobs.RunFieldMobLoop(preemptPriority)
                                     if not humA or not hrpA then break end
                                     if useMobHover and type(Nav.HoverStep) == "function" then
                                         local nowA = clock()
-                                        -- Hover at +9.5 above ground to wake spawner safely; dip briefly to +4.5 only if unwoken after 2.4s
-                                        local wakeY = ((nowA - aggroStart) >= 2.4 and (nowA - aggroStart) <= 3.1) and (mobGroundY + 4.5) or (mobGroundY + 9.5)
+                                        -- Hover at +9.5 above elevated spawner to wake safely; dip briefly to +5.5 only if unwoken after 2.4s
+                                        local wakeY = ((nowA - aggroStart) >= 2.4 and (nowA - aggroStart) <= 3.1) and (effAggroGroundY + 5.5) or (effAggroGroundY + 9.5)
                                         local aPos = Vector3.new(aggroTarget.X, wakeY, aggroTarget.Z)
                                         Nav.HoverStep(aPos, nowA - aggStepAt, 130)
                                         aggStepAt = nowA
@@ -9924,26 +9929,37 @@ function Quests.ComputeMemoryMatchStep(known, matched, totalTiles, firstTile)
     return nil
 end
 
--- Exact binary-verified ReplicatedStorage.MemoryMatchGameTypes dimensions & BonusChanceBadges!
+-- Exact binary-verified ReplicatedStorage.MemoryMatchGameTypes dimensions, GameType keys & BonusChanceBadges!
 local MEMORY_GAMES = {
     {
-        name = "Memory Match", gate = 10, cd = 7200, cost = 25000, tiles = 16, baseChances = 3,
+        name = "Memory Match", gameType = "Basic", gate = 10, cd = 7200, cost = 25000, tiles = 16, baseChances = 3,
         bonusBadges = { { "Clover", 2 }, { "Sunflower", 2 }, { "Pumpkin", 2 } },
     },
     {
-        name = "Mega Memory Match", gate = 15, cd = 14400, cost = 500000, tiles = 16, baseChances = 3,
+        name = "Mega Memory Match", gameType = "BadgeGuild", gate = 15, cd = 14400, cost = 500000, tiles = 16, baseChances = 3,
         bonusBadges = { { "Spider", 3 }, { "Cactus", 3 }, { "Sunflower", 3 } },
     },
     {
-        name = "Night Memory Match", gate = 30, cd = 28800, cost = 5000000, tiles = 16, baseChances = 3, nightOnly = true,
+        name = "Night Memory Match", gameType = "Night", gate = 30, cd = 28800, cost = 5000000, tiles = 16, baseChances = 3, nightOnly = true,
         bonusBadges = { { "Pineapple", 4 }, { "Dandelion", 4 }, { "Clover", 4 } },
     },
     {
-        name = "Extreme Memory Match", gate = 35, cd = 28800, cost = 25000000, tiles = 20, baseChances = 5,
+        name = "Extreme Memory Match", gameType = "35Zone", gate = 35, cd = 28800, cost = 25000000, tiles = 20, baseChances = 5,
         bonusBadges = { { "Spider", 5 }, { "Sunflower", 5 }, { "Pumpkin", 5 } },
     },
 }
 Quests.MEMORY_GAMES = MEMORY_GAMES
+
+-- Pure binary-verified MemoryMatch Start GameType resolver (reads Workspace.Toys[name].GameType.Value or falls back to mg.gameType!)
+function Quests.ResolveMemoryMatchGameType(mg, toyModel)
+    if toyModel ~= nil and type(toyModel.FindFirstChild) == "function" then
+        local gtObj = toyModel:FindFirstChild("GameType")
+        if gtObj ~= nil and type(gtObj.Value) == "string" and gtObj.Value ~= "" then
+            return gtObj.Value
+        end
+    end
+    return (type(mg) == "table" and type(mg.gameType) == "string" and mg.gameType ~= "") and mg.gameType or nil
+end
 
 function Quests.ComputeMemoryMatchChances(mg, badgesTbl)
     if type(mg) ~= "table" then return 3 end
@@ -10086,6 +10102,12 @@ function Quests.TickMemoryMatch(preemptPriority)
                     local afterTs = (stAfter and type(stAfter.ToyTimes) == "table" and tonumber(stAfter.ToyTimes[mg.name])) or 0
 
                     if okStart and afterTs > beforeTs then
+                        -- Binary-verified Gui.MemoryMatch.Start handshake: server drops ALL SelectTile calls until Action="Start" initializes the board!
+                        local gtName = Quests.ResolveMemoryMatchGameType(mg, rec.model)
+                        if gtName then
+                            Net.Call1("MemoryMatchEvent", { Action = "Start", GameType = gtName }, 0.25)
+                            twait(0.35)
+                        end
                         local known = {}
                         local matched = {}
                         local matchedPairs = 0
@@ -12076,11 +12098,12 @@ function Hive.ShouldBuyTicketNow(ticketCost, honey, honeyPerHour, tickets, missi
     if anyBridge then
         return true
     end
-    -- Never spend more than 5% of current Honey on a single Ticket (prevents trapping Honey below next gear cost!)
-    if cost > (h * 0.05) then return false end
+    -- Never spend more than 3.5% of current Honey OR 1.5 min of Honey/hr on a single non-bridge Ticket
+    -- (paired with 300s Shop cooldown -> caps max Ticket spend at <=30% of Honey/hr instead of 133% drain!)
+    if cost > (h * 0.035) then return false end
     local hph = tonumber(honeyPerHour) or 0
     if hph > 0 then
-        return cost <= (hph / 60) * 4
+        return cost <= (hph / 60) * 1.5
     end
     return cost <= (h * 0.02)
 end
@@ -12513,7 +12536,7 @@ function Hive.TickShopDAG()
     local savingForGear = holdForCol or wantBasicEgg or ((not nearEventBridge) and nextUnownedGearHoney <= honey * 2.5)
     local nextSlotCostT = (bees == unlocked and unlocked < 35) and Cache.GetHiveSlotCost(unlocked + 1) or 0
     local savingForSlotT = (not nearEventBridge) and nextSlotCostT > 0 and nextSlotCostT <= (honey * 2.5)
-    local tixCd = nearEventBridge and 0 or 180
+    local tixCd = nearEventBridge and 0 or 300
     local tixCost = Hive.GetEggHoneyCost("Ticket", st)
     if (now - Hive.LastTicketBuyAt) >= tixCd and Hive.ShouldBuyTicketNow(tixCost, honey, BSS.Stats.HoneyPerHour, curTix, missingEventBee, savingForGear or savingForSlotT, nextUnownedGearHoney, bees, unlocked, savingEventTag) then
         if Hive.CanAffordItem("Eggs", "Ticket", tixCost, nil) then
