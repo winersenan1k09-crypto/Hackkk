@@ -10487,8 +10487,9 @@ end
 -- 6. 3-Slot Planter+ Scheduler (4-Nectar Rotation + Bonus Drops + Condenser/Pot)
 -- Ordered from strongest to earliest owned planter
 local PLANTER_TIER = {
-    "Hydroponic Planter", "Petal Planter", "Festive Planter", "Pesticide Planter",
-    "Blue Clay Planter", "Red Clay Planter", "Tacky Planter",
+    "The Planter Of Plenty", "Hydroponic Planter", "Petal Planter", "Festive Planter",
+    "Heat-Treated Planter", "Pesticide Planter",
+    "Blue Clay Planter", "Tacky Planter", "Red Clay Planter",
     "Ticket Planter", "Sticker Planter",
     "Candy Planter", "Plastic Planter", "Paper Planter",
 }
@@ -10507,6 +10508,7 @@ local BLUE_NECTAR_ORDER = { "Comforting", "Motivating", "Satisfying", "Refreshin
 -- Hydroponic (+50% Blue), Petal (+50% White), Heat-Treated (+50% Red), Pesticide (+30% Strawberry/Spider/Bamboo),
 -- Blue Clay (+25% Blue), Red Clay (+25% Red), Tacky (+25% Starter Zone), Candy (+25% Strawberry/Pineapple/Coconut)!
 local PLANTER_FIELD_AFFINITY = {
+    ["The Planter Of Plenty"]= { ["Pepper Patch"] = 0.50, ["Stump Field"] = 0.50, ["Coconut Field"] = 0.50, ["Mountain Top Field"] = 0.50 },
     ["Hydroponic Planter"]   = { ["Pine Tree Forest"] = 0.50, ["Bamboo Field"] = 0.50, ["Blue Flower Field"] = 0.50, ["Stump Field"] = 0.50 },
     ["Heat-Treated Planter"] = { ["Rose Field"] = 0.50, ["Strawberry Field"] = 0.50, ["Mushroom Field"] = 0.50, ["Pepper Patch"] = 0.50 },
     ["Blue Clay Planter"]    = { ["Pine Tree Forest"] = 0.25, ["Bamboo Field"] = 0.25, ["Blue Flower Field"] = 0.25, ["Stump Field"] = 0.25 },
@@ -10549,18 +10551,24 @@ function Quests.GetPlanterFieldGrowthBonus(planterName, fieldName)
 end
 
 local function PickBestPlanterForField(ownedPlanters, targetField)
-    -- Pass 1: highest-tier owned planter WITH highest field growth-speed bonus (e.g. Pesticide +30% in Spider, Tacky +25% in Sunflower, Blue Clay +25% in Pine Tree!)
+    -- Pass 1: highest-tier owned planter WITH highest field growth-speed bonus (+50% > +30% > +25%),
+    -- EXCEPT never let weak Candy Planter (+25%) steal a slot from rare consumables (Festive/Ticket/Sticker Planter)!
+    local hasConsumableAboveCandy = ownedPlanters["Festive Planter"] or ownedPlanters["Ticket Planter"] or ownedPlanters["Sticker Planter"]
     local bestP = nil
     local bestBonus = 0
     for i = 1, #PLANTER_TIER do
         local pName = PLANTER_TIER[i]
-        if ownedPlanters[pName] then
+        if ownedPlanters[pName] and not (hasConsumableAboveCandy and pName == "Candy Planter") then
             local bns = Quests.GetPlanterFieldGrowthBonus(pName, targetField)
             if bns > bestBonus then
                 bestBonus = bns
                 bestP = pName
             end
         end
+    end
+    -- Festive Planter (x3 Nectar + rare loot) beats mid-tier +25%/+30% planters; only yields to +50% Endgame planters!
+    if ownedPlanters["Festive Planter"] and bestBonus < 0.50 then
+        return "Festive Planter"
     end
     if bestP then return bestP end
     -- Pass 2: highest-tier owned planter available
@@ -10807,9 +10815,10 @@ function Quests.SelectNextPlanterPlacement(ownedPlanters, activeFields, nectarSe
     -- ALWAYS match their +25%..+30% growth-speed field inside NECTAR_FIELDS[wantNectar]!
     local targetField = nil
     local cands = NECTAR_FIELDS[wantNectar]
-    local hasStrongGrowthPlanter = ownedPlanters["Hydroponic Planter"] or ownedPlanters["Petal Planter"]
+    local hasStrongGrowthPlanter = ownedPlanters["The Planter Of Plenty"] or ownedPlanters["Hydroponic Planter"]
+        or ownedPlanters["Petal Planter"] or ownedPlanters["Heat-Treated Planter"]
         or ownedPlanters["Pesticide Planter"] or ownedPlanters["Blue Clay Planter"]
-        or ownedPlanters["Red Clay Planter"] or ownedPlanters["Tacky Planter"]
+        or ownedPlanters["Tacky Planter"] or ownedPlanters["Red Clay Planter"]
     local onlyAffinityPlanters = false
     local anyOwnedPlanter = false
     for pKey, isOwnedP in pairs(ownedPlanters) do
@@ -16644,9 +16653,9 @@ function Arbiter.HasUrgentHiveEventEgg(getEggFn)
 end
 
 local IDLE_PLANTER_KEYS = {
-    "HydroponicPlanter", "PetalPlanter", "FestivePlanter", "PesticidePlanter", "TackyPlanter",
-    "Blue ClayPlanter", "Red ClayPlanter", "TicketPlanter", "StickerPlanter",
-    "CandyPlanter", "PlasticPlanter", "PaperPlanter",
+    "PlentyPlanter", "HydroponicPlanter", "PetalPlanter", "FestivePlanter", "Heat-TreatedPlanter",
+    "PesticidePlanter", "Blue ClayPlanter", "TackyPlanter", "Red ClayPlanter",
+    "TicketPlanter", "StickerPlanter", "CandyPlanter", "PlasticPlanter", "PaperPlanter",
 }
 
 local function HasIdlePlanterInInventory()
