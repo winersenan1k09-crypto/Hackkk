@@ -10487,8 +10487,9 @@ end
 -- 6. 3-Slot Planter+ Scheduler (4-Nectar Rotation + Bonus Drops + Condenser/Pot)
 -- Ordered from strongest to earliest owned planter
 local PLANTER_TIER = {
-    "Hydroponic Planter", "Petal Planter", "Pesticide Planter",
+    "Hydroponic Planter", "Petal Planter", "Festive Planter", "Pesticide Planter",
     "Blue Clay Planter", "Red Clay Planter", "Tacky Planter",
+    "Ticket Planter", "Sticker Planter",
     "Candy Planter", "Plastic Planter", "Paper Planter",
 }
 
@@ -10876,6 +10877,10 @@ end
 function Quests.ShouldHarvestPlanter(growthPct, isSmoking, isBonusSlot, minBlueNectarSec, isFastPlanter, isQuestPlanterField, hasPendingQuestPlanterField, needsFullHarvest, planterName)
     if isSmoking and Quests.QuestNeedsPuffshrooms then return true end
     if growthPct >= 1.0 then return true end
+    -- Rare one-time consumables (Ticket/Festive/Sticker Planter): NEVER early-destroy before 100% (protects Tickets, Puffshroom & x3 Nectar payout!)
+    if planterName == "Ticket Planter" or planterName == "Festive Planter" or planterName == "Sticker Planter" then
+        return false
+    end
     local fullOnly = (needsFullHarvest == true)
     -- Fast finish ONLY for literal Dapper Bear "Collect Tokens from Planters" (DBQuest1/2) — NEVER burn Paper Planter at 25% when quest needs SoftWax/Puffshrooms!
     if not isBonusSlot and isFastPlanter == true then
@@ -11095,9 +11100,6 @@ function Quests.TickPlantersAndNectars(preemptPriority)
     -- 2. Plant into free slot (max 3 active planters)
     if activeCount < 3 then
         local owned = {}
-        if Cache.GetEggCount("TicketPlanter") > 0 or Cache.GetEggCount("Ticket Planter") > 0 then
-            owned["Ticket Planter"] = true
-        end
         for i = 1, #PLANTER_TIER do
             local pName = PLANTER_TIER[i]
             local exactKey = Cache.ResolvePlanterEggKey(pName)
@@ -15404,6 +15406,90 @@ function Hive.PickQuestWaxTarget(waxNeedMap, beequips, honeycomb, getEggFn, isPe
     return nil, nil, nil, nil
 end
 
+-- Pure Beequip Storage <-> Case Swap Planner (Tovek v3 BeequipInspector.luau verified: MoveToCase / Unequip / Store!):
+-- 1) When Case has a free slot (#Case < CaseSize) and Storage is non-empty, pulls best Beequip into Case (preferring <5 wax when quest needs Wax).
+-- 2) When Case is full & has ZERO waxable Beequips while a quest needs SoftWax/HardWax (owned >= 1) and Storage holds a fresh (<5 wax) non-permanent
+--    Beequip (with Storage room), safely un-equips & stores a 5/5-maxed non-exclusive Case Beequip to unblock quest waxing (e.g. DBQuest4 HardWax)!
+function Hive.PickBeequipStorageAction(waxNeedMap, beequips, honeycomb, getEggFn, isPermanentFn)
+    if type(beequips) ~= "table" then return nil, nil, nil, nil end
+    local caseList = type(beequips.Case) == "table" and beequips.Case or {}
+    local storageList = type(beequips.Storage) == "table" and beequips.Storage or {}
+    if #storageList == 0 then return nil, nil, nil, nil end
+
+    local caseSize = tonumber(beequips.CaseSize) or 0
+    local storageSize = tonumber(beequips.StorageSize) or 10
+    local needSoft = type(waxNeedMap) == "table" and (tonumber(waxNeedMap.SoftWax) or 0) or 0
+    local needHard = type(waxNeedMap) == "table" and (tonumber(waxNeedMap.HardWax) or 0) or 0
+    local wantWax = (needSoft > 0 and (getEggFn and getEggFn("SoftWax") or 0) >= 1)
+        or (needHard > 0 and (getEggFn and getEggFn("HardWax") or 0) >= 1)
+
+    local bestMoveIds, bestMoveName, bestMoveScore = nil, nil, -1e9
+    local hasWaxableInStorage = false
+    for i = 1, #storageList do
+        local rawS = storageList[i]
+        if type(rawS) == "table" then
+            local f = type(rawS.File) == "table" and rawS.File or rawS
+            local ids = type(rawS.IDs) == "table" and rawS.IDs or (type(f.IDs) == "table" and f.IDs or nil)
+            if ids then
+                local bName = tostring(f.T or f.Type or rawS.Type or rawS.Name or "")
+                local waxCnt = type(f.W) == "table" and #f.W or 0
+                local isPerm = (f.Permanent == true) or (f.P == true)
+                    or (bName == "Reindeer Antlers" or bName == "Festive Wreath")
+                    or (type(isPermanentFn) == "function" and isPermanentFn(bName) == true)
+                local canWax = (not isPerm) and waxCnt < 5
+                if canWax then hasWaxableInStorage = true end
+                local sc = (wantWax and canWax and 1000 or 0) + (BLUE_BEEQUIP_PRIORITY[bName] or 10) - waxCnt
+                if sc > bestMoveScore then
+                    bestMoveScore = sc
+                    bestMoveIds = ids
+                    bestMoveName = bName
+                end
+            end
+        end
+    end
+    if not bestMoveIds then return nil, nil, nil, nil end
+
+    -- Case 1: Case has a free slot -> move Beequip straight from Storage -> Case!
+    if #caseList < caseSize then
+        return "MoveToCase", bestMoveIds, bestMoveName, "fill_free_case_slot"
+    end
+
+    -- Case 2: Case is full; swap out a 5/5-maxed non-exclusive Case Beequip ONLY when quest needs Wax & Storage has a waxable Beequip!
+    if wantWax and hasWaxableInStorage and #storageList < storageSize and type(honeycomb) == "table" then
+        local victimIds, victimName, victimEq = nil, nil, false
+        for i = 1, #caseList do
+            local norm = Hive.NormalizeBeequipCaseEntry(caseList[i])
+            if norm and type(norm.ids) == "table" then
+                local bqFile = type(caseList[i].File) == "table" and caseList[i].File or nil
+                if not bqFile and norm.isEquipped and norm.bx and norm.by then
+                    local rawCell = LookupRawHiveCell(honeycomb, norm.bx, norm.by)
+                    local eqArr = type(rawCell) == "table" and type(rawCell.Equips) == "table" and rawCell.Equips or nil
+                    bqFile = eqArr and type(eqArr[1]) == "table" and eqArr[1] or nil
+                end
+                local bName = tostring((bqFile and (bqFile.T or bqFile.Type)) or norm.name or "")
+                local waxCnt = (bqFile and type(bqFile.W) == "table") and #bqFile.W or 0
+                local isPerm = (bqFile and (bqFile.Permanent == true or bqFile.P == true))
+                    or (bName == "Reindeer Antlers" or bName == "Festive Wreath")
+                    or (type(isPermanentFn) == "function" and isPermanentFn(bName) == true)
+                if (not isPerm) and waxCnt >= 5 then
+                    victimIds = norm.ids
+                    victimName = bName
+                    victimEq = norm.isEquipped == true
+                    break
+                end
+            end
+        end
+        if victimIds then
+            if victimEq then
+                return "Unequip", victimIds, victimName, "wax_swap_unequip"
+            end
+            return "Store", victimIds, victimName, "wax_swap_store"
+        end
+    end
+
+    return nil, nil, nil, nil
+end
+
 local function GetBeequipTypesModule()
     local rs = BSS.Svc and BSS.Svc.RS
     local bqF = rs and rs:FindFirstChild("Beequips")
@@ -15524,6 +15610,25 @@ function Hive.TickBeequipsAndStickers()
                             Cache.MarkDirty("Quests")
                             BSS.Log("INFO", "Quest Wax applied " .. waxKey .. " on " .. tostring(wName) .. " (" .. tostring(wx) .. "," .. tostring(wy) .. ")")
                         end
+                    else
+                        local stAct, stIds, stName, stWhy = Hive.PickBeequipStorageAction(Quests.QuestNeedsWaxItems, bq, st.Honeycomb, Cache.GetEggCount, permFn)
+                        if stAct and stIds then
+                            Net.Call2("BeequipEvent", stAct, { BeequipIDs = stIds }, 1.0)
+                            if stAct == "Unequip" then
+                                twait(0.35)
+                                Net.Call2("BeequipEvent", "Store", { BeequipIDs = stIds }, 1.0)
+                            end
+                            Cache.MarkDirty("Beequips")
+                            Cache.MarkDirty("Honeycomb")
+                            BSS.Log("INFO", "Beequip " .. stAct .. " " .. tostring(stName) .. " [" .. tostring(stWhy) .. "]")
+                        end
+                    end
+                elseif type(bq.Storage) == "table" and #bq.Storage > 0 and #caseList < caseSize then
+                    local stAct2, stIds2, stName2, stWhy2 = Hive.PickBeequipStorageAction(Quests.QuestNeedsWaxItems, bq, st.Honeycomb, Cache.GetEggCount, nil)
+                    if stAct2 == "MoveToCase" and stIds2 then
+                        Net.Call2("BeequipEvent", "MoveToCase", { BeequipIDs = stIds2 }, 1.0)
+                        Cache.MarkDirty("Beequips")
+                        BSS.Log("INFO", "Beequip MoveToCase " .. tostring(stName2) .. " [" .. tostring(stWhy2) .. "]")
                     end
                 end
             end
@@ -16536,8 +16641,9 @@ function Arbiter.HasUrgentHiveEventEgg(getEggFn)
 end
 
 local IDLE_PLANTER_KEYS = {
-    "HydroponicPlanter", "PetalPlanter", "PesticidePlanter", "TackyPlanter", "Blue ClayPlanter",
-    "Red ClayPlanter", "CandyPlanter", "PlasticPlanter", "PaperPlanter", "TicketPlanter",
+    "HydroponicPlanter", "PetalPlanter", "FestivePlanter", "PesticidePlanter", "TackyPlanter",
+    "Blue ClayPlanter", "Red ClayPlanter", "TicketPlanter", "StickerPlanter",
+    "CandyPlanter", "PlasticPlanter", "PaperPlanter",
 }
 
 local function HasIdlePlanterInInventory()
