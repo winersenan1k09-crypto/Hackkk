@@ -7913,8 +7913,10 @@ local Quests = {
     QuestNeedsPlanterTokens = false,
     QuestNeedsPlanterFullHarvest = false,
     QuestNeedsPlanterFields = {},
+    QuestNeedsFallingCoconuts = false,
     LastQuestActiveItemAt = -1e9,
     LastQuestBeanAt = -1e9,
+    LastQuestCoconutAt = -1e9,
     LastAntPassShrineAt = -1e9,
     LastWindShrineAt = -1e9,
     QuestMonsterSet = {},
@@ -8532,6 +8534,7 @@ local function ResetQuestHints()
     Quests.QuestNeedsShareBeans = false
     Quests.QuestNeedsEquipBeequip = false
     Quests.QuestNeedsDapperPurchases = false
+    Quests.QuestNeedsFallingCoconuts = false
     Quests.QuestNeedsFeedItem = nil
     table.clear(Quests.QuestNeedsFeedItems)
     table.clear(Quests.QuestNeedsWaxItems)
@@ -8688,7 +8691,7 @@ local FEED_ITEMS_SET = {
     SunflowerSeed = true, Bitterberry = true, Neonberry = true, MoonCharm = true,
 }
 
--- Active field-usable consumables required by Spirit Bear / Dapper Bear story quests (ONLY triggered when quest asks!)
+-- Active field-usable consumables required by Spirit Bear / Science Bear / Dapper Bear story quests (Tovek v3 EggTypes verified!)
 local QUEST_ACTIVE_USE_ITEMS = {
     FieldDice = "Field Dice",
     MagicBean = "Magic Bean",
@@ -8697,6 +8700,10 @@ local QUEST_ACTIVE_USE_ITEMS = {
     TropicalDrink = "Tropical Drink",
     BlueExtract = "Blue Extract",
     RedExtract = "Red Extract",
+    Oil = "Oil",
+    Enzymes = "Enzymes",
+    Glue = "Glue",
+    Stinger = "Stinger",
 }
 
 local BADGE_SET_TO_FIELD = {
@@ -9149,6 +9156,12 @@ local function ApplyTaskToScores(taskDef, prog, weight, scores, bees, progRow, s
             -- Generic ANY-monster task (e.g. Science Bear #21 "Limits of Language" Defeat Monsters /50!)
             Quests.RegisterGenericMonsterQuest(bees, weight, unfinishedCount)
         end
+    elseif tType == "Get Score" and taskDef.Challenge == "AntChallenge" then
+        if bees >= 20 then
+            Quests.QuestNeedsAntChallenge = true
+        end
+    elseif tType == "Catch Falling Coconuts" then
+        Quests.QuestNeedsFallingCoconuts = true
     elseif tType == "Discover Bees" then
         local reqDisc = tonumber(taskDef.Amount) or 25
         if reqDisc > (Quests.QuestNeedsDiscoverBees or 0) then
@@ -9471,12 +9484,33 @@ function Quests.PickSafeWindShrineDonation(list, getEggFn)
 end
 
 -- Pure Quest Active-Item Use Guard (unit-testable!):
--- Allows Field Dice / Magic Bean / Cloud Vial / Extract ONLY when an active core quest explicitly requires it & player is inside an accessible field!
-function Quests.ShouldUseQuestActiveItem(spec, haveCount, inFarmField, bagPct)
+-- Allows Field Dice / Magic Bean / Cloud Vial / Extract / Oil / Enzymes / Glue / Stinger ONLY when an active core quest explicitly requires it;
+-- protects the 245..249 Stinger threshold right before Vicious Bee claim so Science Bear #26 never delays Vicious Bee!
+function Quests.ShouldUseQuestActiveItem(spec, haveCount, inFarmField, bagPct, hasVicious)
     if type(spec) ~= "table" or type(spec.activeName) ~= "string" then return false end
     if not inFarmField then return false end
     if (tonumber(bagPct) or 0) >= 0.88 then return false end
-    return (tonumber(haveCount) or 0) >= 1
+    local have = tonumber(haveCount) or 0
+    if have < 1 then return false end
+    if spec.eggKey == "Stinger" and hasVicious == false and have >= 245 and have < 250 then
+        return false
+    end
+    return true
+end
+
+-- Pure Spirit Bear "Catch Falling Coconuts" Dropper Guard (Tovek v3 EggTypes.Coconut UseCooldown=10, 04_farm_tokens catches green WarningDisk!):
+-- Protects Coconut Canister (250) / Clogs (150) when Honey is close (>=15B / >=6B); otherwise drops surplus Coconuts (>=25) in farm fields!
+function Quests.ShouldDropQuestCoconut(questNeedsCoconuts, coconutCount, inFarmField, bagPct, hasCocoCanister, hasCocoClogs, curHoney)
+    if questNeedsCoconuts ~= true or not inFarmField then return false end
+    if (tonumber(bagPct) or 0) >= 0.85 then return false end
+    local have = tonumber(coconutCount) or 0
+    local h = tonumber(curHoney) or 0
+    if hasCocoCanister == true and hasCocoClogs == true then
+        return have >= 5
+    elseif hasCocoCanister == true then
+        return have > 150 or (have >= 25 and h < 6000000000)
+    end
+    return have > 250 or (have >= 25 and h < 15000000000)
 end
 
 -- Pure Safe Surplus Magic Bean Sprout Planter Guard (unit-testable!):
@@ -9665,18 +9699,39 @@ function Quests.ExecuteSpecialHandlers(preemptPriority)
         end
     end
 
-    -- 3. Quest Active Consumable Use (Spirit Bear #6/#9/#12/#14/#17/#18 & DBQuest6/8: Field Dice, Magic Bean, Cloud Vial!)
+    -- 3. Quest Active Consumable Use (Spirit/Science/Dapper: Field Dice, Magic Bean, Cloud Vial, Extracts, Oil, Enzymes, Glue, Stinger!)
     if Quests.QuestNeedsUseActiveItem and (clock() - Quests.LastQuestActiveItemAt) >= 8.0 then
         local uSpec = Quests.QuestNeedsUseActiveItem
         local _, _, hrpU = Nav.GetCharParts()
         local curF = hrpU and Nav.FindFieldAtPosition(hrpU.Position) or nil
         local bagPctU = (BSS.Farm and type(BSS.Farm.GetBagPct) == "function") and BSS.Farm.GetBagPct() or 0
-        if Quests.ShouldUseQuestActiveItem(uSpec, Cache.GetEggCount(uSpec.eggKey), curF ~= nil, bagPctU) then
+        local _, _, _, vicU = Cache.CountBeesAndStats()
+        if Quests.ShouldUseQuestActiveItem(uSpec, Cache.GetEggCount(uSpec.eggKey), curF ~= nil, bagPctU, (vicU > 0) or Cache.HasItem("Eggs", "ViciousBee")) then
             Quests.LastQuestActiveItemAt = clock()
             local okU = Net.Call1("PlayerActivesCommand", { Name = uSpec.activeName }, 3.0)
             if okU then
                 Cache.MarkDirty("Eggs")
                 BSS.Log("INFO", "Quest used active item: " .. uSpec.activeName .. " in " .. tostring(curF))
+                return true
+            end
+        end
+    end
+
+    -- 3c. Spirit Bear "Catch Falling Coconuts" (drops Coconut active every 11s -> 04_farm_tokens catches green WarningDisk automatically!)
+    if Quests.QuestNeedsFallingCoconuts and (clock() - Quests.LastQuestCoconutAt) >= 11.0 then
+        local _, _, hrpC = Nav.GetCharParts()
+        local curFC = hrpC and Nav.FindFieldAtPosition(hrpC.Position) or nil
+        local bagPctC = (BSS.Farm and type(BSS.Farm.GetBagPct) == "function") and BSS.Farm.GetBagPct() or 0
+        if Quests.ShouldDropQuestCoconut(
+            true, Cache.GetEggCount("Coconut"), curFC ~= nil, bagPctC,
+            Cache.HasItem("Accessory", "Coconut Canister"),
+            Cache.HasItem("Accessory", "Coconut Clogs"),
+            Cache.GetHoney()
+        ) then
+            Quests.LastQuestCoconutAt = clock()
+            if Net.Call1("PlayerActivesCommand", { Name = "Coconut" }, 3.0) then
+                Cache.MarkDirty("Eggs")
+                BSS.Log("INFO", "Quest dropped Falling Coconut in " .. tostring(curFC))
                 return true
             end
         end
