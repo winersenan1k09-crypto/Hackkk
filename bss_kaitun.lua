@@ -3005,21 +3005,46 @@ function Farm.GetBagPct()
     return mmin(1.5, mmax(0, pol / cap))
 end
 
+-- Pure Tovek v3 LocalBalloons.luau ownership check (L14-17: child.PlayerName StringValue == LocalPlayer.Name):
+-- Strictly rejects other players' FieldBalloons/HiveBalloons in crowded Pine Tree servers (only allows nameless mocks!).
+function Farm.IsOwnBalloonModel(model, lpName)
+    if not model then return false end
+    local pn = model:FindFirstChild("PlayerName")
+    if pn and pn.Value ~= nil and tostring(pn.Value) ~= "" then
+        return type(lpName) == "string" and lpName ~= "" and tostring(pn.Value) == lpName
+    end
+    return true
+end
+
+-- Pure HiveBalloon XZ-column spatial check (unit-testable!):
+-- Hive Balloons float +15..+45 studs vertically ABOVE own hive platform while adjacent neighbor hives are ~18-20 studs horizontally away!
+function Farm.IsBalloonOverHive(bodyPos, hivePos)
+    if not bodyPos or not hivePos then return false end
+    local dx = bodyPos.X - hivePos.X
+    local dz = bodyPos.Z - hivePos.Z
+    local dy = bodyPos.Y - hivePos.Y
+    return (dx * dx + dz * dz) <= 196 and dy >= -8 and dy <= 65
+end
+
 function Farm.HasOwnHiveBalloon()
     local ws = Svc.Workspace
     local bals = ws and ws:FindFirstChild("Balloons")
     local hb = bals and bals:FindFirstChild("HiveBalloons")
     if not hb then return false end
+    local lpName = BSS.LP and BSS.LP.Name or ""
     local ownPlat = Cache.GetOwnHivePlatform()
     local hivePos = Nav.GetInstPosition(ownPlat)
-    if not hivePos then return false end
     local kids = hb:GetChildren()
     for i = 1, #kids do
         local m = kids[i]
-        local body = m:FindFirstChild("BalloonBody") or m:FindFirstChildWhichIsA("BasePart")
-        if body then
-            local d = (body.Position - hivePos).Magnitude
-            if d <= 28 then
+        local pn = m:FindFirstChild("PlayerName")
+        if pn and pn.Value ~= nil and tostring(pn.Value) ~= "" then
+            if lpName ~= "" and tostring(pn.Value) == lpName then
+                return true
+            end
+        elseif hivePos then
+            local body = m:FindFirstChild("BalloonBody") or m:FindFirstChildWhichIsA("BasePart")
+            if body and Farm.IsBalloonOverHive(body.Position, hivePos) then
                 return true
             end
         end
@@ -3033,19 +3058,22 @@ function Farm.GetBestFieldBalloonPos(fieldName)
     local bals = ws and ws:FindFirstChild("Balloons")
     local fb = bals and bals:FindFirstChild("FieldBalloons")
     if not fb then return nil end
+    local lpName = BSS.LP and BSS.LP.Name or ""
     local kids = fb:GetChildren()
     local bestPos = nil
     local bestY = 1e9
     for i = 1, #kids do
         local m = kids[i]
-        local body = m:FindFirstChild("BalloonBody") or m:FindFirstChildWhichIsA("BasePart")
-        if body then
-            local p = body.Position
-            local groundP = Vector3.new(p.X, p.Y - 12, p.Z)
-            if Nav.IsPointInField(Vector3.new(p.X, (Cache.Fields[fieldName] and Cache.Fields[fieldName].pos.Y) or p.Y, p.Z), fieldName, 2) then
-                if p.Y < bestY then
-                    bestY = p.Y
-                    bestPos = groundP
+        if Farm.IsOwnBalloonModel(m, lpName) then
+            local body = m:FindFirstChild("BalloonBody") or m:FindFirstChildWhichIsA("BasePart")
+            if body then
+                local p = body.Position
+                local groundP = Vector3.new(p.X, p.Y - 12, p.Z)
+                if Nav.IsPointInField(Vector3.new(p.X, (Cache.Fields[fieldName] and Cache.Fields[fieldName].pos.Y) or p.Y, p.Z), fieldName, 2) then
+                    if p.Y < bestY then
+                        bestY = p.Y
+                        bestPos = groundP
+                    end
                 end
             end
         end
@@ -3875,7 +3903,8 @@ function Farm.ScanFieldTargets(fieldName, myPos)
                 local colW = p.Color
                 if colW and colW.G >= 0.75 and colW.B <= 0.55 and colW.R <= 0.65 then
                     -- Binary-verified LocalFX.FallingCoconut friendly green disk (50,255,50 or 135,255,99); strictly rejects hostile red!
-                    part = p; pKind = "FriendlyCoconut"; pBase = 1050
+                    local needCocoW = BSS.Quests and BSS.Quests.QuestNeedsFallingCoconuts == true
+                    part = p; pKind = "FriendlyCoconut"; pBase = needCocoW and 1350 or 1050
                 end
             elseif Config.AutoPopBubbles and (pName == "Bubble" or pName == "GoldenBubble" or pName == "GoldBubble") then
                 part = p:IsA("BasePart") and p or p:FindFirstChildWhichIsA("BasePart")
