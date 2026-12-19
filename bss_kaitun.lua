@@ -7892,6 +7892,8 @@ local Quests = {
     QuestNeedsShareBeans = false,
     QuestNeedsEquipBeequip = false,
     QuestNeedsDapperPurchases = false,
+    MeetDapperTries = 0,
+    MeetDapperRetryAt = 0,
     QuestNeedsFeedItem = nil,
     QuestNeedsFeedItems = {},
     QuestNeedsWaxItems = {},
@@ -8297,8 +8299,7 @@ local function TryDeliverTranslator(st, bees, preemptPriority)
 end
 
 -- Pure live+mock MetDapper flag check (Tovek v3 DapperBearInit.luau L177-210!):
--- Firing SelectNPCOption("MeetDapper") BEFORE accepting DBQuest1 grants FREE BeequipCase (+5 CaseSize) + 3x TicketPlanter!
--- NEVER accept DBQuest1/2 before MeetDapper fires or DBQuest2's +1 CaseSlot permanently locks CaseSize>0 out of the +5 Case!
+-- Firing SelectNPCOption("MeetDapper") grants 3x FREE TicketPlanter (+ BeequipCase ONLY while CaseSize <= 0)!
 function Quests.NeedsMeetDapper(st, hasDapperAccess)
     if hasDapperAccess ~= true or type(st) ~= "table" then return false end
     local stTools = Cache.GetMod("StatTools")
@@ -8316,16 +8317,27 @@ function Quests.NeedsMeetDapper(st, hasDapperAccess)
     return true
 end
 
+-- Pure Dapper quest-accept gate (unit-testable!): hold Dapper quest acceptance ONLY while the +5 BeequipCase is still claimable
+-- (CaseSize <= 0) and MeetDapper has been tried < 3 times -> a server-rejected MeetDapper can NEVER lock Dapper quests forever!
+function Quests.ShouldGateDapperForMeet(needsMeet, caseSize, tries)
+    if needsMeet ~= true then return false end
+    if (tonumber(tries) or 0) >= 3 then return false end
+    return (tonumber(caseSize) or 0) <= 0
+end
+
 local function TryMeetDapper(st, hasDapperAccess, preemptPriority)
     if not Quests.NeedsMeetDapper(st, hasDapperAccess) then return false end
+    if (Quests.MeetDapperTries or 0) >= 3 or clock() < (Quests.MeetDapperRetryAt or 0) then return false end
     local npcRec = Cache.Toys["Dapper Bear"] or Cache.NPCs["Dapper Bear"]
     if not npcRec or not npcRec.pos then return false end
     if Nav.TravelTo(npcRec.pos + Vector3.new(0, 3, 0), 16, preemptPriority) then
+        Quests.MeetDapperTries = (Quests.MeetDapperTries or 0) + 1
+        Quests.MeetDapperRetryAt = clock() + 600 * Quests.MeetDapperTries
         Net.Call1("SelectNPCOption", "MeetDapper", 1.0)
         Cache.MarkDirty("Flags")
         Cache.MarkDirty("Eggs")
         Cache.MarkDirty("Beequips")
-        BSS.Log("INFO", "Met Dapper Bear (MeetDapper -> BeequipCase + 3x TicketPlanter!)")
+        BSS.Log("INFO", "MeetDapper fired (try " .. tostring(Quests.MeetDapperTries) .. "/3 -> 3x TicketPlanter)")
         return true
     end
     return false
@@ -8429,19 +8441,20 @@ function Quests.TickQuestTalkAndTurnIn(preemptPriority)
     local compTbl = type(qState) == "table" and qState.Completed or nil
     local hasBuckoTrans = Quests.HasNPCTranslator(st, "Bucko Bee")
     local hasDapperAcc = Cache.HasDapperShopAccess()
-    -- Trigger MeetDapper FIRST before accepting ANY Dapper Bear quest (protects +5 BeequipCase slots & claims 3x FREE TicketPlanters!)
+    -- Trigger MeetDapper (3x FREE TicketPlanters; +5 BeequipCase only while CaseSize<=0) with 3-try backoff so it never loops!
     local dapperNeedsMeet = Quests.NeedsMeetDapper(st, hasDapperAcc)
     if dapperNeedsMeet and TryMeetDapper(st, hasDapperAcc, preemptPriority) then
         didAction = true
-        dapperNeedsMeet = false
     end
+    local caseSzD = (type(st.Beequips) == "table" and tonumber(st.Beequips.CaseSize)) or 0
+    local gateDapper = Quests.ShouldGateDapperForMeet(dapperNeedsMeet, caseSzD, Quests.MeetDapperTries)
     local focusSr = Config.FocusBlueSpeedrun ~= false
     local curPhase = BSS.Stats.Phase
     local hasTideAcc = Cache.HasItem("Collector", "Tide Popper")
     for i = 1, #QUEST_NPCS do
         BSS.TouchHeartbeat("P5_Quests")
         local spec = QUEST_NPCS[i]
-        if bees >= spec.gate and not (spec.npc == "Dapper Bear" and dapperNeedsMeet) then
+        if bees >= spec.gate and not (spec.npc == "Dapper Bear" and gateDapper) then
             local doneCnt = 0
             if spec.npc == "Spirit Bear" then
                 doneCnt = CountCompletedByNPC(qm, compTbl, "Spirit Bear", "Spirit")
