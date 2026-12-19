@@ -2966,8 +2966,8 @@ function Farm.HasPopStarSSA(st)
     if BSS.Hive and type(BSS.Hive.ScoreBlueSSA) == "function" then
         local _, hasPop = BSS.Hive.ScoreBlueSSA(star)
         if hasPop then return true end
-        -- If passive table is present and lacks Pop Star, strictly return false (still hunting Pop Star SSA!)
-        if type(star.Passives) == "table" or type(star.Passive) == "string" then
+        -- Live BSS stores SSA passives in star.Mods ({ Type="PlayerAbility", Params={ Ability="..." } }); mocks may use Passives/Passive!
+        if type(star.Mods) == "table" or type(star.Passives) == "table" or type(star.Passive) == "string" then
             return false
         end
     end
@@ -12901,11 +12901,18 @@ function Hive.ComputeNextGoalSummary(bees, unlocked, hasItemFn, getEggFn)
     return "End-Blue 50 (" .. tostring(b) .. "/50)"
 end
 
+-- Pop-Star-aware SSA check (Tovek v3 Amulets.luau star.Mods verified!):
+-- Protects the 45-slot hard freeze from breaking on a live Scorching Star / Gummy Star / Star Saw SSA (keeps bare mock { Type="Supreme Star Amulet" } compatible)!
 function Hive.HasEquippedSSA(st)
     if type(st) ~= "table" or type(st.Amulets) ~= "table" then return false end
-    if type(st.Amulets["Supreme Star Amulet"]) == "table" then return true end
-    local star = st.Amulets.Star
-    return type(star) == "table" and star.Type == "Supreme Star Amulet"
+    local star = type(st.Amulets["Supreme Star Amulet"]) == "table" and st.Amulets["Supreme Star Amulet"]
+        or (type(st.Amulets.Star) == "table" and st.Amulets.Star.Type == "Supreme Star Amulet" and st.Amulets.Star or nil)
+    if not star then return false end
+    if type(star.Mods) == "table" or type(star.Passives) == "table" or type(star.Passive) == "string" then
+        local _, hasPop = Hive.ScoreBlueSSA(star)
+        return hasPop == true
+    end
+    return true
 end
 
 -- Pure Quest-Driven Dapper Shop Beequip Bundle Picker (Tovek v3 CyclingShopTools + BundleTypes verified!):
