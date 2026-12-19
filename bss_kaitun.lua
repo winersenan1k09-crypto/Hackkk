@@ -12288,7 +12288,7 @@ end
 -- P2_Mid35 (25..34 bees): buys cheap RJ (up to 45) when >=25M Honey (or up to 15 RJ at >=20M when immediate gear Blender needs RJ!)
 -- P3_PreSSA45 (35+ bees, >=50M): buys up to 500 RJ (for SSA gifted discovery + Blender)
 -- P4_BluePivot / P5_EndBlue50 (Pop Star SSA owned, need Buoyant/Tadpole, >=50B Honey): buys bulk RJ batches up to 25,000 RJ!
-function Hive.ShouldBuyRoyalJellyFromShop(rjCost, honey, rjCount, bees, holdingForGear, phase, needBlueMythics, missingGearMatCount)
+function Hive.ShouldBuyRoyalJellyFromShop(rjCost, honey, rjCount, bees, holdingForGear, phase, needBlueMythics, missingGearMatCount, blenderBusy)
     if holdingForGear then return false, 0 end
     local b = tonumber(bees) or 0
     local h = tonumber(honey) or 0
@@ -12308,13 +12308,13 @@ function Hive.ShouldBuyRoyalJellyFromShop(rjCost, honey, rjCount, bees, holdingF
             local batchCheap = mmin(5, mmin(12 - rj, mfloor((h * 0.08) / c)))
             if batchCheap >= 1 then return true, batchCheap end
         end
-        -- Expensive 1M-Honey RJ Blender unblocker (25..34 bees): ONLY buy up to 11 RJ (10 craft + 1 floor) when rj < 11!
-        -- NEVER buy 1M RJ at rj=11..14 (eliminates infinite Buy-RJ <-> HiveArchitect-Roll Honey burn loop!)
-        if missMats > 0 and rj < 11 and h >= 20000000 and c <= (h * 0.05) then
-            local batchM = mmin(5, mmin(11 - rj, mfloor((h * 0.10) / c)))
-            if batchM >= 1 then return true, batchM end
+        -- Expensive 1M-Honey RJ Blender unblocker (25..34 bees): ONLY 1-RJ finish bridge (rj == 10) when Blender is IDLE!
+        -- NEVER burn 1M Honey/RJ from rj=0..9 or while Blender is already crafting (free RJ from Memory Match/Mobs/Planters fills 0->10!).
+        if missMats > 0 and blenderBusy ~= true and rj == 10 and h >= 20000000 and c <= (h * 0.05) then
+            return true, 1
         end
-        if h >= 25000000 and rj < 45 and c <= (h * 0.04) then
+        -- Bulk RJ top-up (<35 bees): cheap RJ (<=350K) at >=25M Honey, or rich midgame (>=120M Honey & <=2% Honey/RJ) — NEVER drain 45M Honey at 25M!
+        if h >= 25000000 and rj < 45 and ((c <= 350000 and c <= (h * 0.04)) or (h >= 120000000 and c <= (h * 0.02))) then
             local batch2 = mmin(5, mmin(45 - rj, mfloor((h * 0.08) / c)))
             if batch2 >= 1 then return true, batch2 end
         end
@@ -12727,8 +12727,10 @@ function Hive.TickShopDAG()
     local needBlueMythics = ((typeCountsShop.Buoyant or 0) < tgtBShop) or ((typeCountsShop.Tadpole or 0) < tgtTShop)
     local _, missingCraftShop = Hive.ComputeMaterialReserves(Cache.HasItem, Cache.GetEggCount, bees, hasViciousNow)
     local nearSlotHold = Hive.ShouldHoldShopForNextSlot(honey, bees, unlocked, nextSlotCostT)
+    local bsShop = st and (st.BlenderState or st.Blender) or nil
+    local blenderBusyShop = type(bsShop) == "table" and type(bsShop.Recipe) == "string" and (tonumber(bsShop.Count) or 0) > 0
     local rjCost = Hive.GetEggHoneyCost("RoyalJelly", st)
-    local wantRJ, rjBatch = Hive.ShouldBuyRoyalJellyFromShop(rjCost, honey, Cache.GetEggCount("RoyalJelly"), bees, savingForGear or nearSlotHold, curPhaseShop, needBlueMythics, type(missingCraftShop) == "table" and #missingCraftShop or 0)
+    local wantRJ, rjBatch = Hive.ShouldBuyRoyalJellyFromShop(rjCost, honey, Cache.GetEggCount("RoyalJelly"), bees, savingForGear or nearSlotHold, curPhaseShop, needBlueMythics, type(missingCraftShop) == "table" and #missingCraftShop or 0, blenderBusyShop)
     if wantRJ and rjBatch >= 1 then
         if Hive.CanAffordItem("Eggs", "RoyalJelly", rjCost * rjBatch, nil) then
             if Hive.TryBuyItem("Eggs", "RoyalJelly", rjBatch) then return true end
