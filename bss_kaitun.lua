@@ -7891,6 +7891,7 @@ local Quests = {
     QuestNeedsPuffshrooms = false,
     QuestNeedsShareBeans = false,
     QuestNeedsEquipBeequip = false,
+    QuestNeedsDapperPurchases = false,
     QuestNeedsFeedItem = nil,
     QuestNeedsFeedItems = {},
     QuestNeedsWaxItems = {},
@@ -8295,6 +8296,41 @@ local function TryDeliverTranslator(st, bees, preemptPriority)
     return false
 end
 
+-- Pure live+mock MetDapper flag check (Tovek v3 DapperBearInit.luau L177-210!):
+-- Firing SelectNPCOption("MeetDapper") BEFORE accepting DBQuest1 grants FREE BeequipCase (+5 CaseSize) + 3x TicketPlanter!
+-- NEVER accept DBQuest1/2 before MeetDapper fires or DBQuest2's +1 CaseSlot permanently locks CaseSize>0 out of the +5 Case!
+function Quests.NeedsMeetDapper(st, hasDapperAccess)
+    if hasDapperAccess ~= true or type(st) ~= "table" then return false end
+    local stTools = Cache.GetMod("StatTools")
+    if type(stTools) == "table" and type(stTools.HasFlag) == "function" then
+        local okH, hasF = BSS.CallAsGame2(stTools.HasFlag, st, "MetDapper")
+        if okH and hasF == true then return false end
+    end
+    local flags = st.Flags
+    if type(flags) == "table" then
+        if flags.MetDapper == true then return false end
+        for i = 1, #flags do
+            if flags[i] == "MetDapper" then return false end
+        end
+    end
+    return true
+end
+
+local function TryMeetDapper(st, hasDapperAccess, preemptPriority)
+    if not Quests.NeedsMeetDapper(st, hasDapperAccess) then return false end
+    local npcRec = Cache.Toys["Dapper Bear"] or Cache.NPCs["Dapper Bear"]
+    if not npcRec or not npcRec.pos then return false end
+    if Nav.TravelTo(npcRec.pos + Vector3.new(0, 3, 0), 16, preemptPriority) then
+        Net.Call1("SelectNPCOption", "MeetDapper", 1.0)
+        Cache.MarkDirty("Flags")
+        Cache.MarkDirty("Eggs")
+        Cache.MarkDirty("Beequips")
+        BSS.Log("INFO", "Met Dapper Bear (MeetDapper -> BeequipCase + 3x TicketPlanter!)")
+        return true
+    end
+    return false
+end
+
 -- 2. Quest Turn-in / Accept / Translator Routing (fast 22s cached check; server Totals sync every 45s!)
 function Quests.TickQuestTalkAndTurnIn(preemptPriority)
     if not Config.AutoQuests then return false end
@@ -8393,13 +8429,19 @@ function Quests.TickQuestTalkAndTurnIn(preemptPriority)
     local compTbl = type(qState) == "table" and qState.Completed or nil
     local hasBuckoTrans = Quests.HasNPCTranslator(st, "Bucko Bee")
     local hasDapperAcc = Cache.HasDapperShopAccess()
+    -- Trigger MeetDapper FIRST before accepting ANY Dapper Bear quest (protects +5 BeequipCase slots & claims 3x FREE TicketPlanters!)
+    local dapperNeedsMeet = Quests.NeedsMeetDapper(st, hasDapperAcc)
+    if dapperNeedsMeet and TryMeetDapper(st, hasDapperAcc, preemptPriority) then
+        didAction = true
+        dapperNeedsMeet = false
+    end
     local focusSr = Config.FocusBlueSpeedrun ~= false
     local curPhase = BSS.Stats.Phase
     local hasTideAcc = Cache.HasItem("Collector", "Tide Popper")
     for i = 1, #QUEST_NPCS do
         BSS.TouchHeartbeat("P5_Quests")
         local spec = QUEST_NPCS[i]
-        if bees >= spec.gate then
+        if bees >= spec.gate and not (spec.npc == "Dapper Bear" and dapperNeedsMeet) then
             local doneCnt = 0
             if spec.npc == "Spirit Bear" then
                 doneCnt = CountCompletedByNPC(qm, compTbl, "Spirit Bear", "Spirit")
@@ -8476,6 +8518,7 @@ local function ResetQuestHints()
     Quests.QuestNeedsPuffshrooms = false
     Quests.QuestNeedsShareBeans = false
     Quests.QuestNeedsEquipBeequip = false
+    Quests.QuestNeedsDapperPurchases = false
     Quests.QuestNeedsFeedItem = nil
     table.clear(Quests.QuestNeedsFeedItems)
     table.clear(Quests.QuestNeedsWaxItems)
@@ -9125,6 +9168,8 @@ local function ApplyTaskToScores(taskDef, prog, weight, scores, bees, progRow, s
         Quests.QuestNeedsShareBeans = true
     elseif string.find(tType, "Beequip", 1, true) then
         Quests.QuestNeedsEquipBeequip = true
+    elseif tType == "Have Total" and taskDef.Tag == "DBPurchases" then
+        Quests.QuestNeedsDapperPurchases = true
     elseif string.find(tType, "Coconut", 1, true) and scores["Coconut Field"] ~= nil then
         scores["Coconut Field"] = scores["Coconut Field"] + 210 * weight
     elseif string.find(tType, "Goo", 1, true) then
@@ -12030,6 +12075,7 @@ local PURCHASE_DIRTY_KEYS = {
     Sprinkler = { "Sprinklers", "EquippedSprinkler" },
     Parachute = { "Parachutes", "EquippedParachute" },
     HiveSlot  = { "MaxBees", "UnlockedCells", "Honeycomb" },
+    Bundle    = { "Totals", "Beequips", "Eggs" },
 }
 
 function Hive.GetPurchaseDirtyKeys(cat)
@@ -12051,7 +12097,7 @@ function Hive.TryBuyItem(cat, itemName, amount)
             BSS.Farm.LastSprinklerCheck = -1e9
             BSS.Farm.OwnSprinklerPlacedAt = -1e9
         end
-        if cat ~= "Eggs" and cat ~= "HiveSlot" then
+        if cat ~= "Eggs" and cat ~= "HiveSlot" and cat ~= "Bundle" then
             Net.Call2("ItemPackageEvent", "Equip", { Category = cat, Type = itemName }, 0.4)
             Hive.LastEquipCheckAt = -1e9
             BSS.Log("INFO", "Purchased & equipped: " .. tostring(itemName))
@@ -12754,6 +12800,62 @@ function Hive.HasEquippedSSA(st)
     return type(star) == "table" and star.Type == "Supreme Star Amulet"
 end
 
+-- Pure Quest-Driven Dapper Shop Beequip Bundle Picker (Tovek v3 CyclingShopTools + BundleTypes verified!):
+-- Buys ONLY cheap Dapper Bundle 1..6 (Honey <= 15% curH & <= 25M, Tickets <= 15, zero rare mats) when an active quest
+-- needs DBPurchases (e.g. DBQuest4/GetBlueDrive), while NEVER delaying an imminent 500-Ticket Event Bee purchase!
+function Hive.PickSafeDapperBeequipBundle(needDBPurchases, bundlesByName, curHoney, tickets, savingEventTag, eventCost, dbQuestsDone)
+    if needDBPurchases ~= true or type(bundlesByName) ~= "table" then return nil, nil end
+    local h = tonumber(curHoney) or 0
+    local tix = tonumber(tickets) or 0
+    local evCost = tonumber(eventCost) or 500
+    local dbQ = tonumber(dbQuestsDone) or 0
+    local bestName, bestDisp = nil, nil
+    local bestTix, bestHoney = 1e9, 1e18
+    for i = 1, 6 do
+        local bName = "Dapper Bundle " .. tostring(i)
+        local info = bundlesByName[bName]
+        if type(info) == "table" and (tonumber(info.CycleCount) or 0) < (tonumber(info.CycleLimit) or 1) then
+            local reqOk = true
+            if type(info.Requirements) == "table" then
+                for ri = 1, #info.Requirements do
+                    local req = info.Requirements[ri]
+                    if type(req) == "table" and req.TotalTag == "DBQuests" and dbQ < (tonumber(req.Amount) or 0) then
+                        reqOk = false
+                        break
+                    end
+                end
+            end
+            if reqOk and type(info.Cost) == "table" then
+                local hCost, tCost, hasOther = 0, 0, false
+                for ci = 1, #info.Cost do
+                    local c = info.Cost[ci]
+                    if type(c) == "table" then
+                        if c.Category == "Honey" then
+                            hCost = hCost + (tonumber(c.Amount) or 0)
+                        elseif c.Category == "Eggs" and c.Type == "Ticket" then
+                            tCost = tCost + (tonumber(c.Amount) or 0)
+                        else
+                            hasOther = true
+                            break
+                        end
+                    end
+                end
+                local tixShieldOk = (savingEventTag == nil) or (tix >= (evCost + tCost)) or (tix < 300)
+                if not hasOther and hCost <= h and hCost <= (h * 0.15) and hCost <= 25000000
+                    and tCost <= tix and tCost <= 15 and tixShieldOk then
+                    if tCost < bestTix or (tCost == bestTix and hCost < bestHoney) then
+                        bestTix = tCost
+                        bestHoney = hCost
+                        bestName = bName
+                        bestDisp = tostring(info.DisplayName or bName)
+                    end
+                end
+            end
+        end
+    end
+    return bestName, bestDisp
+end
+
 function Hive.TickShopDAG()
     if not Config.AutoShopDAG then return false end
     local now = clock()
@@ -12882,19 +12984,40 @@ function Hive.TickShopDAG()
     -- 6. Pro End-Blue Ticket Tent Event Bees & Star Treat Buyer (Tabby -> Cobalt -> Photon -> Festive -> GoldEgg -> StarTreats!)
     local missingEventBee = false
     local savingEventTag = nil
+    local savingEventCost = 500
     if Config.AutoEventBeeTickets then
         local tickets = Cache.GetEggCount("Ticket")
         local cellsT, _, giftedCountsT = Hive.ParseHiveCells(st and st.Honeycomb)
-        local buyEgg, _, buyWhy = Hive.ComputeNextTicketPurchase(
+        local buyEgg, buyCostT, buyWhy = Hive.ComputeNextTicketPurchase(
             tickets, st, cellsT, giftedCountsT, Cache.GetGiftedDiscoveredCount(), BSS.Stats.Phase, Cache.HasItem, Cache.GetEggCount
         )
         if buyWhy ~= "done" then
             missingEventBee = true
             savingEventTag = buyWhy
+            savingEventCost = tonumber(buyCostT) or 500
         end
         if buyEgg ~= nil then
             if Hive.TryBuyItem("Eggs", buyEgg, 1) then
                 BSS.Log("INFO", "Ticket Tent bought " .. tostring(buyEgg) .. " [" .. tostring(buyWhy) .. "]")
+                return true
+            end
+        end
+    end
+
+    -- 6b. Quest-Driven Dapper Shop Beequip Buyer (unblocks DBQuest4/GetBlueDrive DBPurchases + HardWax with Event-Bee Ticket Shield!)
+    if Quests and Quests.QuestNeedsDapperPurchases == true and Cache.HasDapperShopAccess() then
+        local cst = Cache.GetMod("ShopTools.CyclingShopTools")
+        if type(cst) == "table" and type(cst.GetBundleInfo) == "function" then
+            local bMap = {}
+            for bi = 1, 6 do
+                local bn = "Dapper Bundle " .. tostring(bi)
+                local okB, bInfo = BSS.CallAsGame1(cst.GetBundleInfo, bn)
+                if okB and type(bInfo) == "table" then bMap[bn] = bInfo end
+            end
+            local dbDone = (type(st) == "table" and type(st.Totals) == "table") and (tonumber(st.Totals.DBQuests) or 0) or 0
+            local pickB, pickDisp = Hive.PickSafeDapperBeequipBundle(true, bMap, honey, Cache.GetEggCount("Ticket"), savingEventTag, savingEventCost, dbDone)
+            if pickB and Hive.TryBuyItem("Bundle", pickB, 1) then
+                BSS.Log("INFO", "Dapper Shop bought " .. pickB .. " (" .. tostring(pickDisp) .. ") [Quest DBPurchases]")
                 return true
             end
         end
