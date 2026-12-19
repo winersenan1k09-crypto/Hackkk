@@ -11173,6 +11173,33 @@ local CRAFTABLE_MATS = {
     SuperSmoothie = true, Turpentine = true,
 }
 
+local CRAFT_MAT_ORDER = {
+    "BlueExtract", "Oil", "Enzymes", "Glitter", "Glue", "RedExtract",
+    "TropicalDrink", "PurplePotion", "SuperSmoothie",
+    "SoftWax", "HardWax", "SwirledWax", "CausticWax", "StarJelly",
+}
+
+-- Pure Smart Adaptive Honey Mask vs Bubble Mask Midgame Prioritizer (unit-testable!):
+-- Prioritizes Bubble Mask (0 Gold Eggs, 0 Treat sink) + Porcelain Dipper FIRST whenever Bubble Mask is unowned & still needs mats,
+-- UNLESS the account already saved all 5 Gold Eggs + Oil>=40 + Enzymes>=20 (Honey Mask at the finish line!).
+-- Never skips Honey Mask permanently: still reserves 5 Gold Eggs & queues Oil/Enzymes right after Bubble Mask completes!
+function Hive.ShouldDeferHoneyMaskCrafting(hasItemFn, getEggFn)
+    if Config.SkipHoneyMask == true then return false end
+    if type(hasItemFn) ~= "function" or type(getEggFn) ~= "function" then return false end
+    if hasItemFn("Accessory", "Honey Mask") or hasItemFn("Accessory", "Bubble Mask") then
+        return false
+    end
+    local gold = tonumber(getEggFn("Gold")) or 0
+    local oil = tonumber(getEggFn("Oil")) or 0
+    local enz = tonumber(getEggFn("Enzymes")) or 0
+    if gold >= 5 and oil >= 40 and enz >= 20 then
+        return false
+    end
+    local bex = tonumber(getEggFn("BlueExtract")) or 0
+    local glt = tonumber(getEggFn("Glitter")) or 0
+    return (bex < 50) or (oil < 25) or (glt < 15)
+end
+
 -- 1. Dynamic Material Reservation & Hoarding Brain (Pro-Human Lookahead!)
 -- Scans next upcoming GEAR_DAG + next 2 UNOWNED PLANTER_DAG items (skipping currently planted planters!) + strategic endgame locks!
 function Hive.ComputeMaterialReserves(hasItemFn, getEggFn, bees, hasVicious, activePlantersByName)
@@ -11222,7 +11249,7 @@ function Hive.ComputeMaterialReserves(hasItemFn, getEggFn, bees, hasVicious, act
         reserves.Stinger = 250
     end
 
-    local function AccumulateItem(itemName, mats, reserveRawFruits)
+    local function AccumulateItem(itemName, mats, reserveRawFruits, deferCraftQueue)
         if type(mats) ~= "table" then return end
         for mat, req in pairs(mats) do
             if type(req) == "number" and req > 0 then
@@ -11235,7 +11262,14 @@ function Hive.ComputeMaterialReserves(hasItemFn, getEggFn, bees, hasVicious, act
                         reserves[mat] = (reserves[mat] or 0) + req
                     end
                 end
-                if CRAFTABLE_MATS[mat] then
+            end
+        end
+        if not deferCraftQueue then
+            -- Deterministic End-Blue craft order (BlueExtract -> Oil -> Enzymes -> Glitter...) eliminates hash-order Blender jitter!
+            for ci = 1, #CRAFT_MAT_ORDER do
+                local mat = CRAFT_MAT_ORDER[ci]
+                local req = mats[mat]
+                if type(req) == "number" and req > 0 and CRAFTABLE_MATS[mat] then
                     local have = tonumber(getEggFn(mat)) or 0
                     if have < req then
                         local prevIdx = seenCraft[mat]
@@ -11257,6 +11291,7 @@ function Hive.ComputeMaterialReserves(hasItemFn, getEggFn, bees, hasVicious, act
     end
 
     -- Count ONLY mat-bearing gear items so mat-less Collectors/Sprinklers never push Beekeeper's Mask / Bubble Mask out of Blender lookahead!
+    local deferHoneyCraft = Hive.ShouldDeferHoneyMaskCrafting(hasItemFn, getEggFn)
     local gearFound = 0
     local gList = Hive.GEAR_DAG
     if type(gList) == "table" then
@@ -11268,7 +11303,7 @@ function Hive.ComputeMaterialReserves(hasItemFn, getEggFn, bees, hasVicious, act
                 or (g.requiresVicious == true and hasVicious == false)
             if not skipGear and g.bees <= (b + 15) and not hasItemFn(g.cat, g.item) and type(g.mats) == "table" then
                 gearFound = gearFound + 1
-                AccumulateItem(g.item, g.mats, gearFound <= 4)
+                AccumulateItem(g.item, g.mats, gearFound <= 4, g.honeyMaskItem == true and deferHoneyCraft)
                 if gearFound >= 8 then break end
             end
         end
@@ -11445,10 +11480,11 @@ local GEAR_DAG = {
     { cat = "Sprinkler",  item = "Silver Soakers",        honey = 22222222,    bees = 15 },
     -- Pro Speedrun skips Honeycomb Belt (saves 50 Glue + 50 Enzymes + 25 Oil -> goes straight from Mondo Belt Bag to Petal Belt!)
     { cat = "Accessory",  item = "Honeycomb Belt",        honey = 75000000,    bees = 20, mats = { Enzymes = 50, Glue = 50, Oil = 25 }, speedrunSkip = true },
-    -- Honey Mask (verified live ItemPackages: 100M Honey, 9,999 Treats, 50 Oil, 25 Enzymes, 5 Gold Eggs — Coin Scatter for mixed midgame quests & Gummy Mask passive!)
-    { cat = "Accessory",  item = "Honey Mask",            honey = 100000000,   bees = 15, mats = { Treat = 9999, Oil = 50, Enzymes = 25, Gold = 5 }, honeyMaskItem = true },
+    -- Adaptive Blue-First Midgame Order: Bubble Mask (0 Gold Eggs, 0 Treat sink) + Porcelain Dipper FIRST -> Honey Mask right after for Convert-at-Hive swap!
     { cat = "Accessory",  item = "Bubble Mask",           honey = 100000000,   bees = 15, mats = { BlueExtract = 50, Blueberry = 500, Glitter = 15, Oil = 25 } },
     { cat = "Collector",  item = "Porcelain Dipper",      honey = 150000000,   bees = 25 },
+    -- Honey Mask (verified live ItemPackages: 100M Honey, 9,999 Treats, 50 Oil, 25 Enzymes, 5 Gold Eggs — unlocks Convert-at-Hive swap + Coin Scatter!)
+    { cat = "Accessory",  item = "Honey Mask",            honey = 100000000,   bees = 15, mats = { Treat = 9999, Oil = 50, Enzymes = 25, Gold = 5 }, honeyMaskItem = true },
     { cat = "Accessory",  item = "Porcelain Port-O-Hive", honey = 250000000,   bees = 25, mats = { Glitter = 3, SoftWax = 3, MoonCharm = 10 } },
     -- Hard Pro Stinger Lock: NEVER spend 100 Stingers on Cobalt Guard before owning Vicious Bee (250 Stingers)!
     { cat = "Accessory",  item = "Cobalt Guard",          honey = 200000000,   bees = 20, mats = { BlueExtract = 100, Stinger = 100, Enzymes = 50, Glitter = 25 }, requiresVicious = true },
@@ -12333,7 +12369,8 @@ end
 
 -- Pure Honey Mask 9,999-Treat Bulk Buyer (unit-testable!):
 -- Once Oil>=50, Enzymes>=25, Gold>=5 AND Honey can afford BOTH missing Treats AND the 100M Honey Mask in one sweep, buys batches of up to 1,000 Treats!
-function Hive.ComputeHoneyMaskTreatBuy(hasHoneyMask, bees, honey, oil, enzymes, gold, treats, singleTreatCost)
+-- Protects Porcelain Dipper (150M) first: if hasPorcelainDipper==false, requires honey >= 150M + totalNeedH so Treats never delay Porcelain Dipper!
+function Hive.ComputeHoneyMaskTreatBuy(hasHoneyMask, bees, honey, oil, enzymes, gold, treats, singleTreatCost, hasPorcelainDipper)
     if Config.SkipHoneyMask == true or hasHoneyMask == true then return 0 end
     if (tonumber(bees) or 0) < 15 then return 0 end
     if (tonumber(oil) or 0) < 50 or (tonumber(enzymes) or 0) < 25 or (tonumber(gold) or 0) < 5 then return 0 end
@@ -12342,31 +12379,62 @@ function Hive.ComputeHoneyMaskTreatBuy(hasHoneyMask, bees, honey, oil, enzymes, 
     if deficit <= 0 then return 0 end
     local c1 = mmax(1000, tonumber(singleTreatCost) or 10000)
     local totalNeedH = 100000000 + (deficit * c1)
+    if hasPorcelainDipper == false then
+        totalNeedH = totalNeedH + 150000000
+    end
     if (tonumber(honey) or 0) < totalNeedH then return 0 end
     return mmin(1000, deficit)
 end
 
-function Hive.ComputeNextGoalSummary(bees, unlocked, hasItemFn)
+function Hive.ComputeNextGoalSummary(bees, unlocked, hasItemFn, getEggFn)
     local b = tonumber(bees) or 0
     local u = tonumber(unlocked) or 25
     if Hive.ShouldSprintBeeGate(b, u) then
         return "BeeGate " .. tostring(b + 1) .. " (" .. tostring(b) .. "/" .. tostring(u) .. ")"
     end
+    local firstFallback = nil
     for i = 1, #GEAR_DAG do
         local g = GEAR_DAG[i]
         local skipGear = (g.speedrunSkip == true and Config.FocusBlueSpeedrun ~= false and Config.SkipHoneycombBelt ~= false)
             or (g.earlySkip == true and Config.FocusBlueSpeedrun ~= false)
             or (g.honeyMaskItem == true and Config.SkipHoneyMask == true)
         if not skipGear and b >= g.bees and not hasItemFn(g.cat, g.item) then
-            -- Between Silver Soakers (22.22M) & Bubble Mask (100M), Hive Slots #28..#30 (14.56M..30.8M) are the active immediate goal!
+            -- Between Silver Soakers (22.22M) & 100M+ gear, Hive Slots #28..#30 (14.56M..37.09M) are the active immediate goal!
             if b >= 25 and b == u and u < 30 and g.honey >= 100000000 and type(Cache.GetHiveSlotCost) == "function" then
                 local slotCost = Cache.GetHiveSlotCost(u + 1)
                 if slotCost > 0 and slotCost < g.honey then
                     return "HiveSlot #" .. tostring(u + 1) .. " (" .. FormatGoalHoney(slotCost) .. ")"
                 end
             end
-            return g.item .. " (" .. FormatGoalHoney(g.honey) .. ")"
+            if type(getEggFn) == "function" then
+                local matsReady = true
+                if type(g.mats) == "table" then
+                    for mk, req in pairs(g.mats) do
+                        if mk ~= "Treat" and (tonumber(getEggFn(mk)) or 0) < req then
+                            matsReady = false
+                            break
+                        end
+                    end
+                end
+                if matsReady then
+                    -- At 30..34 bees, if next balanced HiveSlot (e.g. #31 = 60.55M) is <= 45% of this 150M+ gear, show the slot first!
+                    if b >= 30 and b == u and u < 35 and g.honey >= 100000000 and type(Cache.GetHiveSlotCost) == "function" then
+                        local slotCost30 = Cache.GetHiveSlotCost(u + 1)
+                        if slotCost30 > 0 and slotCost30 <= (g.honey * 0.45) then
+                            return "HiveSlot #" .. tostring(u + 1) .. " (" .. FormatGoalHoney(slotCost30) .. ")"
+                        end
+                    end
+                    return g.item .. " (" .. FormatGoalHoney(g.honey) .. ")"
+                elseif not firstFallback then
+                    firstFallback = g.item .. " (" .. FormatGoalHoney(g.honey) .. ")"
+                end
+            else
+                return g.item .. " (" .. FormatGoalHoney(g.honey) .. ")"
+            end
         end
+    end
+    if firstFallback then
+        return firstFallback
     end
     if b < 45 then
         return "Hive " .. tostring(b) .. "/45 -> SSA"
@@ -12393,7 +12461,7 @@ function Hive.TickShopDAG()
     local st = Cache.GetStats(false)
     local hasSSA = Hive.HasEquippedSSA(st)
     local hasViciousNow = (vicLvNow > 0) or Cache.HasItem("Eggs", "ViciousBee") or Hive.HasDiscoveredBee(st, "Vicious")
-    BSS.Stats.AIPlan = Hive.ComputeNextGoalSummary(bees, unlocked, Cache.HasItem)
+    BSS.Stats.AIPlan = Hive.ComputeNextGoalSummary(bees, unlocked, Cache.HasItem, Cache.GetEggCount)
 
     -- 1. Priority early gear BEFORE expensive eggs (Jar 650 + Rake 800 give huge instant 0->5 boot speed!)
     if not Cache.HasItem("Accessory", "Jar") and Hive.CanAffordItem("Accessory", "Jar", 650, nil) then
@@ -12433,11 +12501,12 @@ function Hive.TickShopDAG()
         if ok then return true end
     end
 
-    -- 2c. Honey Mask 9,999-Treat Finisher (buys missing Treats cleanly once Oil>=50, Enzymes>=25, Gold>=5 & Honey>=100M+Treats!)
+    -- 2c. Honey Mask 9,999-Treat Finisher (buys missing Treats cleanly once Oil>=50, Enzymes>=25, Gold>=5, Porcelain Dipper owned & Honey>=100M+Treats!)
     local hmTreats = Hive.ComputeHoneyMaskTreatBuy(
         Cache.HasItem("Accessory", "Honey Mask"), bees, honey,
         Cache.GetEggCount("Oil"), Cache.GetEggCount("Enzymes"), Cache.GetEggCount("Gold"),
-        Cache.GetEggCount("Treat"), Hive.GetTreatBatchCost(1, st)
+        Cache.GetEggCount("Treat"), Hive.GetTreatBatchCost(1, st),
+        Cache.HasItem("Collector", "Porcelain Dipper")
     )
     if hmTreats >= 1 then
         local hmTotCost = Hive.GetTreatBatchCost(hmTreats, st)
