@@ -5426,6 +5426,16 @@ function Mobs.FindActiveWindy()
     return nil, nil, nil
 end
 
+-- Pure Wild Windy Bee aerial hover target (Tovek v3 verified Windy Bee: AttackPower=40, LungePower=50, TargetingDistance=20):
+-- Maintains +18 stud vertical clearance & gentle 12-stud horizontal orbit inside field so Windy lunges/gusts miss while bees DPS nonstop!
+function Mobs.ComputeWindyHoverPos(bossPos, fieldName, groundY, ang)
+    local g = tonumber(groundY) or (bossPos.Y - 6)
+    local hoverY = math.min(g + 34, math.max(g + 22, bossPos.Y + 18))
+    local a = tonumber(ang) or 0
+    local raw = Vector3.new(bossPos.X + math.cos(a) * 12, hoverY, bossPos.Z + math.sin(a) * 12)
+    return Mobs.ComputeBossHoverPos(raw, fieldName, 22, hoverY, nil)
+end
+
 function Mobs.RunWildWindy(preemptPriority)
     local mon0, pos0, fn0 = Mobs.FindActiveWindy()
     if not mon0 or not pos0 or not fn0 then return false end
@@ -5441,6 +5451,7 @@ function Mobs.RunWildWindy(preemptPriority)
     local lastPos = pos0
     local curField = fn0
     local lastStepAt = clock()
+    local windyAng = 0
     while BSS.IsRunning() and clock() < deadline do
         BSS.TouchHeartbeat("P2_Windy")
         if BSS.HUD and type(BSS.HUD.Tick) == "function" then BSS.HUD.Tick() end
@@ -5471,7 +5482,8 @@ function Mobs.RunWildWindy(preemptPriority)
             end
             curField = nextField
             Mobs.LastEventName = "WindyBee(" .. curField .. ")"
-            Nav.TravelToField(curField, preemptPriority)
+            local jumpAirW = (useHover and not IsMonsterImmune(m2)) and 22 or nil
+            Nav.TravelToField(curField, preemptPriority, jumpAirW)
             lastStepAt = clock()
         end
         lastPos = r2.Position
@@ -5484,10 +5496,10 @@ function Mobs.RunWildWindy(preemptPriority)
             local nowT = clock()
             local dt = nowT - lastStepAt
             lastStepAt = nowT
+            windyAng = windyAng + (dt * 1.1)
             local fCenter = Nav.GetFieldCenter(curField)
             local groundY = fCenter and (fCenter.Y - 3.5) or (lastPos.Y - 6)
-            local hoverY = math.min(groundY + 32, math.max(groundY + 20, lastPos.Y + 14))
-            local hTarget = Mobs.ComputeBossHoverPos(lastPos, curField, 20, hoverY, nil)
+            local hTarget = Mobs.ComputeWindyHoverPos(lastPos, curField, groundY, windyAng)
             Nav.HoverStep(hTarget, dt, 115)
             twait(0.05)
         else
@@ -15016,18 +15028,17 @@ function Hive.PickQuestWaxTarget(waxNeedMap, beequips, honeycomb, getEggFn, isPe
     if type(waxNeedMap) ~= "table" or type(beequips) ~= "table" or type(honeycomb) ~= "table" then
         return nil, nil, nil, nil
     end
-    local waxKey = nil
-    if (tonumber(waxNeedMap.SoftWax) or 0) > 0 and (getEggFn and getEggFn("SoftWax") or 0) >= 1 then
-        waxKey = "SoftWax"
-    elseif (tonumber(waxNeedMap.HardWax) or 0) > 0 and (getEggFn and getEggFn("HardWax") or 0) >= 1 then
-        waxKey = "HardWax"
-    end
-    if not waxKey then return nil, nil, nil, nil end
+    local needSoft = tonumber(waxNeedMap.SoftWax) or 0
+    local needHard = tonumber(waxNeedMap.HardWax) or 0
+    local hasSoft = (needSoft > 0 and (getEggFn and getEggFn("SoftWax") or 0) >= 1)
+    local hasHard = (needHard > 0 and (getEggFn and getEggFn("HardWax") or 0) >= 1)
+    if not hasSoft and not hasHard then return nil, nil, nil, nil end
 
     local caseList = type(beequips.Case) == "table" and beequips.Case or nil
     if not caseList then return nil, nil, nil, nil end
 
     local bestX, bestY, bestName = nil, nil, nil
+    local bestWaxCnt = 0
     local bestRisk = 1e9
     for _, rawEntry in pairs(caseList) do
         local norm = Hive.NormalizeBeequipCaseEntry(rawEntry)
@@ -15050,13 +15061,24 @@ function Hive.PickQuestWaxTarget(waxNeedMap, beequips, honeycomb, getEggFn, isPe
                         bestX = norm.bx
                         bestY = norm.by
                         bestName = bName
+                        bestWaxCnt = waxCnt
                     end
                 end
             end
         end
     end
     if bestX and bestY then
-        return waxKey, bestX, bestY, bestName
+        -- DapperQuest4 starvation guard (Tovek v3 verified: 5 SoftWax + 1 HardWax):
+        -- If SoftWax alone would cap this Beequip to 5/5 waxes before HardWax runs, apply HardWax FIRST!
+        local waxKey = nil
+        if hasHard and ((not hasSoft) or (bestWaxCnt + needSoft >= 5)) then
+            waxKey = "HardWax"
+        elseif hasSoft then
+            waxKey = "SoftWax"
+        end
+        if waxKey then
+            return waxKey, bestX, bestY, bestName
+        end
     end
     return nil, nil, nil, nil
 end
