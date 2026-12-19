@@ -8540,6 +8540,11 @@ function Quests.EvaluateQuestPriority(qName, qData, bees, focusSpeedrun, phase)
     end
     local npc = qData.NPC
     if npc == "Spirit Bear" then
+        if sr and (ph == "P4_BluePivot" or ph == "P5_EndBlue50")
+            and Cache.HasItem("Accessory", "Petal Belt")
+            and (Cache.HasItem("Collector", "Petal Wand") or Cache.HasItem("Collector", "Tide Popper")) then
+            return 0.45, true, false, "C_SpiritPostPetal"
+        end
         local spW = (ph == "P3_PreSSA45") and 2.60 or 2.50
         return sr and spW or 1.65, false, false, "S+_Spirit"
     elseif npc == "Bucko Bee" then
@@ -8578,9 +8583,10 @@ function Quests.EvaluateQuestPriority(qName, qData, bees, focusSpeedrun, phase)
         if sr and b < 30 then
             return 0.15, true, false, "B_PolarPassive"
         end
-        -- Pro 30..45 Midgame Ramp: push first 30 Polar Power (+150% Bee Energy!) faster so bees never sleep mid-farm or mid-Crab!
+        -- Pro 30..45 Midgame Harmony: 0.82 (<30 Polar) / 0.72 (>=30) -> finishes overlaps, boosted fields & >=72% tasks
+        -- WITHOUT pulling a 30-bee hive out of Pine Tree Forest (40M/hr) for a cold 0% Dandelion (3M/hr) grind!
         local polarDone = Quests.CountCompletedForNPC("Polar Bear")
-        local polW = (polarDone < 30) and 1.15 or 0.75
+        local polW = (polarDone < 30) and 0.82 or 0.72
         return sr and polW or 1.10, false, false, "B_Polar"
     elseif npc == "Brown Bear" then
         return sr and 0.05 or 0.90, sr, false, "C_Brown"
@@ -8687,7 +8693,8 @@ function Quests.IsAntQuestReadyForHive(monsterType, bees, avgLv, viciousLv)
 end
 
 -- Pure Time-Gated Multi-Task Blocker Detector (unit-testable!):
--- Returns true if a multi-task quest (e.g. DBQuest3) still has a non-pollen time-gated blocker (<75%: SoftWax/HardWax/Puffshrooms/Nectar/HaveBees).
+-- Returns true if a multi-task quest (e.g. DBQuest3/DBQuest4) still has a non-pollen long-horizon blocker (<75%:
+-- SoftWax/HardWax/Puffshrooms/Nectar/HaveBees/Equip Beequips/Dapper Shop DBPurchases).
 function Quests.HasBlockedSideTask(tasks, progList)
     if type(tasks) ~= "table" or #tasks < 2 then return false end
     for i = 1, #tasks do
@@ -8698,12 +8705,51 @@ function Quests.HasBlockedSideTask(tasks, progList)
             local tt = tostring(td.Type or "")
             local it = tostring(td.Item or "")
             if tt == "Defeat Puffshrooms" or tt == "Collect Nectar" or tt == "Have Bees"
+                or tt == "Equip Beequips"
+                or (tt == "Have Total" and td.Tag == "DBPurchases")
                 or (tt == "Collect Items" and (it == "SoftWax" or it == "HardWax" or it == "Neonberry")) then
                 return true
             end
         end
     end
     return false
+end
+
+-- Pure Planter-Sourced Collect Items detector (Tovek v3 verified across 11 Dapper Bear quests: DapperQuest4,6,7,10,11,12,14,15,20!):
+-- Returns true when a "Collect Items" task ONLY counts drops from Planters (foot-farming gives 0%!).
+function Quests.IsPlanterSourcedItemTask(taskDef)
+    if type(taskDef) ~= "table" then return false end
+    if taskDef.Source == "Planter" then return true end
+    if type(taskDef.VisibleSource) == "string" and string.find(taskDef.VisibleSource, "Planter", 1, true) ~= nil then
+        return true
+    end
+    return false
+end
+
+-- Pure Blocked-Quest Off-Blue Dampener (unit-testable!):
+-- Keeps Blue-field tasks at 1.0 (double-dip Honey + Quest!) and >=85% finishers at 1.0,
+-- while dampening blocked Red tasks (0.45x) and blocked White/Mixed tasks like Cactus (0.55x) so blocked Dapper quests
+-- never pull the hive off Pine Tree Forest unless boosted or overlapping!
+function Quests.ComputeBlockedQuestDampener(isBlue, isRed, questBlocked, speedrun, taskPct)
+    if questBlocked ~= true or speedrun == false or isBlue == true then
+        return 1.0
+    end
+    if (tonumber(taskPct) or 0) >= 0.85 then
+        return 1.0
+    end
+    return isRed == true and 0.45 or 0.55
+end
+
+-- Pure Endgame Bubble-Bloat Pine Protection (unit-testable!):
+-- In P4_BluePivot / P5_EndBlue50 (Pop Star SSA), boosts Pine Tree Forest (+360) whenever active Bubble Bloat decays below 20m!
+function Quests.ComputeBubbleBloatPineBonus(phase, bloatRemSec, speedrun)
+    if speedrun == false then return 0 end
+    if phase ~= "P4_BluePivot" and phase ~= "P5_EndBlue50" then return 0 end
+    local rem = tonumber(bloatRemSec) or 0
+    if rem > 0 and rem < 1200 then
+        return 360
+    end
+    return 0
 end
 
 -- Pure Pro-Human Gear-Sprint Blue Surge (unit-testable!):
@@ -8816,10 +8862,10 @@ local function ApplyTaskToScores(taskDef, prog, weight, scores, bees, progRow, s
         local isRed = fDef ~= nil and fDef.color == "Red"
         local isBlue = fDef ~= nil and fDef.color == "Blue"
         local urg = Quests.ComputeTaskUrgency(progRow, bagCap, unfinishedCount, isRed, hasBlueBoostActive, totalTasks)
-        local redDamp = (isRed and questBlockedRed and srNow) and 0.45 or 1.0
-        redDamp = redDamp * Quests.ComputeBlueBoostRedDampener(isRed, hasBlueBoostActive, srNow, taskPct)
+        local damp = Quests.ComputeBlockedQuestDampener(isBlue, isRed, questBlockedRed, srNow, taskPct)
+            * Quests.ComputeBlueBoostRedDampener(isRed, hasBlueBoostActive, srNow, taskPct)
         local blueSyn = (isBlue and srNow) and 45 or 0
-        scores[taskDef.Zone] = scores[taskDef.Zone] + (180 * weight * urg * redDamp) + blueSyn
+        scores[taskDef.Zone] = scores[taskDef.Zone] + (180 * weight * urg * damp) + blueSyn
         if not suppressSideHints and string.find(tType, "Goo", 1, true) then
             Quests.QuestNeedsGooField = taskDef.Zone
         end
@@ -8830,15 +8876,16 @@ local function ApplyTaskToScores(taskDef, prog, weight, scores, bees, progRow, s
     if type(taskDef.Color) == "string" then
         local wantCol = taskDef.Color
         local isRed = wantCol == "Red"
+        local isBlue = wantCol == "Blue"
         local urg = Quests.ComputeTaskUrgency(progRow, bagCap, unfinishedCount, isRed, hasBlueBoostActive, totalTasks)
-        local redDamp = (isRed and questBlockedRed and srNow) and 0.45 or 1.0
-        redDamp = redDamp * Quests.ComputeBlueBoostRedDampener(isRed, hasBlueBoostActive, srNow, taskPct)
+        local damp = Quests.ComputeBlockedQuestDampener(isBlue, isRed, questBlockedRed, srNow, taskPct)
+            * Quests.ComputeBlueBoostRedDampener(isRed, hasBlueBoostActive, srNow, taskPct)
         for fn, sc in pairs(scores) do
             local fDef = Cache.Fields[fn]
             if fDef then
                 local okCol, isPrimary = Quests.FieldSupportsPollenColor(fn, fDef.color, wantCol)
                 if okCol then
-                    scores[fn] = sc + (isPrimary and 95 or 45) * weight * urg * redDamp
+                    scores[fn] = sc + (isPrimary and 95 or 45) * weight * urg * damp
                 end
             end
         end
@@ -8961,11 +9008,21 @@ local function ApplyTaskToScores(taskDef, prog, weight, scores, bees, progRow, s
         Quests.QuestNeedsMemoryMatch = true
     elseif tType == "Collect Items" and type(taskDef.Item) == "string" then
         local fListI = TOKEN_FRUIT_FIELDS[taskDef.Item]
-        if fListI then
+        if Quests.IsPlanterSourcedItemTask(taskDef) then
+            -- Tovek v3 verified (11 Dapper Bear quests): Source="Planter" items ONLY count from harvested Planters!
+            -- NEVER waste character farm time on foot in Strawberry Field; route Planters to native field instead!
+            Quests.QuestNeedsPlanterFullHarvest = true
+            if fListI and fListI[1] then
+                Quests.QuestNeedsPlanterFields[fListI[1]] = true
+            end
+        elseif fListI then
             for fi = 1, #fListI do
                 local fn = fListI[fi]
                 if scores[fn] ~= nil then
-                    scores[fn] = scores[fn] + (fi == 1 and 165 or 125) * weight
+                    local fDefI = Cache.Fields[fn]
+                    local dampI = Quests.ComputeBlockedQuestDampener(fDefI ~= nil and fDefI.color == "Blue", fDefI ~= nil and fDefI.color == "Red", questBlockedRed, srNow, taskPct)
+                        * Quests.ComputeBlueBoostRedDampener(fDefI ~= nil and fDefI.color == "Red", hasBlueBoostActive, srNow, taskPct)
+                    scores[fn] = scores[fn] + (fi == 1 and 165 or 125) * weight * dampI
                 end
             end
         elseif taskDef.Item == "SoftWax" or taskDef.Item == "HardWax" or taskDef.Item == "Neonberry" then
@@ -9225,10 +9282,10 @@ function Quests.ScoreBestField(overrideBees)
                         end
                         if not skipOverlap then
                             for fn, sc in pairs(scores) do
-                                -- Ignore light +18 generic any-field token tie-breaker & blocked time-gated Red tasks so only actionable field/color tasks count as overlap!
+                                -- Ignore light +18 generic any-field token tie-breaker & blocked time-gated off-Blue tasks so only actionable field/color tasks count as overlap!
                                 local fDefC = Cache.Fields[fn]
-                                local skipBlockedRedOv = qBlockedRed and (Config.FocusBlueSpeedrun ~= false) and fDefC ~= nil and fDefC.color == "Red"
-                                if not skipBlockedRedOv and (sc - (beforeSnap[fn] or 0)) >= 30 then
+                                local skipBlockedOffBlueOv = qBlockedRed and (Config.FocusBlueSpeedrun ~= false) and fDefC ~= nil and fDefC.color ~= "Blue"
+                                if not skipBlockedOffBlueOv and (sc - (beforeSnap[fn] or 0)) >= 30 then
                                     overlapCount[fn] = (overlapCount[fn] or 0) + 1
                                 end
                             end
@@ -9272,6 +9329,18 @@ function Quests.ScoreBestField(overrideBees)
             local gfDef = Cache.Fields[gField]
             local gBonus = (gfDef and gfDef.color == "Blue") and 520 or ((gfDef and gfDef.color == "Red") and 120 or 320)
             scores[gField] = scores[gField] + gBonus
+        end
+    end
+
+    -- Endgame Bubble Bloat Protection: in P4/P5 (Pop Star SSA), keep Pine Tree Forest refreshed if active Bubble Bloat < 20m!
+    if scores["Pine Tree Forest"] ~= nil then
+        local bloatB = Quests.ComputeBubbleBloatPineBonus(
+            BSS.Stats.Phase,
+            Cache.GetBuffRemaining and Cache.GetBuffRemaining("Bubble Bloat") or 0,
+            Config.FocusBlueSpeedrun ~= false
+        )
+        if bloatB > 0 then
+            scores["Pine Tree Forest"] = scores["Pine Tree Forest"] + bloatB
         end
     end
 
