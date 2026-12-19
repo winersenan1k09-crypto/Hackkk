@@ -6596,7 +6596,67 @@ function Mobs.ComputeAntChallengeHoverPos(antCenter, angle, antPos)
     )
 end
 
-local function FindPriorityAntInField(monF, antCenter)
+-- Pure Safe Ant Challenge Combat-Token Selector (unit-testable!):
+-- Picks the highest-priority safe combat buff token (Token Link / Melody / Rage / Focus / Impale / Baby Love / Tabby Love)
+-- inside Ant Field ONLY when >= 16 studs horizontally clear of ALL live Ants and >= 18 studs clear of ALL Lawn Mowers!
+local ANT_COMBAT_TOKEN_SCORES = {
+    ["Token Link"] = 100, ["Melody"] = 95, ["Rage"] = 92, ["Focus"] = 90,
+    ["Impale"] = 88, ["Baby Love"] = 85, ["Tabby Love"] = 82, ["Inspire"] = 80,
+    ["Festive Gift"] = 78, ["Blue Boost"] = 70, ["Haste"] = 65,
+}
+
+function Mobs.PickSafeAntCombatToken(antCenter, tokensList, antsList, obsList)
+    if typeof(antCenter) ~= "Vector3" or type(tokensList) ~= "table" or #tokensList == 0 then
+        return nil
+    end
+    local bestPos = nil
+    local bestScore = 0
+    for i = 1, #tokensList do
+        local tok = tokensList[i]
+        local tp = type(tok) == "table" and tok.pos or nil
+        if typeof(tp) == "Vector3" then
+            local dxC = mabs(tp.X - antCenter.X)
+            local dzC = mabs(tp.Z - antCenter.Z)
+            if dxC <= 52 and dzC <= 20 then
+                local score = (type(tok.name) == "string" and ANT_COMBAT_TOKEN_SCORES[tok.name]) or 45
+                local safe = true
+                if type(antsList) == "table" then
+                    for ai = 1, #antsList do
+                        local ap = antsList[ai]
+                        if typeof(ap) == "Vector3" then
+                            local dx = tp.X - ap.X
+                            local dz = tp.Z - ap.Z
+                            if (dx * dx + dz * dz) < 256 then -- 16^2 studs clearance from Ants
+                                safe = false
+                                break
+                            end
+                        end
+                    end
+                end
+                if safe and type(obsList) == "table" then
+                    for oi = 1, #obsList do
+                        local op = obsList[oi]
+                        if typeof(op) == "Vector3" then
+                            local dx = tp.X - op.X
+                            local dz = tp.Z - op.Z
+                            if (dx * dx + dz * dz) < 324 then -- 18^2 studs clearance from Lawn Mowers
+                                safe = false
+                                break
+                            end
+                        end
+                    end
+                end
+                if safe and score > bestScore then
+                    bestScore = score
+                    bestPos = tp
+                end
+            end
+        end
+    end
+    return bestPos
+end
+
+local function FindPriorityAntInField(monF, antCenter, outAntPositions)
     if not monF then return nil end
     local bestPos = nil
     local bestRank = 0
@@ -6613,6 +6673,9 @@ local function FindPriorityAntInField(monF, antCenter)
                 local dx = p.X - antCenter.X
                 local dz = p.Z - antCenter.Z
                 if mabs(dx) <= 64 and mabs(dz) <= 28 then
+                    if type(outAntPositions) == "table" then
+                        outAntPositions[#outAntPositions + 1] = p
+                    end
                     local dSq = dx * dx + dz * dz
                     if r > bestRank or (r == bestRank and dSq < bestDistSq) then
                         bestRank = r
@@ -7025,6 +7088,10 @@ function Mobs.RunBossIfReady(preemptPriority, forceAntChallenge)
                     local deadline = antStartAt + 140
                     local ang = 0
                     local antLastStepAt = antStartAt
+                    local lastAntTokSwoopAt = antStartAt
+                    local antPosScratch = {}
+                    local obsPosScratch = {}
+                    local tokScratch = {}
                     Farm.StartFieldAutoClick()
                     while BSS.IsRunning() and clock() < deadline do
                         BSS.TouchHeartbeat("P4_AntChallenge")
@@ -7041,9 +7108,45 @@ function Mobs.RunBossIfReady(preemptPriority, forceAntChallenge)
                             local dtA = nowA - antLastStepAt
                             antLastStepAt = nowA
                             ang = ang + 0.14
-                            local liveAntPos = FindPriorityAntInField(monF, antCenter)
-                            local hAnt = Mobs.ComputeAntChallengeHoverPos(antCenter, ang, liveAntPos)
-                            Nav.HoverStep(hAnt, dtA, 125)
+                            table.clear(antPosScratch)
+                            local liveAntPos = FindPriorityAntInField(monF, antCenter, antPosScratch)
+                            -- Periodic safe combat-token swoop (>=2.0s cadence): grabs Rage/Melody/Focus/Token Link ONLY when >=16s from Ants & >=18s from Lawn Mowers -> 3x bee DPS with 0 deaths!
+                            local swoopPos = nil
+                            if colF and (nowA - lastAntTokSwoopAt) >= 2.0 then
+                                table.clear(obsPosScratch)
+                                if obsFolder then
+                                    local oKidsA = obsFolder:GetChildren()
+                                    for oi = 1, #oKidsA do
+                                        local ob = oKidsA[oi]
+                                        local op = ob:IsA("BasePart") and ob or ob:FindFirstChildWhichIsA("BasePart")
+                                        if op then obsPosScratch[#obsPosScratch + 1] = op.Position end
+                                    end
+                                end
+                                table.clear(tokScratch)
+                                local cKidsA = colF:GetChildren()
+                                for ci = 1, #cKidsA do
+                                    local cp = cKidsA[ci]
+                                    if cp:IsA("BasePart") and cp.Transparency <= 0.65 then
+                                        local cpPos = cp.Position
+                                        if mabs(cpPos.X - antCenter.X) <= 52 and mabs(cpPos.Z - antCenter.Z) <= 20 then
+                                            local tInfo = Cache.IdentifyToken and Cache.IdentifyToken(cp) or nil
+                                            tokScratch[#tokScratch + 1] = { pos = cpPos, name = tInfo and tInfo.name or nil }
+                                        end
+                                    end
+                                end
+                                swoopPos = Mobs.PickSafeAntCombatToken(antCenter, tokScratch, antPosScratch, obsPosScratch)
+                            end
+                            if swoopPos then
+                                lastAntTokSwoopAt = nowA
+                                Nav.HoverStep(Vector3.new(swoopPos.X, antCenter.Y + 1.0, swoopPos.Z), mmax(0.18, dtA), 175)
+                                twait(0.12)
+                                -- Immediately climb right back to safe overhead turret hover!
+                                local hBack = Mobs.ComputeAntChallengeHoverPos(antCenter, ang, liveAntPos)
+                                Nav.HoverStep(hBack, 0.20, 175)
+                            else
+                                local hAnt = Mobs.ComputeAntChallengeHoverPos(antCenter, ang, liveAntPos)
+                                Nav.HoverStep(hAnt, dtA, 125)
+                            end
                             Farm.PulseFieldClick()
                             twait(0.06)
                         else
@@ -12690,12 +12793,16 @@ function Hive.NeedsBasicEggForEmptySlot(bees, unlocked, getEggFn, hasHoneyMask)
 end
 
 -- Pure Early Hive Architect RJ Floor (unit-testable!):
--- Keeps >=15 RJ normally for Blender; drops to 10 RJ when 18+ bees are starving for 0 Music (Melody) or 0 Carpenter (Marks)!
-function Hive.ComputeEarlyHiveArchitectFloor(bees, cov, dynRjReserve)
+-- Keeps >=15 RJ normally for Blender; drops to 10 RJ when 18+ bees are starving for 0 Music (Melody) or 0 Carpenter (Marks)
+-- EXCEPT when blenderIdleWithMats==true (holds at 12 RJ so HiveArchitect NEVER steals the 11th RJ out from under an idle Blender & triggers 1M RJ shop re-buys!).
+function Hive.ComputeEarlyHiveArchitectFloor(bees, cov, dynRjReserve, blenderIdleWithMats)
     local b = tonumber(bees) or 0
     local dyn = tonumber(dynRjReserve) or 12
     local starving = (b >= 18) and type(cov) == "table" and ((tonumber(cov.melody) or 0) == 0 or (tonumber(cov.marks) or 0) == 0)
     if starving then
+        if blenderIdleWithMats == true then
+            return 12
+        end
         return 10
     end
     return mmax(15, dyn)
@@ -13273,9 +13380,12 @@ function Hive.TickHiveBrain(preemptPriority)
     -- Step A3: Pro Hive Architect (12..34 bees, or up to 44 bees when a quest needs Discover Bees):
     -- Replaces redundant ungifted duplicates of already-Gifted non-stackers, Demon Bees, 2nd+ weak Rares/Epics,
     -- and (at 18+ bees when 0 Music or 0 Carpenter) zero-synergy trash Rares using surplus RJ above reserve floor!
-    local dynRes = Hive.ComputeMaterialReserves(Cache.HasItem, Cache.GetEggCount, #cells, (typeCounts.Vicious or 0) > 0)
+    local dynRes, dynMissCraft = Hive.ComputeMaterialReserves(Cache.HasItem, Cache.GetEggCount, #cells, (typeCounts.Vicious or 0) > 0)
     local covEarly = Hive.AnalyzeBuffCoverage(typeCounts, giftedCounts)
-    local rjFloor = Hive.ComputeEarlyHiveArchitectFloor(#cells, covEarly, dynRes.RoyalJelly)
+    local bsCur = st and (st.BlenderState or st.Blender) or nil
+    local blenderBusy = type(bsCur) == "table" and type(bsCur.Recipe) == "string" and (tonumber(bsCur.Count) or 0) > 0
+    local blenderIdleNeedRJ = Config.AutoBlender ~= false and (not blenderBusy) and type(dynMissCraft) == "table" and #dynMissCraft > 0
+    local rjFloor = Hive.ComputeEarlyHiveArchitectFloor(#cells, covEarly, dynRes.RoyalJelly, blenderIdleNeedRJ)
     local qDiscNeed = (BSS.Quests and tonumber(BSS.Quests.QuestNeedsDiscoverBees)) or 0
     local wantQuestDisc = Hive.ShouldRollForQuestDiscovery(#cells, qDiscNeed, rjEarly, rjFloor)
     local earlyRollCd = (wantQuestDisc or (#cells >= 18 and (covEarly.melody == 0 or covEarly.marks == 0))) and 25 or 60
