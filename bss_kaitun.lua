@@ -7308,6 +7308,18 @@ function Mobs.ComputeFieldMobHoverPos(mobPos, monsterName, fieldName, groundY)
     return cand
 end
 
+function Mobs.ComputeFieldMobWakeHoverY(mobGroundY, spawnerY, entryHoverH, sawMob, elapsed)
+    local g = tonumber(mobGroundY) or 0
+    local spY = tonumber(spawnerY) or g
+    local effG = mmax(g, spY)
+    local h = tonumber(entryHoverH) or 11.5
+    local el = tonumber(elapsed) or 0
+    if (not sawMob) and el >= 2.2 and el <= 3.0 then
+        return effG + 6.0
+    end
+    return effG + h
+end
+
 local function FindLiveFieldMonster(monsterPrefix, fieldName)
     local ws = Svc.Workspace
     local mf = ws and ws:FindFirstChild("Monsters")
@@ -7420,10 +7432,12 @@ function Mobs.RunFieldMobLoop(preemptPriority)
                         local arenaCenter = Nav.GetFieldCenter(item.field) or sp.pos
                         local useMobHover = Mobs.ShouldUseFieldMobHover(item.monster)
                         local mobGroundY = arenaCenter.Y - 3.5
+                        local spY0 = (sp.pos and sp.pos.Y) or mobGroundY
+                        local effMobGroundY = mmax(mobGroundY, spY0)
                         local entryHoverH = (item.monster == "Ladybug" or item.monster == "Rhino Beetle") and 11.5 or 14.0
-                        -- Atomic flight & fight: enter field airborne when BossHoverMode=true so spawn-frame bites NEVER hit on low FPS / new accounts!
+                        -- Atomic flight & fight: enter field airborne above elevated spawners (e.g. MushroomBush Y=9.3) so spawn-frame bites NEVER hit!
                         local ok = useMobHover
-                            and Nav.TravelTo(Vector3.new(arenaCenter.X, mobGroundY + entryHoverH, arenaCenter.Z), 16, nil)
+                            and Nav.TravelTo(Vector3.new(arenaCenter.X, effMobGroundY + entryHoverH, arenaCenter.Z), 16, nil)
                             or Nav.TravelTo(arenaCenter, 16, nil)
                         if ok then
                             -- Safe aggro approach: glide overhead to spawner standoff (NEVER walk face-first onto Spider/Werewolf/Ladybug!)
@@ -7562,7 +7576,7 @@ function Mobs.RunFieldMobLoop(preemptPriority)
                                         -- Hold safe hover above arena center while waiting for spawner wake (or brief dip at 2.5s if needed)
                                         local dtW = nowT - mobLastStepAt
                                         mobLastStepAt = nowT
-                                        local wakeY = ((not sawMob) and (nowT - fightStart) >= 2.2 and (nowT - fightStart) <= 3.0) and (mobGroundY + 4.5) or (mobGroundY + entryHoverH)
+                                        local wakeY = Mobs.ComputeFieldMobWakeHoverY(mobGroundY, spY0, entryHoverH, sawMob, nowT - fightStart)
                                         Nav.HoverStep(Vector3.new(arenaCenter.X, wakeY, arenaCenter.Z), dtW, 125)
                                     else
                                         ang = ang + 0.55
@@ -7833,6 +7847,7 @@ local Quests = {
     QuestNeedsEquipBeequip = false,
     QuestNeedsFeedItem = nil,
     QuestNeedsFeedItems = {},
+    QuestNeedsWaxItems = {},
     QuestNeedsUseActiveItem = nil,
     QuestNeedsRoyalJelly = false,
     QuestNeedsMonsterType = nil,
@@ -8417,6 +8432,7 @@ local function ResetQuestHints()
     Quests.QuestNeedsEquipBeequip = false
     Quests.QuestNeedsFeedItem = nil
     table.clear(Quests.QuestNeedsFeedItems)
+    table.clear(Quests.QuestNeedsWaxItems)
     Quests.QuestNeedsUseActiveItem = nil
     Quests.QuestNeedsRoyalJelly = false
     Quests.QuestNeedsMonsterType = nil
@@ -8936,6 +8952,12 @@ local function ApplyTaskToScores(taskDef, prog, weight, scores, bees, progRow, s
         }
         Quests.QuestNeedsFeedItems[#Quests.QuestNeedsFeedItems + 1] = feedSpec
         Quests.QuestNeedsFeedItem = feedSpec
+    elseif tType == "Use Items" and (taskDef.Item == "SoftWax" or taskDef.Item == "HardWax") then
+        local remW = tonumber(taskDef.Amount) or 1
+        if type(progRow) == "table" and type(progRow[2]) == "number" and type(progRow[3]) == "number" then
+            remW = mmax(1, math.ceil(progRow[3] - progRow[2]))
+        end
+        Quests.QuestNeedsWaxItems[taskDef.Item] = (Quests.QuestNeedsWaxItems[taskDef.Item] or 0) + remW
     elseif tType == "Use Items" and type(taskDef.Item) == "string" and QUEST_ACTIVE_USE_ITEMS[taskDef.Item] then
         local remU = tonumber(taskDef.Amount) or 1
         if type(progRow) == "table" and type(progRow[2]) == "number" and type(progRow[3]) == "number" then
@@ -11261,6 +11283,7 @@ local Hive = {
     AmuletHandledAt = {},
     LastPromoAt = -1e9,
     LastBeequipAt = -1e9,
+    LastWaxAt = -1e9,
     LastStickerInboxAt = -1e9,
     LastStickerStackAt = -1e9,
     PromosDone = false,
@@ -14924,7 +14947,34 @@ local BEEQUIP_HOST_PREFS = {
     Thumbtack = { "Bubble", "Bucko", "Frosty" },
 }
 
-function Hive.PickBeequipHostCell(beequipName, cells, equippedCellKeys)
+function Hive.NormalizeBeequipCaseEntry(entry)
+    if type(entry) ~= "table" then return nil end
+    local ids = type(entry.IDs) == "table" and entry.IDs or (entry.ID ~= nil and { entry.ID } or nil)
+    if not ids then return nil end
+    local bx = tonumber(entry.BX)
+    local by = tonumber(entry.BY)
+    local isEq = (entry.Equipped == true) or (bx ~= nil and by ~= nil)
+    local f = type(entry.File) == "table" and entry.File or nil
+    local bName = tostring((f and (f.T or f.Type or f.Name)) or entry.Type or entry.Name or "")
+    local pot = tonumber((f and (f.Q or f.Potential)) or entry.Potential) or 0
+    return {
+        ids = ids,
+        name = bName,
+        potential = pot,
+        isEquipped = isEq,
+        bx = bx,
+        by = by,
+    }
+end
+
+local function LookupRawHiveCell(hc, x, y)
+    if type(hc) ~= "table" or not x or not y then return nil end
+    local col = hc["x" .. tostring(x)] or hc[x] or hc[tostring(x)]
+    if type(col) ~= "table" then return nil end
+    return col["y" .. tostring(y)] or col[y] or col[tostring(y)]
+end
+
+function Hive.PickBeequipHostCell(beequipName, cells, equippedCellKeys, reqCheckFn)
     if type(cells) ~= "table" or #cells == 0 then return nil end
     local eqMap = type(equippedCellKeys) == "table" and equippedCellKeys or {}
     local prefs = BEEQUIP_HOST_PREFS[tostring(beequipName or "")]
@@ -14935,7 +14985,7 @@ function Hive.PickBeequipHostCell(beequipName, cells, equippedCellKeys)
             for ci = 1, #cells do
                 local c = cells[ci]
                 local cKey = tostring(c.x) .. "," .. tostring(c.y)
-                if c.bee == wantBee and not eqMap[cKey] then
+                if c.bee == wantBee and not eqMap[cKey] and (reqCheckFn == nil or reqCheckFn(c) == true) then
                     if not bestMatch or c.lvl > bestMatch.lvl then
                         bestMatch = c
                     end
@@ -14952,57 +15002,186 @@ function Hive.PickBeequipHostCell(beequipName, cells, equippedCellKeys)
     for ci = 1, #cells do
         local c = cells[ci]
         local cKey = tostring(c.x) .. "," .. tostring(c.y)
-        if not eqMap[cKey] and (not fallback or c.lvl > fallback.lvl) then
+        if not eqMap[cKey] and (reqCheckFn == nil or reqCheckFn(c) == true) and (not fallback or c.lvl > fallback.lvl) then
             fallback = c
         end
     end
     return fallback
 end
 
+-- Pure Quest-Driven Safe Wax Selector (binary-verified HoneycombTools:463-533 + BeeStats.GetBeequip -> cell.Equips[1] + BeequipFile.W < 5):
+-- Applies ONLY SoftWax (100% safe, prioritized first) or HardWax when explicitly requested by an active quest (e.g. Dapper Bear #4);
+-- NEVER touches SwirledWax/CausticWax, permanent Beequips, or 5/5 maxed-wax Beequips, and prefers lowest-potential non-exclusive Beequips!
+function Hive.PickQuestWaxTarget(waxNeedMap, beequips, honeycomb, getEggFn, isPermanentFn)
+    if type(waxNeedMap) ~= "table" or type(beequips) ~= "table" or type(honeycomb) ~= "table" then
+        return nil, nil, nil, nil
+    end
+    local waxKey = nil
+    if (tonumber(waxNeedMap.SoftWax) or 0) > 0 and (getEggFn and getEggFn("SoftWax") or 0) >= 1 then
+        waxKey = "SoftWax"
+    elseif (tonumber(waxNeedMap.HardWax) or 0) > 0 and (getEggFn and getEggFn("HardWax") or 0) >= 1 then
+        waxKey = "HardWax"
+    end
+    if not waxKey then return nil, nil, nil, nil end
+
+    local caseList = type(beequips.Case) == "table" and beequips.Case or nil
+    if not caseList then return nil, nil, nil, nil end
+
+    local bestX, bestY, bestName = nil, nil, nil
+    local bestRisk = 1e9
+    for _, rawEntry in pairs(caseList) do
+        local norm = Hive.NormalizeBeequipCaseEntry(rawEntry)
+        if norm and norm.isEquipped and norm.bx and norm.by then
+            local rawCell = LookupRawHiveCell(honeycomb, norm.bx, norm.by)
+            local eqArr = type(rawCell) == "table" and type(rawCell.Equips) == "table" and rawCell.Equips or nil
+            local bqFile = eqArr and type(eqArr[1]) == "table" and eqArr[1] or nil
+            if bqFile then
+                local bName = tostring(bqFile.T or bqFile.Type or norm.name or "")
+                local waxHist = type(bqFile.W) == "table" and bqFile.W or nil
+                local waxCnt = waxHist and #waxHist or 0
+                local isPerm = (bqFile.Permanent == true) or (bqFile.P == true)
+                    or (bName == "Reindeer Antlers" or bName == "Festive Wreath")
+                    or (type(isPermanentFn) == "function" and isPermanentFn(bName) == true)
+                if (not isPerm) and waxCnt < 5 then
+                    local pri = BLUE_BEEQUIP_PRIORITY[bName] or 10
+                    local risk = pri * 10 + (tonumber(bqFile.Q) or 0) * 5 + waxCnt
+                    if risk < bestRisk then
+                        bestRisk = risk
+                        bestX = norm.bx
+                        bestY = norm.by
+                        bestName = bName
+                    end
+                end
+            end
+        end
+    end
+    if bestX and bestY then
+        return waxKey, bestX, bestY, bestName
+    end
+    return nil, nil, nil, nil
+end
+
+local function GetBeequipTypesModule()
+    local rs = BSS.Svc and BSS.Svc.RS
+    local bqF = rs and rs:FindFirstChild("Beequips")
+    local btInst = bqF and bqF:FindFirstChild("BeequipTypes")
+    if btInst and btInst:IsA("ModuleScript") then
+        local ok, mod = pcall(require, btInst)
+        if ok and type(mod) == "table" then return mod end
+    end
+    return nil
+end
+
 function Hive.TickBeequipsAndStickers()
     local now = clock()
-    if Config.AutoBeequips and (now - Hive.LastBeequipAt) >= 300 then
+    local wantQuestBQ = Quests.QuestNeedsEquipBeequip == true
+        or (type(Quests.QuestNeedsWaxItems) == "table" and next(Quests.QuestNeedsWaxItems) ~= nil)
+    local bqCooldown = wantQuestBQ and 45 or 300
+    if Config.AutoBeequips and (now - Hive.LastBeequipAt) >= bqCooldown then
         Hive.LastBeequipAt = now
         local st = Cache.GetStats(false)
         local bq = st and st.Beequips
+        -- Rescue newly dropped Beequips from Inbox via binary-verified BeequipEvent("Keep", { BeequipIDs = IDs })!
+        if type(bq) == "table" and type(bq.Inbox) == "table" and #bq.Inbox > 0 then
+            for ii = 1, mmin(3, #bq.Inbox) do
+                local inEntry = bq.Inbox[ii]
+                if type(inEntry) == "table" and type(inEntry.IDs) == "table" then
+                    Net.Call2("BeequipEvent", "Keep", { BeequipIDs = inEntry.IDs }, 1.0)
+                    Cache.MarkDirty("Beequips")
+                    BSS.Log("INFO", "Rescued Beequip from Inbox into Case/Storage")
+                    break
+                end
+            end
+        end
+
         local caseList = type(bq) == "table" and bq.Case or nil
         if type(caseList) == "table" and type(st.Honeycomb) == "table" then
             local cells = Hive.ParseHiveCells(st.Honeycomb)
             if #cells > 0 then
                 local equippedKeys = {}
+                local equippedCount = 0
                 local eqTbl = type(bq.Equipped) == "table" and bq.Equipped or nil
                 if eqTbl then
                     for _, eqIt in pairs(eqTbl) do
                         if type(eqIt) == "table" and eqIt.X and eqIt.Y then
-                            equippedKeys[tostring(eqIt.X) .. "," .. tostring(eqIt.Y)] = true
+                            local ek = tostring(eqIt.X) .. "," .. tostring(eqIt.Y)
+                            if not equippedKeys[ek] then
+                                equippedKeys[ek] = true
+                                equippedCount = equippedCount + 1
+                            end
                         end
                     end
                 end
-                -- Pick highest-ranked unequipped Beequip that has a valid unoccupied host bee!
-                local bestItem = nil
+                for _, rawEntry in pairs(caseList) do
+                    local normE = Hive.NormalizeBeequipCaseEntry(rawEntry)
+                    if normE and normE.isEquipped and normE.bx and normE.by then
+                        local ek = tostring(normE.bx) .. "," .. tostring(normE.by)
+                        if not equippedKeys[ek] then
+                            equippedKeys[ek] = true
+                            equippedCount = equippedCount + 1
+                        end
+                    end
+                end
+
+                local caseSize = tonumber(bq.CaseSize) or 1
+                local btMod = GetBeequipTypesModule()
+                -- Pick highest-ranked unequipped Beequip that has a valid eligible unoccupied host bee!
+                local bestNorm = nil
                 local bestTarget = nil
                 local bestScore = -1
-                for _, item in pairs(caseList) do
-                    if type(item) == "table" and item.ID ~= nil and item.Equipped ~= true then
-                        local bName = tostring(item.Type or item.Name or "")
-                        local basePri = BLUE_BEEQUIP_PRIORITY[bName] or (Quests.QuestNeedsEquipBeequip and 40 or 0)
+                for _, rawEntry in pairs(caseList) do
+                    local norm = Hive.NormalizeBeequipCaseEntry(rawEntry)
+                    if norm and not norm.isEquipped and norm.name ~= "" then
+                        local basePri = BLUE_BEEQUIP_PRIORITY[norm.name] or ((Quests.QuestNeedsEquipBeequip or equippedCount < caseSize) and 35 or 0)
                         if basePri > 0 then
-                            local host = Hive.PickBeequipHostCell(bName, cells, equippedKeys)
+                            local reqFn = nil
+                            if btMod and type(btMod.Get) == "function" then
+                                local okT, tDef = pcall(btMod.Get, norm.name)
+                                if okT and type(tDef) == "table" and type(tDef.CheckReqs) == "function" then
+                                    reqFn = function(c)
+                                        local rawC = LookupRawHiveCell(st.Honeycomb, c.x, c.y)
+                                        if type(rawC) ~= "table" then return false end
+                                        local okR, passR = pcall(tDef.CheckReqs, tDef, rawC)
+                                        return okR and passR == true
+                                    end
+                                end
+                            end
+                            local host = Hive.PickBeequipHostCell(norm.name, cells, equippedKeys, reqFn)
                             if host then
-                                local sc = basePri + (tonumber(item.Potential) or 0) * 3
+                                local sc = basePri + norm.potential * 3
                                 if sc > bestScore then
                                     bestScore = sc
-                                    bestItem = item
+                                    bestNorm = norm
                                     bestTarget = host
                                 end
                             end
                         end
                     end
                 end
-                if bestItem and bestTarget then
-                    Net.Call2("BeequipEvent", "Equip", { BeequipIDs = { bestItem.ID }, X = bestTarget.x, Y = bestTarget.y }, 1.0)
+                if bestNorm and bestTarget then
+                    Net.Call2("BeequipEvent", "Equip", { BeequipIDs = bestNorm.ids, X = bestTarget.x, Y = bestTarget.y }, 1.0)
                     Cache.MarkDirty("Beequips")
-                    BSS.Log("INFO", "Auto-equipped Beequip " .. tostring(bestItem.Type or bestItem.Name) .. " on " .. tostring(bestTarget.bee))
+                    Cache.MarkDirty("Quests")
+                    BSS.Log("INFO", "Auto-equipped Beequip " .. bestNorm.name .. " on " .. tostring(bestTarget.bee) .. " (" .. tostring(bestTarget.x) .. "," .. tostring(bestTarget.y) .. ")")
+                elseif type(Quests.QuestNeedsWaxItems) == "table" and next(Quests.QuestNeedsWaxItems) ~= nil and (now - Hive.LastWaxAt) >= 25 then
+                    local permFn = nil
+                    if btMod and type(btMod.Get) == "function" then
+                        permFn = function(bn)
+                            local okT, tDef = pcall(btMod.Get, bn)
+                            return okT and type(tDef) == "table" and tDef.Permanent == true
+                        end
+                    end
+                    local waxKey, wx, wy, wName = Hive.PickQuestWaxTarget(Quests.QuestNeedsWaxItems, bq, st.Honeycomb, Cache.GetEggCount, permFn)
+                    if waxKey and wx and wy then
+                        Hive.LastWaxAt = now
+                        local okW = Net.ConstructHiveCell(wx, wy, waxKey, 1, nil, nil)
+                        if okW then
+                            Cache.MarkDirty("Beequips")
+                            Cache.MarkDirty("Eggs")
+                            Cache.MarkDirty("Quests")
+                            BSS.Log("INFO", "Quest Wax applied " .. waxKey .. " on " .. tostring(wName) .. " (" .. tostring(wx) .. "," .. tostring(wy) .. ")")
+                        end
+                    end
                 end
             end
         end
