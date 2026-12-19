@@ -1748,7 +1748,23 @@ local RARE_EGG_KEYS = {
     MicroConverter = true, ["Micro-Converter"] = true, Whirligig = true,
     Honeysuckle = true, JellyBeans = true, Neonberry = true, Bitterberry = true,
     RedExtract = true, BlueExtract = true, Gumdrops = true, MoonCharm = true,
+    AntPass = true,
 }
+
+-- Core Blender/Gear crafting fruits (Blueberry->BlueExtract, SunflowerSeed->Oil, Pineapple->Enzymes, Strawberry->RedExtract):
+-- Scooped at 740 (above 420-620 generic bombs/tokens, below 820-1000 S-tier buffs & rare drops!)
+local CRAFT_FRUIT_KEYS = {
+    Blueberry = true,
+    SunflowerSeed = true,
+    Pineapple = true,
+    Strawberry = true,
+}
+
+function Cache.GetEggTokenScore(name)
+    if RARE_EGG_KEYS[name] then return 950 end
+    if CRAFT_FRUIT_KEYS[name] then return 740 end
+    return 500
+end
 
 local ABILITY_SCORES = {
     ["Token Link"] = 1000,
@@ -1759,23 +1775,40 @@ local ABILITY_SCORES = {
     ["Melody"] = 950,
     ["Inflate Balloons"] = 940,
     ["Surprise Party"] = 920,
+    ["Reindeer Fetch"] = 920,
     ["Summon Frog"] = 890,
+    ["Smile Token"] = 880,
+    ["Rain Cloud"] = 860,
+    ["Snowglobe Shake"] = 860,
     ["Blue Boost"] = 840,
     ["Blue Pulse"] = 830,
     ["Target Practice"] = 830,
     ["Focus"] = 820,
+    ["Honey Gift++"] = 820,
     ["Bear Morph"] = 810,
+    ["Map Corruption"] = 800,
+    ["Glitch"] = 800,
+    ["Mind Hack"] = 800,
+    ["Triangulate"] = 780,
     ["Haste+"] = 760,
     ["Impale"] = 760,
+    ["Honey Gift+"] = 760,
+    ["Mark Surge"] = 760,
+    ["White Boost"] = 740,
     ["Haste"] = 720,
     ["Pollen Haze"] = 720,
+    ["Pollen Boost"] = 720,
     ["Fuzz Bombs"] = 700,
     ["Tornado"] = 680,
     ["Blueberry Gift"] = 660,
+    ["Honey Mark+"] = 660,
+    ["Pollen Mark+"] = 660,
     ["Festive Mark"] = 640,
+    ["Rage+"] = 640,
     ["Blue Bomb Sync"] = 620,
     ["Blue Bomb+"] = 600,
     ["Beamstorm"] = 580,
+    ["Honey Gift"] = 580,
     ["Scratch"] = 560,
     ["Blue Bomb"] = 540,
     ["Gumdrop Barrage"] = 520,
@@ -1847,7 +1880,7 @@ function Cache.BuildTokenTextureMap()
             end
             for name, def in pairs(types) do
                 if type(def) == "table" and type(def.Icon) == "string" and def.Icon ~= "" then
-                    local sc = RARE_EGG_KEYS[name] and 950 or 500
+                    local sc = Cache.GetEggTokenScore(name)
                     RegisterTexEntry(texMap, def.Icon, { name = tostring(name), cat = "Item", score = sc }, false)
                 end
             end
@@ -7834,6 +7867,7 @@ local Quests = {
     ToyRetryAt = {},
     ToyFailStreak = {},
     ToyReqsCache = {},
+    RecentHarvestedFields = {},
     InBSSGroup = nil,
     InBSSGroupCheckedAt = -1e9,
     CompleteRetryAt = {},
@@ -10128,13 +10162,15 @@ function Quests.ComputeGearFruitDeficitField(bees, honey, hasItemFn, getEggFn)
     local b = tonumber(bees) or 0
     if b < 10 or b >= 45 then return nil, 0 end
     local h = tonumber(honey) or 0
-    local maxH = mmax(25000000, h * 2.5)
+    local maxH = mmax(b >= 25 and 100000000 or 25000000, h * 2.5)
+    local deferHM = (type(BSS.Hive.ShouldDeferHoneyMaskCrafting) == "function") and BSS.Hive.ShouldDeferHoneyMaskCrafting(hasItemFn, getEggFn) or false
     local gList = BSS.Hive.GEAR_DAG
     local checked = 0
     for i = 1, #gList do
         local g = gList[i]
         local skipG = (g.earlySkip == true and Config.FocusBlueSpeedrun ~= false)
             or (g.speedrunSkip == true and Config.FocusBlueSpeedrun ~= false and Config.SkipHoneycombBelt ~= false)
+            or (g.honeyMaskItem == true and (Config.SkipHoneyMask == true or deferHM))
         if not skipG and b >= g.bees and not hasItemFn(g.cat, g.item) and type(g.mats) == "table" and g.honey <= maxH then
             checked = checked + 1
             local mats = g.mats
@@ -10311,18 +10347,43 @@ local NECTAR_FIELDS = {
 
 local BLUE_NECTAR_ORDER = { "Comforting", "Motivating", "Satisfying", "Refreshing" }
 
--- Pro 2025/2026 Verified BSS Wiki Planter -> Field Growth-Speed Affinity Table:
--- Pesticide (+30% in 5-Bee Zone), Blue Clay/Hydroponic (+25% Blue), Tacky (+25% Starter Zone +100% Pollen),
--- Candy (+25% Strawberry/Pineapple/Coconut), Red Clay (+25% Red), Petal (+25% White + Pine Tree)!
+-- Pro 2025/2026 Tovek v3 PlanterTypes.luau Exact Growth-Speed Affinity Table:
+-- Hydroponic (+50% Blue), Petal (+50% White), Heat-Treated (+50% Red), Pesticide (+30% Strawberry/Spider/Bamboo),
+-- Blue Clay (+25% Blue), Red Clay (+25% Red), Tacky (+25% Starter Zone), Candy (+25% Strawberry/Pineapple/Coconut)!
 local PLANTER_FIELD_AFFINITY = {
-    ["Hydroponic Planter"] = { ["Pine Tree Forest"] = 0.25, ["Bamboo Field"] = 0.25, ["Blue Flower Field"] = 0.25, ["Stump Field"] = 0.25 },
-    ["Blue Clay Planter"]  = { ["Pine Tree Forest"] = 0.25, ["Bamboo Field"] = 0.25, ["Blue Flower Field"] = 0.25, ["Stump Field"] = 0.25 },
-    ["Red Clay Planter"]   = { ["Rose Field"] = 0.25, ["Strawberry Field"] = 0.25, ["Mushroom Field"] = 0.25, ["Pepper Patch"] = 0.25 },
-    ["Petal Planter"]      = { ["Dandelion Field"] = 0.25, ["Sunflower Field"] = 0.25, ["Spider Field"] = 0.25, ["Pineapple Patch"] = 0.25, ["Pumpkin Patch"] = 0.25, ["Coconut Field"] = 0.25, ["Pine Tree Forest"] = 0.25 },
-    ["Tacky Planter"]      = { ["Sunflower Field"] = 0.25, ["Dandelion Field"] = 0.25, ["Mushroom Field"] = 0.25, ["Blue Flower Field"] = 0.25, ["Clover Field"] = 0.25 },
-    ["Pesticide Planter"]  = { ["Strawberry Field"] = 0.30, ["Spider Field"] = 0.30, ["Bamboo Field"] = 0.30 },
-    ["Candy Planter"]      = { ["Strawberry Field"] = 0.25, ["Pineapple Patch"] = 0.25, ["Coconut Field"] = 0.25 },
+    ["Hydroponic Planter"]   = { ["Pine Tree Forest"] = 0.50, ["Bamboo Field"] = 0.50, ["Blue Flower Field"] = 0.50, ["Stump Field"] = 0.50 },
+    ["Heat-Treated Planter"] = { ["Rose Field"] = 0.50, ["Strawberry Field"] = 0.50, ["Mushroom Field"] = 0.50, ["Pepper Patch"] = 0.50 },
+    ["Blue Clay Planter"]    = { ["Pine Tree Forest"] = 0.25, ["Bamboo Field"] = 0.25, ["Blue Flower Field"] = 0.25, ["Stump Field"] = 0.25 },
+    ["Red Clay Planter"]     = { ["Rose Field"] = 0.25, ["Strawberry Field"] = 0.25, ["Mushroom Field"] = 0.25, ["Pepper Patch"] = 0.25 },
+    ["Petal Planter"]        = { ["Dandelion Field"] = 0.50, ["Sunflower Field"] = 0.50, ["Spider Field"] = 0.50, ["Pineapple Patch"] = 0.50, ["Pumpkin Patch"] = 0.50, ["Coconut Field"] = 0.50 },
+    ["Tacky Planter"]        = { ["Sunflower Field"] = 0.25, ["Dandelion Field"] = 0.25, ["Mushroom Field"] = 0.25, ["Blue Flower Field"] = 0.25, ["Clover Field"] = 0.25 },
+    ["Pesticide Planter"]    = { ["Strawberry Field"] = 0.30, ["Spider Field"] = 0.30, ["Bamboo Field"] = 0.30 },
+    ["Candy Planter"]        = { ["Strawberry Field"] = 0.25, ["Pineapple Patch"] = 0.25, ["Coconut Field"] = 0.25 },
 }
+
+-- Pure Post-Harvest Field Degradation Memory (prevents brown back-to-back replanting after LocalPlanters.UnloadPlanter clears live FieldDeg!)
+function Quests.RecordPlanterFieldDegradation(recentMap, fieldName, prevDeg, nowSec)
+    if type(recentMap) ~= "table" or type(fieldName) ~= "string" or fieldName == "" then return end
+    local d = mmax(tonumber(prevDeg) or 0, 0.35)
+    recentMap[fieldName] = { deg = d, ts = tonumber(nowSec) or clock() }
+end
+
+function Quests.MergeRecentFieldDegradation(fieldDegMap, recentMap, nowSec)
+    if type(fieldDegMap) ~= "table" or type(recentMap) ~= "table" then return fieldDegMap end
+    local nowT = tonumber(nowSec) or clock()
+    for fn, rec in pairs(recentMap) do
+        if type(rec) == "table" and type(rec.deg) == "number" and type(rec.ts) == "number" then
+            local elapsedMin = mmax(0, (nowT - rec.ts) / 60)
+            local eff = rec.deg - (elapsedMin * 0.01)
+            if eff > 0.01 then
+                fieldDegMap[fn] = mmax(tonumber(fieldDegMap[fn]) or 0, eff)
+            else
+                recentMap[fn] = nil
+            end
+        end
+    end
+    return fieldDegMap
+end
 
 -- Pure BSS Wiki Planter Growth-Speed Bonus lookup (unit-testable!): returns 0.30 / 0.25 / 0
 function Quests.GetPlanterFieldGrowthBonus(planterName, fieldName)
@@ -10857,6 +10918,9 @@ function Quests.TickPlantersAndNectars(preemptPriority)
                 if isBonus and growth >= 1.0 then
                     Quests.RecordPlanterBonusHarvest(pType, fName, Cache.GetOsTime())
                 end
+                if fName ~= "" then
+                    Quests.RecordPlanterFieldDegradation(Quests.RecentHarvestedFields, fName, tonumber(v.FieldDeg) or 0, clock())
+                end
                 Cache.MarkDirty("Modifiers")
                 Cache.MarkDirty()
                 BSS.Log("INFO", "Harvested " .. pType .. " in " .. (fName ~= "" and fName or "field") .. " (" .. tostring(math.floor(growth * 100)) .. "%)")
@@ -10886,6 +10950,7 @@ function Quests.TickPlantersAndNectars(preemptPriority)
                 owned[pName] = true
             end
         end
+        Quests.MergeRecentFieldDegradation(fieldDegMap, Quests.RecentHarvestedFields, clock())
         local pName, targetField = Quests.SelectNextPlanterPlacement(owned, activeFields, nectarSecs, bees, Quests.QuestNeedsNectar, fieldDegMap, qPlanterFields)
         if pName and targetField then
             local okT = Nav.TravelToField(targetField, preemptPriority)
@@ -14471,6 +14536,24 @@ function Hive.ComputeQuestLevelFinishTreatBuy(qNeedLv, bondNeed, curTreats, hone
     return mmin(750, needT)
 end
 
+-- Pure Pre-35 Huge-Treat-Sink Progression Guard (unit-testable!):
+-- Blocks 5,000-Treat (50M Honey) quests like Mother Bear's Sights On The Stars from burning 3M Honey every 90s
+-- while still climbing HiveSlots #26..#35 (<35 bees & Honey < 1.15x nextSlotCost), while STILL allowing
+-- <=800-Treat finishers (Eight To Eight / Family Final) & preserving normal ShouldHoldShopForNextSlot!
+function Hive.ShouldHoldQuestTreatsForProgression(wantAmt, bees, unlocked, honey, nextSlotCost)
+    if Hive.ShouldHoldShopForNextSlot(honey, bees, unlocked, nextSlotCost) then
+        return true
+    end
+    local w = tonumber(wantAmt) or 0
+    local b = tonumber(bees) or 0
+    local h = tonumber(honey) or 0
+    local cost = tonumber(nextSlotCost) or 0
+    if w > 800 and b < 35 and cost > 0 and h < (cost * 1.15) then
+        return true
+    end
+    return false
+end
+
 -- Pure Quest-Treat Honey guard (unit-testable!):
 -- Allows cheap tutorial quests (<= 25 Treats), fast post-Silver-Soakers quest finishers (<= 150 Treats at >=4M Honey when nextGear >= 100M & cost <= 25% Honey),
 -- respects holdingForSlot (blocks 5,000-Treat 50M Sights On The Stars drains while saving for HiveSlot #30/#35!),
@@ -14670,9 +14753,9 @@ function Hive.TickSmartFeeder(preemptPriority)
         local honeyNow = Cache.GetHoney()
         local unlockedQ = Cache.GetUnlockedCells()
         local nextSlotQ = (#cells == unlockedQ and unlockedQ < 35) and Cache.GetHiveSlotCost(unlockedQ + 1) or 0
-        local holdSlotQ = Hive.ShouldHoldShopForNextSlot(honeyNow, #cells, unlockedQ, nextSlotQ)
         local nextGearH = Hive.FindNextAffordableMatGearHoney(#cells, Cache.HasItem, HasMats, hasVicF)
         local deficitF = mmax(0, wantAmt - haveF)
+        local holdSlotQ = Hive.ShouldHoldQuestTreatsForProgression(deficitF, #cells, unlockedQ, honeyNow, nextSlotQ)
         local canBuyQuestTreats = deficitF > 0 and Hive.ShouldBuyQuestTreatsNow(deficitF, #cells, honeyNow, nextGearH, holdSlotQ)
         if deficitF > 0 and qFeed.item == "Treat" and canBuyQuestTreats and Config.AutoBuyQuestTreats ~= false and atHive and (now - Hive.LastTreatBuyAt) >= 90 then
             local c1 = Hive.GetTreatBatchCost(1, st)
