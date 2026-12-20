@@ -4705,6 +4705,27 @@ local FIELD_MOB_SPAWNERS = {
     { spawner = "RoseBush2",         field = "Rose Field",       gate = 15, minLv = 7, monster = "Scorpion" },
 }
 
+-- Exact live BSS Commando Chick capture counter (Tovek v3 Capture Chicks.luau: Totals["CaughtCommando Chick"]!)
+function Mobs.GetCommandoChickKills(st)
+    if type(st) ~= "table" then return 0 end
+    local best = 0
+    local totals = type(st.Totals) == "table" and st.Totals or nil
+    if totals then
+        local c1 = tonumber(totals["CaughtCommando Chick"]) or 0
+        if c1 > best then best = c1 end
+        local tk = type(totals.Kills) == "table" and totals.Kills or nil
+        if tk then
+            local c2 = tonumber(tk["Commando Chick"]) or 0
+            if c2 > best then best = c2 end
+        end
+    end
+    if type(st.MonsterKills) == "table" then
+        local c3 = tonumber(st.MonsterKills["Commando Chick"]) or 0
+        if c3 > best then best = c3 end
+    end
+    return best
+end
+
 -- Exact live-verified BSS Commando Chick level scaling formula (MonsterSpawners["Commando Chick"].MonsterLevel)
 function Mobs.GetCommandoChickLevel(kills)
     local rem = tonumber(kills) or 0
@@ -7026,8 +7047,7 @@ function Mobs.RunBossIfReady(preemptPriority, forceAntChallenge)
     -- Commando Chick (High-value Tickets/Magic Beans/Star Jelly/Gold Egg/Star Treat/Mythic Egg @ 50 kills -> overhead hover Y=68.0!)
     if Config.AutoCommandoChick and bees >= 15 and (clock() - Mobs.CommandoSkippedAt) > 1800 and Mobs.IsSpawnerEligible("Commando Chick") then
         local st = Cache.GetStats(false)
-        local killsTbl = st and ((type(st.Totals) == "table" and type(st.Totals.Kills) == "table" and st.Totals.Kills) or (type(st.MonsterKills) == "table" and st.MonsterKills)) or nil
-        local kills = (killsTbl and tonumber(killsTbl["Commando Chick"])) or 0
+        local kills = Mobs.GetCommandoChickKills(st)
         local sp = Cache.Spawners["Commando Chick"]
         local commandoReady = Mobs.IsCommandoReady(bees, maxLv, minLv, kills, Config.FocusBlueSpeedrun ~= false, avgLv, viciousLv)
         if sp and commandoReady then
@@ -9023,7 +9043,7 @@ local function ApplyTaskToScores(taskDef, prog, weight, scores, bees, progRow, s
             end
             return
         end
-        local tokKey = tostring(taskDef.Item or taskDef.Token or taskDef.TypeName or taskDef.Tag or "")
+        local tokKey = tostring(taskDef.Item or taskDef.Token or taskDef.TypeName or taskDef.Tag or taskDef.Source or "")
         if not suppressSideHints and tokKey ~= "" then
             Quests.QuestNeededTokenTags[tokKey] = true
             if tokKey == "Sprout" then
@@ -9047,6 +9067,9 @@ local function ApplyTaskToScores(taskDef, prog, weight, scores, bees, progRow, s
                 end
             elseif tokKey == "Windy Bee" then
                 Quests.QuestNeedsWildWindy = true
+            elseif tokKey == "Honeystorm" or taskDef.Source == "Honeystorm" then
+                Quests.QuestNeedsToy = "Honeystorm"
+                Quests.QuestNeedsToys["Honeystorm"] = true
             end
         end
         local fList = TOKEN_FRUIT_FIELDS[tokKey]
@@ -9834,7 +9857,7 @@ local TOY_TARGETS = {
     { name = "Free Ant Pass Dispenser",   gate = 20, cd = 7200,  playtime = false, cfg = "AutoDispensers" },
     { name = "Free Robo Pass Dispenser",  gate = 30, cd = 79200, playtime = false, cfg = "AutoDispensers" },
     { name = "Coconut Dispenser",         gate = 35, cd = 14400, playtime = false, cfg = "AutoDispensers" },
-    { name = "Glue Dispenser",            gate = 20, cd = 79200, playtime = false, cfg = "AutoDispensers" },
+    { name = "Honeystorm",                gate = 10, cd = 14400, playtime = false, cfg = "AutoDispensers" },
     { name = "Field Booster",             gate = 25, cd = 2700,  playtime = false, cfg = "AutoFieldBoosters" },
     { name = "Sprout Summoner",           gate = 0,  cd = 57600, playtime = false, cfg = "AutoDispensers" },
     { name = "Mythic Meteor Shower",      gate = 15, cd = 79200, playtime = false, cfg = "AutoMeteorShower" },
@@ -9872,6 +9895,9 @@ local TOY_FALLBACK_REQS = {
     },
     ["Sprout Summoner"]            = {
         { Type = "Discover Bees", Rarity = "Legendary", Amount = 8 },
+    },
+    ["Honeystorm"]                 = {
+        { Type = "Discover Bees", Rarity = "Legendary", Amount = 4 },
     },
     ["Mythic Meteor Shower"]       = {
         { Type = "Discover Bees", Rarity = "Mythic", Amount = 3 },
@@ -16546,7 +16572,9 @@ function HUD.CheckMilestones(snap)
     end
 
     local st = Cache.GetStats(false)
-    local hasSSA = st and type(st.Amulets) == "table" and type(st.Amulets["Supreme Star Amulet"]) == "table"
+    local ams = st and type(st.Amulets) == "table" and st.Amulets or nil
+    local hasSSA = ams ~= nil and (type(ams["Supreme Star Amulet"]) == "table"
+        or (type(ams.Star) == "table" and tostring(ams.Star.Type or "") == "Supreme Star Amulet"))
     if hasSSA and not HUD.NotifiedMilestones["ssa"] then
         HUD.NotifiedMilestones["ssa"] = true
         return "Milestone: Supreme Star Amulet"
