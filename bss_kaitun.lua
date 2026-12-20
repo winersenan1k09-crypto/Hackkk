@@ -9081,16 +9081,17 @@ function Quests.ComputeGearSprintBonus(honey, bees, hasItemFn, getEggFn, speedru
     local b = tonumber(bees) or 0
     local h = tonumber(honey) or 0
     if b < 25 or h < 12000000 then return 0, nil end
-    -- Major Bee-Zone Gate Sprint (Slot #30 -> Onett/Free Diamond Egg/Nectar Pot, Slot #35 -> Spirit Bear/Coconut/Wind Shrine!)
+    -- Major Bee-Zone Gate Sprint (Slot #30 -> Onett/Free Diamond Egg/Nectar Pot, Slots #31..#35 -> 35-Bee Zone / Spirit Bear!)
     -- OR Free Gold/Mythic Egg Hive-Slot Sprint (when a free Gold/Mythic Egg is already waiting in bag for instant 0-Honey hatch!)
     local eggFn = type(getEggFn) == "function" and getEggFn or Cache.GetEggCount
     local u = tonumber(unlocked)
     if u ~= nil and b == u and type(Cache.GetHiveSlotCost) == "function" then
         local goldKeep = (Config.SkipHoneyMask ~= true and (type(hasItemFn) ~= "function" or not hasItemFn("Accessory", "Honey Mask"))) and 5 or 0
         local hasFreeHighEgg = b >= 25 and b < 35 and ((tonumber(eggFn("Gold")) or 0) > goldKeep or (tonumber(eggFn("Mythic")) or 0) > 0)
-        if b == 29 or b == 34 or hasFreeHighEgg then
+        if b == 29 or (b >= 30 and b < 35) or hasFreeHighEgg then
             local slotCost = Cache.GetHiveSlotCost(b + 1)
-            if slotCost > 0 and h >= (slotCost * 0.78) and h < slotCost then
+            local thr = (b >= 30 and b < 35) and 0.60 or 0.78
+            if slotCost > 0 and h >= (slotCost * thr) and h < slotCost then
                 return 680, "HiveSlot #" .. tostring(b + 1)
             end
         end
@@ -9553,7 +9554,15 @@ function Quests.ComputeFieldBoostBonus(fieldColor, fieldGate, boostRem, boostCom
     local g = tonumber(fieldGate) or 0
     if speedrun and b >= 15 then
         if fieldColor == "Blue" then
-            if c >= 3 then return 1120 elseif c == 2 then return 860 else return 580 end
+            if g >= 15 then
+                if c >= 3 then return 1120 elseif c == 2 then return 860 else return 580 end
+            elseif g >= 5 then
+                if c >= 3 then return 920 elseif c == 2 then return 680 else return 420 end
+            elseif b >= 25 then
+                return (c >= 2) and 320 or 180
+            else
+                if c >= 3 then return 920 elseif c == 2 then return 680 else return 420 end
+            end
         elseif fieldColor == "Red" or g == 0 then
             return (c >= 2) and 140 or 80
         else
@@ -12981,15 +12990,15 @@ function Hive.HasDiscoveredBee(st, beeName)
 end
 
 -- Pure Imminent Hive-Slot Shop Hold (unit-testable!):
--- Pauses non-essential RJ/BulkTreat/BasicEgg shop spends at >=68% for normal Slots #26..#34,
--- and >=50% specifically for Major Bee-Zone Gate Slots (#30 -> Onett + Free Diamond Egg, #35 -> Spirit Bear + Wind Shrine)!
+-- Pauses non-essential RJ/BulkTreat/BasicEgg shop spends at >=68% for normal Slots #26..#29,
+-- and >=50% for Slot #30 (Onett + Free Diamond Egg) & ALL expensive 30..35 Zone Slots (#31..#35 -> Spirit Bear + Wind Shrine)!
 function Hive.ShouldHoldShopForNextSlot(honey, bees, unlocked, nextSlotCost)
     local h = tonumber(honey) or 0
     local b = tonumber(bees) or 0
     local u = tonumber(unlocked) or b
     local cost = tonumber(nextSlotCost) or 0
     if b < u or u >= 35 or cost <= 0 then return false end
-    local frac = (u == 29 or u == 34) and 0.50 or 0.68
+    local frac = (u == 29 or u >= 30) and 0.50 or 0.68
     return h >= (cost * frac) and h < cost
 end
 
@@ -13101,12 +13110,13 @@ end
 
 -- Pure Phase-Aware Bulk Hive Leveler (unit-testable!):
 -- P2_Mid35 -> Lv8 | P3_PreSSA45 -> Vicious Lv12 / Hive Lv10 | P4_BluePivot (requires Gifted Puppy!) -> Lv17 | P5_EndBlue50 -> Lv20!
-function Hive.ComputeBulkLevelTreatBuy(phase, honey, minLv, vicLv, hasGiftedPuppy, savingForGear, singleTreatCost)
+function Hive.ComputeBulkLevelTreatBuy(phase, honey, minLv, vicLv, hasGiftedPuppy, savingForGear, singleTreatCost, nextSlotCost)
     if savingForGear then return 0 end
     local h = tonumber(honey) or 0
     local mLv = tonumber(minLv) or 1
     local vLv = tonumber(vicLv) or 0
     local c1 = mmax(1000, tonumber(singleTreatCost) or 10000)
+    local slotC = tonumber(nextSlotCost) or 0
 
     local needPuppyGate = (Config.RequirePuppyAndMoonForBulkLv == true) and (Config.BuyPuppyBee == true)
     local puppyOk = (hasGiftedPuppy == true) or (not needPuppyGate)
@@ -13116,6 +13126,10 @@ function Hive.ComputeBulkLevelTreatBuy(phase, honey, minLv, vicLv, hasGiftedPupp
         if mLv < 5 and h >= 3000000 then
             local nbAmt = mmin(100, mfloor((h * 0.08) / c1))
             if nbAmt >= 25 then return nbAmt end
+        end
+        -- NEVER drain 30M/hr on Lv7->8 Treats while saving toward Hive Slots #26..#35 (only bulk-level once Honey >= 1.35x nextSlotCost)!
+        if slotC > 0 and h < (slotC * 1.35) then
+            return 0
         end
         if (mLv < 8 or (vLv > 0 and vLv < 10)) and h >= 40000000 then
             local amt = mmin(100, mfloor((h * 0.04) / c1))
@@ -13567,12 +13581,13 @@ function Hive.TickShopDAG()
         end
     end
 
-    -- 8c. Phase-Aware Bulk Hive Leveler (P2 Lv8 -> P3 Vicious Lv12/Hive Lv10 -> P4 Lv17 w/ Gifted Puppy -> P5 Lv20!)
-    if Config.AutoSmartFeeder and (now - Hive.LastBulkTreatAt) >= 120 then
+    -- 8c. Phase-Aware Bulk Hive Leveler (P2 Lv8 only above 1.35x nextSlotCost @ 300s cd -> P3 Vicious Lv12/Hive Lv10 -> P4 Lv17 -> P5 Lv20!)
+    local bulkTreatCd = (curPhaseShop == "P2_Mid35") and 300 or 120
+    if Config.AutoSmartFeeder and (now - Hive.LastBulkTreatAt) >= bulkTreatCd then
         local _, _, minLvShop, vicLvShop = Cache.CountBeesAndStats()
         local hasGiftedPuppyShop = (giftedShop.Puppy or 0) >= 1
         local t1Cost = Hive.GetTreatBatchCost(1, st)
-        local bulkTreats = Hive.ComputeBulkLevelTreatBuy(curPhaseShop, honey, minLvShop, vicLvShop, hasGiftedPuppyShop, savingForGear or nearSlotHold, t1Cost)
+        local bulkTreats = Hive.ComputeBulkLevelTreatBuy(curPhaseShop, honey, minLvShop, vicLvShop, hasGiftedPuppyShop, savingForGear or nearSlotHold, t1Cost, nextSlotCostT)
         if bulkTreats >= 25 then
             local totCost = Hive.GetTreatBatchCost(bulkTreats, st)
             if Hive.CanAffordItem("Eggs", "Treat", totCost, nil) then
