@@ -14217,43 +14217,58 @@ function Hive.ScoreBlueAmulet(amuletType, am, minBeeLv)
     local isKB = string.find(at, "king", 1, true) ~= nil or string.find(at, "beetle", 1, true) ~= nil
     local sc = 0
 
-    local function AddStat(statKey, val, colorParam)
+    local function AddStat(statKey, val, colorParam, tagParam)
         local k = string.lower(tostring(statKey or ""))
         local n = tonumber(val) or 0
         if n <= 0 then return end
         local col = string.lower(tostring(colorParam or ""))
+        local tag = string.lower(tostring(tagParam or ""))
+        local isIC = string.find(k, "pollenconversion", 1, true) ~= nil or string.find(k, "instant", 1, true) ~= nil
         if isMoon then
+            -- Tovek v3 Amulets.luau exact Moon Amulet Mod Types:
+            -- ContainerSpace (25K..250K), PollenValue (HPP 2%..8% #1 Blue stat!), TreatBondMultiplier (3%..10%),
+            -- TicketChance (1%..5%), MovementCollection (1..3); STRICTLY rejects PollenConversion (IC) & BattleBondMultiplier!
+            if isIC or string.find(k, "battlebond", 1, true) ~= nil then
+                return
+            end
             if string.find(k, "capacity", 1, true) or string.find(k, "container", 1, true) then
                 sc = sc + mmin(60, (n / 250000) * 60)
-            elseif string.find(k, "honeyperpollen", 1, true) or (string.find(k, "honey", 1, true) and string.find(k, "pollen", 1, true)) then
+            elseif k == "pollenvalue" or string.find(k, "honeyperpollen", 1, true) or (string.find(k, "honey", 1, true) and string.find(k, "pollen", 1, true)) then
                 local pct = n > 1 and n or (n * 100)
                 sc = sc + mmin(42, (pct / 8) * 42)
-            elseif string.find(k, "bond", 1, true) then
+            elseif string.find(k, "treatbond", 1, true) or (string.find(k, "bond", 1, true) and not string.find(k, "battle", 1, true)) then
                 local pct = n > 1 and n or (n * 100)
                 local w = (lv < 18) and 32 or 10
                 sc = sc + mmin(w, (pct / 10) * w)
+            elseif string.find(k, "ticketchance", 1, true) then
+                local pct = n > 1 and n or (n * 100)
+                sc = sc + mmin(14, (pct / 5) * 14)
             elseif string.find(k, "speed", 1, true) then
                 -- Pro Blue Moon Amulet: Player Movespeed (+8%) boosts token/bubble pickup velocity!
                 local pct = n > 1 and n or (n * 100)
                 sc = sc + mmin(16, (pct / 8) * 16)
-            elseif col == "" and string.find(k, "pollen", 1, true) and not string.find(k, "red", 1, true) and not string.find(k, "white", 1, true) and not string.find(k, "blue", 1, true) then
+            elseif string.find(k, "movementcollection", 1, true) then
+                sc = sc + mmin(8, n * 2.5)
+            elseif col == "" and tag == "" and string.find(k, "pollen", 1, true) and not string.find(k, "red", 1, true) and not string.find(k, "white", 1, true) and not string.find(k, "blue", 1, true) then
                 sc = sc + 18
             elseif col == "white" or string.find(k, "white", 1, true) or col == "blue" or string.find(k, "blue", 1, true) then
                 sc = sc + 12
+            elseif tag ~= "" or col ~= "" then
+                sc = sc + 4
             end
-            -- Pro Blue Meta: NEVER reward Instant Conversion on Moon Amulet (IC hurts Buoyant Balloon filling!)
             return
         end
         if isAnt then
+            if isIC then return end
             if string.find(k, "criticalpower", 1, true) or (string.find(k, "crit", 1, true) and string.find(k, "power", 1, true)) then
                 sc = sc + 30
             elseif string.find(k, "criticalchance", 1, true) or string.find(k, "crit", 1, true) then
                 sc = sc + 28
-            elseif string.find(k, "convert", 1, true) or string.find(k, "production", 1, true) then
+            elseif string.find(k, "convert", 1, true) or string.find(k, "production", 1, true) or string.find(k, "baseconversion", 1, true) then
                 sc = sc + 26
             elseif col == "blue" or (string.find(k, "blue", 1, true) and string.find(k, "pollen", 1, true)) then
                 sc = sc + 26
-            elseif col == "" and string.find(k, "pollen", 1, true) and not string.find(k, "red", 1, true) then
+            elseif col == "" and tag == "" and string.find(k, "pollen", 1, true) and not string.find(k, "red", 1, true) then
                 sc = sc + 20
             elseif string.find(k, "speed", 1, true) then
                 sc = sc + 10
@@ -14261,7 +14276,8 @@ function Hive.ScoreBlueAmulet(amuletType, am, minBeeLv)
             return
         end
         if isKB then
-            if string.find(k, "convert", 1, true) or string.find(k, "production", 1, true) then
+            if isIC then return end
+            if string.find(k, "convert", 1, true) or string.find(k, "production", 1, true) or string.find(k, "baseconversion", 1, true) then
                 sc = sc + 40
             elseif string.find(k, "attack", 1, true) then
                 sc = sc + (col == "blue" and 28 or 20)
@@ -14270,20 +14286,23 @@ function Hive.ScoreBlueAmulet(amuletType, am, minBeeLv)
             end
             return
         end
-        -- Shell / Stick Bug / Star (non-SSA) / Cog Amulets (2025/2026 Pro Blue: Convert + Blue + BAR + HPP + Cap + Crit + Pollen + Goo!)
-        if string.find(k, "convert", 1, true) or string.find(k, "production", 1, true) then
+        -- Shell / Stick Bug / Star (non-SSA) / Cog Amulets (Tovek v3 exact: BaseProductionRate, BaseConversionRate, PollenValue, HoneyFromTokens, GooAmount!)
+        if isIC or string.find(k, "gooconversion", 1, true) ~= nil then return end
+        if string.find(k, "convert", 1, true) or string.find(k, "production", 1, true) or string.find(k, "baseconversion", 1, true) then
             sc = sc + 32
         elseif col == "blue" or (string.find(k, "blue", 1, true) and string.find(k, "pollen", 1, true)) then
             sc = sc + 30
         elseif string.find(k, "ability", 1, true) then
             sc = sc + 28
-        elseif string.find(k, "honeyperpollen", 1, true) or (string.find(k, "honey", 1, true) and string.find(k, "pollen", 1, true)) then
+        elseif k == "pollenvalue" or string.find(k, "honeyperpollen", 1, true) or (string.find(k, "honey", 1, true) and string.find(k, "pollen", 1, true)) then
             sc = sc + 26
         elseif string.find(k, "capacity", 1, true) or string.find(k, "container", 1, true) then
             sc = sc + 24
+        elseif string.find(k, "honeyfromtokens", 1, true) then
+            sc = sc + 22
         elseif string.find(k, "crit", 1, true) then
             sc = sc + 22
-        elseif col == "" and string.find(k, "pollen", 1, true) and not string.find(k, "red", 1, true) then
+        elseif col == "" and tag == "" and string.find(k, "pollen", 1, true) and not string.find(k, "red", 1, true) then
             sc = sc + 18
         elseif string.find(k, "goo", 1, true) then
             sc = sc + 14
@@ -14297,7 +14316,7 @@ function Hive.ScoreBlueAmulet(amuletType, am, minBeeLv)
             local m = am.Mods[i]
             if type(m) == "table" then
                 local p = type(m.Params) == "table" and m.Params or nil
-                AddStat(m.Type, m.Value, p and (p.Color or p.Zone) or "")
+                AddStat(m.Type, m.Value, p and (p.Color or p.Zone) or "", p and p.Tag or "")
             end
         end
         return sc
@@ -14305,7 +14324,7 @@ function Hive.ScoreBlueAmulet(amuletType, am, minBeeLv)
     local stats = type(am.Stats) == "table" and am.Stats or am
     for k, v in pairs(stats) do
         if type(v) == "number" then
-            AddStat(k, v, "")
+            AddStat(k, v, "", "")
         end
     end
     return sc
@@ -14719,7 +14738,7 @@ function Hive.TickAutoMutation(preemptPriority)
     local okRet = Nav.ReturnToHive(false, preemptPriority)
     if not okRet then return false end
     Net.ConstructHiveCell(target.x, target.y, "Neonberry", 1, false, nil)
-    task.wait(0.25)
+    task.wait(0.35)
     local okMut = Net.ConstructHiveCell(target.x, target.y, "Bitterberry", 10, false, nil)
     if okMut then
         BSS.Log("INFO", "Auto-Mutation fed Neonberry + 10 Bitterberry to " .. target.bee .. " at (" .. tostring(target.x) .. "," .. tostring(target.y) .. ")")
