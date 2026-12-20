@@ -6622,13 +6622,42 @@ function Mobs.IsKingBeetleReady(bees, maxLv, minLv, speedrun)
     return b >= 18 and (tonumber(maxLv) or 0) >= 7
 end
 
--- Pure Tunnel Bear aerial hover calculator (Tovek v3 Tunnel Bear: AttackRadius=15, WalkSpeed=6, Timeout=150s):
--- Hover at (bossX + 8, 25.0, -47) -> 18 studs vertical clearance (> AttackRadius=15 = 0 damage!) & 19.7 studs 3D distance
--- (vs old dx=+28 -> 33.3 studs which dropped bee aggro!) so 100% of bees stay glued on Tunnel Bear!
+-- Pure Tunnel Bear aerial hover calculator (Tovek v3 Tunnel Bear: AttackPower=1000, AttackRadius=15, WalkSpeed=6, LungePower=5, Timeout=150s):
+-- Live-verified TunnelBearTunnel floor=3.3, ceiling=29.1, Territory Y=[2.3..33.7], bear HRP Y~11..13 mid-lunge.
+-- Hover at (bossX + 16, clamp(bossY + 14.5, 25.5, 27.0), -47) -> ~21.6 studs 3D (> AttackRadius=15 + lunge = 0 damage, < 28 bee aggro = full DPS)!
 function Mobs.ComputeTunnelBearHoverPos(bossPos)
     local bx = (typeof(bossPos) == "Vector3") and bossPos.X or 365
-    local nextX = math.min(990, math.max(350, bx + 8))
-    return Vector3.new(nextX, 25.0, -47)
+    local by = (typeof(bossPos) == "Vector3") and bossPos.Y or 11.0
+    local nextX = math.min(990, math.max(355, bx + 16))
+    local hoverY = math.min(27.0, math.max(25.5, by + 14.5))
+    return Vector3.new(nextX, hoverY, -47)
+end
+
+-- Pure death/respawn/eviction detector for ALL solo boss fights (Tunnel Bear 1000-DMG 1-shot, King Beetle, Coconut Crab, Commando Chick):
+-- Prevents a player death/respawn (fresh Character at Hive with 100% HP while solo boss despawns) from being mistaken for a boss kill with 0 backoff!
+function Mobs.IsBossFightCompromised(startChar, curChar, curHp, curPos, lastBossPos, maxDist)
+    if curChar == nil then return true end
+    if startChar ~= nil and curChar ~= startChar then return true end
+    if (tonumber(curHp) or 0) <= 0 then return true end
+    if typeof(curPos) == "Vector3" and typeof(lastBossPos) == "Vector3" then
+        local lim = tonumber(maxDist) or 140
+        if (curPos - lastBossPos).Magnitude > lim then
+            return true
+        end
+    end
+    return false
+end
+
+local function IsCurrentBossFightCompromised(startChar, refPos, maxDist)
+    local cChar, cHum, cHrp = Nav.GetCharParts()
+    return Mobs.IsBossFightCompromised(
+        startChar,
+        cChar,
+        cHum and cHum.Health or 0,
+        cHrp and cHrp.Position or nil,
+        refPos,
+        maxDist
+    )
 end
 
 -- Pure Tunnel Bear 35s DPS feasibility guard: if <22% HP dealt after 35s (projected >160s > 150s boss timeout),
@@ -6856,10 +6885,16 @@ function Mobs.RunBossIfReady(preemptPriority, forceAntChallenge)
             local aggroPos = useHover and Vector3.new(150, 18.5, 162) or Vector3.new(182, 4, 218)
             local ok = Nav.TravelTo(aggroPos, 18, nil)
             if ok then
+                local startCharK = Nav.GetCharParts()
                 local m0, r0 = nil, nil
                 local spEnd = clock() + Mobs.BossSpawnGraceSec
                 local spStepAt = clock()
                 while BSS.IsRunning() and clock() < spEnd do
+                    if IsCurrentBossFightCompromised(startCharK, arenaPos, 160) then
+                        Nav.ReleaseHover()
+                        Mobs.SpawnerBackoffUntil["King Beetle Cave"] = clock() + 900
+                        return false
+                    end
                     if useHover then
                         local nowS = clock()
                         Nav.HoverStep(Vector3.new(150, 22.5, 162), nowS - spStepAt, 115)
@@ -6880,7 +6915,7 @@ function Mobs.RunBossIfReady(preemptPriority, forceAntChallenge)
                 while BSS.IsRunning() and clock() < deadline do
                     BSS.TouchHeartbeat("P4_KingBeetle")
                     if BSS.HUD and type(BSS.HUD.Tick) == "function" then BSS.HUD.Tick() end
-                    if RetreatToHiveIfLowHP(nil) then
+                    if IsCurrentBossFightCompromised(startCharK, arenaPos, 160) or RetreatToHiveIfLowHP(nil) then
                         Nav.ReleaseHover()
                         Mobs.SpawnerBackoffUntil["King Beetle Cave"] = clock() + 900
                         return false
@@ -6891,6 +6926,10 @@ function Mobs.RunBossIfReady(preemptPriority, forceAntChallenge)
                         m, r = FindMonsterByPrefix("King Beetle")
                         if not m or not r then
                             Nav.ReleaseHover()
+                            if IsCurrentBossFightCompromised(startCharK, arenaPos, 160) then
+                                Mobs.SpawnerBackoffUntil["King Beetle Cave"] = clock() + 900
+                                return false
+                            end
                             Cache.MarkDirty("MonsterTimes")
                             CollectLootInRadius(arenaPos, 54, 7.5, nil)
                             BSS.Stats.MobsKilled = BSS.Stats.MobsKilled + 1
@@ -6925,25 +6964,34 @@ function Mobs.RunBossIfReady(preemptPriority, forceAntChallenge)
                 Nav.ReleaseHover()
                 Mobs.SpawnerBackoffUntil["King Beetle Cave"] = clock() + 900
                 return false
+            else
+                Mobs.SpawnerBackoffUntil["King Beetle Cave"] = clock() + 300
+                return false
             end
         end
     end
 
-    -- Tunnel Bear (MonsterLevel=9; live-verified TunnelBearTunnel floor=3.3, ceiling=29.1, Territory Y=[2.3..33.7] -> aerial hover Y=25.0 = 0 damage!)
+    -- Tunnel Bear (MonsterLevel=9, AttackPower=1000, AttackRadius=15, LungePower=5; TunnelBearTunnel floor=3.3, ceiling=29.1, Territory Y=[2.3..33.7])
     if Config.AutoTunnelBear and Mobs.IsTunnelBearReady(bees, maxLv, minLv, viciousLv, avgLv) and Mobs.IsSpawnerEligible("TunnelBear") then
         local sp = Cache.Spawners["TunnelBear"]
         if sp then
             Mobs.LastEventName = "TunnelBear"
-            -- In hover mode, enter tunnel airborne at Y=25 (21+4) -> zero 1-shot risk on spawn!
-            local entryPos = useHover and Vector3.new(365, 21, -47) or Vector3.new(355, 7, -47)
+            -- Enter airborne at X=385 (+30 ahead of Tunnel Bear spawn) & Y=27 (23+4) -> zero spawn 1-shot risk!
+            local entryPos = useHover and Vector3.new(385, 23.0, -47) or Vector3.new(380, 7, -47)
             local ok = Nav.TravelTo(entryPos, 18, preemptPriority)
             if ok then
+                local startCharT = Nav.GetCharParts()
                 local m0, r0 = nil, nil
                 if useHover then
                     local spEndT = clock() + Mobs.BossSpawnGraceSec
                     local spStepT = clock()
-                    local waitPosT = Vector3.new(365, 25.0, -47)
+                    local waitPosT = Vector3.new(385, 26.5, -47)
                     while BSS.IsRunning() and clock() < spEndT do
+                        if IsCurrentBossFightCompromised(startCharT, waitPosT, 160) then
+                            Nav.ReleaseHover()
+                            Mobs.SpawnerBackoffUntil["TunnelBear"] = clock() + 3600
+                            return false
+                        end
                         local nowT0 = clock()
                         Nav.HoverStep(waitPosT, nowT0 - spStepT, 115)
                         spStepT = nowT0
@@ -6966,7 +7014,7 @@ function Mobs.RunBossIfReady(preemptPriority, forceAntChallenge)
                 while BSS.IsRunning() and clock() < deadline do
                     BSS.TouchHeartbeat("P4_TunnelBear")
                     if BSS.HUD and type(BSS.HUD.Tick) == "function" then BSS.HUD.Tick() end
-                    if RetreatToHiveIfLowHP(preemptPriority) then
+                    if IsCurrentBossFightCompromised(startCharT, lastBossPos, 160) or RetreatToHiveIfLowHP(preemptPriority) then
                         Nav.ReleaseHover()
                         Mobs.SpawnerBackoffUntil["TunnelBear"] = clock() + 3600
                         return false
@@ -6977,6 +7025,10 @@ function Mobs.RunBossIfReady(preemptPriority, forceAntChallenge)
                         m, r = FindMonsterByPrefix("Tunnel Bear")
                         if not m or not r then
                             Nav.ReleaseHover()
+                            if IsCurrentBossFightCompromised(startCharT, lastBossPos, 160) then
+                                Mobs.SpawnerBackoffUntil["TunnelBear"] = clock() + 3600
+                                return false
+                            end
                             Cache.MarkDirty("MonsterTimes")
                             CollectLootInRadius(Vector3.new(lastBossPos.X, 7, -47), 52, 7.5, preemptPriority)
                             BSS.Stats.MobsKilled = BSS.Stats.MobsKilled + 1
@@ -6994,7 +7046,7 @@ function Mobs.RunBossIfReady(preemptPriority, forceAntChallenge)
                         local nowT = clock()
                         local dt = nowT - lastStepAt
                         lastStepAt = nowT
-                        -- Glide closely ahead of Tunnel Bear at Y=25.0 (dx=+8 -> 19.7 studs 3D = 100% bee DPS, 18 studs vertical > AttackRadius=15!)
+                        -- Glide safely ahead of Tunnel Bear at (bossX+16, clamp(bossY+14.5, 25.5, 27.0), -47): ~21.6 studs 3D (> AttackRadius=15 + lunge, < 28 bee aggro!)
                         Nav.HoverStep(Mobs.ComputeTunnelBearHoverPos(r.Position), dt, 115)
                         twait(0.05)
                     else
@@ -7011,6 +7063,9 @@ function Mobs.RunBossIfReady(preemptPriority, forceAntChallenge)
                 Nav.ReleaseHover()
                 Mobs.SpawnerBackoffUntil["TunnelBear"] = clock() + 3600
                 return false
+            else
+                Mobs.SpawnerBackoffUntil["TunnelBear"] = clock() + 300
+                return false
             end
         end
     end
@@ -7022,12 +7077,18 @@ function Mobs.RunBossIfReady(preemptPriority, forceAntChallenge)
         -- Enter Coconut Field ALREADY airborne at Y~93 (well inside CoconutTerritory Y=[63.4..116.9]!)
         local ok = Nav.TravelToField("Coconut Field", preemptPriority, useHover and 17 or nil)
         if ok then
+            local startCharC = Nav.GetCharParts()
             local m0, r0 = nil, nil
             if useHover and center then
                 local spEndC = clock() + Mobs.BossSpawnGraceSec
                 local spStepC = clock()
                 local waitPosC = Vector3.new(center.X, center.Y + 20.5, center.Z)
                 while BSS.IsRunning() and clock() < spEndC do
+                    if IsCurrentBossFightCompromised(startCharC, center, 160) then
+                        Nav.ReleaseHover()
+                        Mobs.SpawnerBackoffUntil["CoconutCrab"] = clock() + 900
+                        return false
+                    end
                     local nowC = clock()
                     Nav.HoverStep(waitPosC, nowC - spStepC, 115)
                     spStepC = nowC
@@ -7052,7 +7113,7 @@ function Mobs.RunBossIfReady(preemptPriority, forceAntChallenge)
             while BSS.IsRunning() and clock() < deadline do
                 BSS.TouchHeartbeat("P4_CocoCrab")
                 if BSS.HUD and type(BSS.HUD.Tick) == "function" then BSS.HUD.Tick() end
-                if RetreatToHiveIfLowHP(preemptPriority) then
+                if IsCurrentBossFightCompromised(startCharC, center, 160) or RetreatToHiveIfLowHP(preemptPriority) then
                     Nav.ReleaseHover()
                     Mobs.SpawnerBackoffUntil["CoconutCrab"] = clock() + 900
                     return false
@@ -7063,6 +7124,10 @@ function Mobs.RunBossIfReady(preemptPriority, forceAntChallenge)
                     m, r, h = FindMonsterByPrefix("Coconut Crab")
                     if not m or not r then
                         Nav.ReleaseHover()
+                        if IsCurrentBossFightCompromised(startCharC, center, 160) then
+                            Mobs.SpawnerBackoffUntil["CoconutCrab"] = clock() + 900
+                            return false
+                        end
                         Cache.MarkDirty("MonsterTimes")
                         if center then CollectLootInRadius(center, 60, 8.0, preemptPriority) end
                         BSS.Stats.MobsKilled = BSS.Stats.MobsKilled + 1
@@ -7101,6 +7166,9 @@ function Mobs.RunBossIfReady(preemptPriority, forceAntChallenge)
             Nav.ReleaseHover()
             Mobs.SpawnerBackoffUntil["CoconutCrab"] = clock() + 900
             return false
+        else
+            Mobs.SpawnerBackoffUntil["CoconutCrab"] = clock() + 300
+            return false
         end
     end
 
@@ -7115,8 +7183,12 @@ function Mobs.RunBossIfReady(preemptPriority, forceAntChallenge)
             local arenaPos = GetSpawnerArenaPos(sp, Vector3.new(516, 48, 161))
             local ok = Nav.TravelTo(arenaPos, 16, preemptPriority)
             if ok then
+                local startCharCC = Nav.GetCharParts()
                 local m0, r0 = Mobs.WaitForBossAppear("Commando Chick", "Commando Chick", Mobs.BossSpawnGraceSec, true, preemptPriority)
-                if not m0 or not r0 then return false end
+                if not m0 or not r0 then
+                    Mobs.SpawnerBackoffUntil["Commando Chick"] = clock() + 300
+                    return false
+                end
                 local deadline = clock() + 180
                 local ang = 0
                 local lastStepAt = clock()
@@ -7124,7 +7196,7 @@ function Mobs.RunBossIfReady(preemptPriority, forceAntChallenge)
                 while BSS.IsRunning() and clock() < deadline do
                     BSS.TouchHeartbeat("P4_Commando")
                     if BSS.HUD and type(BSS.HUD.Tick) == "function" then BSS.HUD.Tick() end
-                    if RetreatToHiveIfLowHP(preemptPriority) then
+                    if IsCurrentBossFightCompromised(startCharCC, arenaPos, 160) or RetreatToHiveIfLowHP(preemptPriority) then
                         Nav.ReleaseHover()
                         Mobs.CommandoSkippedAt = clock()
                         Mobs.SpawnerBackoffUntil["Commando Chick"] = clock() + 900
@@ -7136,6 +7208,11 @@ function Mobs.RunBossIfReady(preemptPriority, forceAntChallenge)
                         m, r = FindMonsterByPrefix("Commando Chick")
                         if not m or not r then
                             Nav.ReleaseHover()
+                            if IsCurrentBossFightCompromised(startCharCC, arenaPos, 160) then
+                                Mobs.CommandoSkippedAt = clock()
+                                Mobs.SpawnerBackoffUntil["Commando Chick"] = clock() + 900
+                                return false
+                            end
                             Cache.MarkDirty("MonsterTimes")
                             CollectLootInRadius(lastCcPos, 54, 5.0, preemptPriority)
                             CollectLootInRadius(arenaPos, 54, 4.0, preemptPriority)
@@ -7147,6 +7224,7 @@ function Mobs.RunBossIfReady(preemptPriority, forceAntChallenge)
                     if h and h.MaxHealth > 0 and (deadline - clock()) < 150 and (h.Health / h.MaxHealth) > 0.94 then
                         Nav.ReleaseHover()
                         Mobs.CommandoSkippedAt = clock()
+                        Mobs.SpawnerBackoffUntil["Commando Chick"] = clock() + 900
                         return false
                     end
                     if useHover then
@@ -7173,6 +7251,9 @@ function Mobs.RunBossIfReady(preemptPriority, forceAntChallenge)
                 Nav.ReleaseHover()
                 Mobs.CommandoSkippedAt = clock()
                 Mobs.SpawnerBackoffUntil["Commando Chick"] = clock() + 900
+                return false
+            else
+                Mobs.SpawnerBackoffUntil["Commando Chick"] = clock() + 300
                 return false
             end
         end
