@@ -9034,6 +9034,15 @@ function Quests.FieldSupportsPollenColor(fieldName, fieldColor, wantCol)
     return false, false
 end
 
+-- Pure Equip Beequips CaseSize feasibility check (Tovek v3 Equip Beequips.luau: Beequips.CountEquipped >= Amount):
+-- Returns false ONLY when player's known CaseSize > -1 is strictly smaller than taskAmount (e.g. legacy CaseSize=1 on DBQuest4 Amount=5)!
+function Quests.IsEquipBeequipTaskPossible(taskAmount, caseSize)
+    local req = tonumber(taskAmount) or 1
+    if caseSize == nil then return true end
+    local cs = tonumber(caseSize) or 0
+    return cs >= req
+end
+
 local function ApplyTaskToScores(taskDef, prog, weight, scores, bees, progRow, suppressSideHints, bagCap, unfinishedCount, hasBlueBoostActive, totalTasks, questBlockedRed)
     if type(taskDef) ~= "table" then return end
     if type(prog) == "number" and prog >= 1 then return end
@@ -9320,7 +9329,11 @@ local function ApplyTaskToScores(taskDef, prog, weight, scores, bees, progRow, s
     elseif string.find(tType, "Jelly", 1, true) or string.find(tType, "Share", 1, true) then
         Quests.QuestNeedsShareBeans = true
     elseif string.find(tType, "Beequip", 1, true) then
-        Quests.QuestNeedsEquipBeequip = true
+        local stBq = Cache.GetStats(false)
+        local csBq = (stBq and type(stBq.Beequips) == "table" and stBq.Beequips.CaseSize ~= nil) and tonumber(stBq.Beequips.CaseSize) or nil
+        if Quests.IsEquipBeequipTaskPossible(taskDef.Amount, csBq) then
+            Quests.QuestNeedsEquipBeequip = true
+        end
     elseif tType == "Have Total" and taskDef.Tag == "DBPurchases" then
         Quests.QuestNeedsDapperPurchases = true
     elseif string.find(tType, "Coconut", 1, true) and scores["Coconut Field"] ~= nil then
@@ -11516,10 +11529,13 @@ end
 -- Pure Pro-Human Phase-Aware Auto-Craft Decision Brain (unit-testable!):
 -- Priority 1: Active Quest Craft (supports generic "ANY" -> crafts needed gear mat first, else ZERO-RJ Gumdrops in batch!)
 -- Priority 2: Missing mats for next GEAR_DAG/PLANTER_DAG -> Priority 3: Phase-tuned End-Blue 24/7 stockpile!
-function Quests.ComputeNextCraftOrder(getEggFn, reserves, missingCrafted, questCraft, bees, phase, questCraftAmount)
+-- When starvingCoreBuff==true (25..34 bees with 0 Music or 0 Carpenter), keeps >=6 RJ protected for HiveArchitect rescue rolls
+-- while zero-RJ crafts (Glitter / Gumdrops / TropicalDrink) still fire nonstop!
+function Quests.ComputeNextCraftOrder(getEggFn, reserves, missingCrafted, questCraft, bees, phase, questCraftAmount, starvingCoreBuff)
     local b = tonumber(bees) or 0
     if b < 15 then return nil, 0, nil end
     local qAmt = mmax(1, mmin(15, tonumber(questCraftAmount) or 1))
+    local midGearRjFloor = (starvingCoreBuff == true) and 6 or 1
 
     -- Priority 1: Active Quest requires crafting ingredients with the Blender
     if type(questCraft) == "string" then
@@ -11532,8 +11548,8 @@ function Quests.ComputeNextCraftOrder(getEggFn, reserves, missingCrafted, questC
                         local have = tonumber(getEggFn(m.mat)) or 0
                         local deficit = (tonumber(m.need) or 0) - have
                         if deficit >= 1 then
-                            -- Match Priority 2 RJ floor (1 RJ at 25..34 bees!) so 11..14 RJ crafts needed Blue Extract/Oil/Enzymes for DOUBLE value (Quest+Gear)!
-                            local gearRjFloor = (b < 25) and 5 or ((b < 35) and 1 or 8)
+                            -- Match Priority 2 RJ floor (1 RJ normal, 6 RJ while 0 Music/0 Carpenter!)
+                            local gearRjFloor = (b < 25) and 5 or ((b < 35) and midGearRjFloor or 8)
                             local batchG = ComputeMaxCraftBatch(m.mat, getEggFn, reserves, false, 0, gearRjFloor, mmin(qAmt, deficit))
                             if batchG >= 1 then
                                 return m.mat, batchG, "Quest+Gear"
@@ -11562,8 +11578,8 @@ function Quests.ComputeNextCraftOrder(getEggFn, reserves, missingCrafted, questC
                 local have = tonumber(getEggFn(m.mat)) or 0
                 local deficit = (tonumber(m.need) or 0) - have
                 if deficit >= 1 then
-                    -- Keep >=5 RJ below 25 bees, >=1 RJ at 25..34 bees (breaks 11-RJ Blender deadlock vs HiveArchitect!), >=8 RJ at 35+ bees!
-                    local gearRjFloor = (b < 25) and 5 or ((b < 35) and 1 or 8)
+                    -- Keep >=5 RJ below 25 bees, >=1 RJ at 25..34 bees (or >=6 RJ when starving 0 Music/0 Carpenter so HiveArchitect rolls!), >=8 RJ at 35+ bees!
+                    local gearRjFloor = (b < 25) and 5 or ((b < 35) and midGearRjFloor or 8)
                     local batch = ComputeMaxCraftBatch(m.mat, getEggFn, reserves, false, 0, gearRjFloor, mmin(10, deficit))
                     if batch >= 1 then
                         return m.mat, batch, tostring(m.forItem or "Gear")
@@ -11649,11 +11665,17 @@ function Quests.TickBlender(preemptPriority)
 
     -- 2. Ask Pro-Human Reserve + Auto-Craft Brain what to craft next
     local reserves, missingCrafted = nil, nil
+    local starvingCoreB = false
     if BSS.Hive and type(BSS.Hive.ComputeMaterialReserves) == "function" then
         local hasVic = (vicLv > 0) or Cache.HasItem("Eggs", "ViciousBee")
         reserves, missingCrafted = BSS.Hive.ComputeMaterialReserves(Cache.HasItem, Cache.GetEggCount, bees, hasVic)
+        if bees >= 25 and bees < 35 and type(BSS.Hive.ParseHiveCells) == "function" and type(BSS.Hive.AnalyzeBuffCoverage) == "function" then
+            local _, tcB, gcB = BSS.Hive.ParseHiveCells(st.Honeycomb)
+            local covB = BSS.Hive.AnalyzeBuffCoverage(tcB, gcB)
+            starvingCoreB = (covB.melody == 0 or covB.marks == 0)
+        end
     end
-    local recipe, batch, reason = Quests.ComputeNextCraftOrder(Cache.GetEggCount, reserves, missingCrafted, Quests.QuestNeedsCraft, bees, BSS.Stats.Phase, Quests.QuestNeedsCraftAmount)
+    local recipe, batch, reason = Quests.ComputeNextCraftOrder(Cache.GetEggCount, reserves, missingCrafted, Quests.QuestNeedsCraft, bees, BSS.Stats.Phase, Quests.QuestNeedsCraftAmount, starvingCoreB)
     if not recipe or batch < 1 then
         if type(missingCrafted) == "table" and missingCrafted[1] then
             BSS.Stats.CraftPlan = "Need " .. tostring(missingCrafted[1].mat)
@@ -11781,7 +11803,7 @@ function Hive.ComputeMaterialReserves(hasItemFn, getEggFn, bees, hasVicious, act
     end
     local reserves = {
         RoyalJelly = 12,
-        MagicBean = 5,
+        MagicBean = 0,
     }
     local missingCrafted = {}
     local seenCraft = {}
@@ -11899,6 +11921,9 @@ function Hive.ComputeMaterialReserves(hasItemFn, getEggFn, bees, hasVicious, act
             reserves.SuperSmoothie = mmax(reserves.SuperSmoothie or 0, 50)
         end
     end
+
+    -- Base floor >= 5 MagicBeans without double-counting on top of PLANTER_DAG (fixes Glitter starvation on Bubble Mask!)
+    reserves.MagicBean = mmax(reserves.MagicBean or 0, 5)
 
     return reserves, missingCrafted
 end
@@ -13842,6 +13867,18 @@ function Hive.PickEventBeeSlot(eventEgg, hc, unlocked, cells, typeCounts, gifted
     return nil, nil
 end
 
+-- Pure Core-Buff Starvation Roll Guard (unit-testable!):
+-- When a 25..34-bee hive has 0 Music (Melody +100% Crit Power) or 0 Carpenter (Honey/Pollen Marks),
+-- lets HiveArchitect spend RJ down to floor=2 (coordinated with Blender's 6-RJ starving shield!) so rescue RJs actually roll!
+function Hive.ShouldRollForStarvingCoreBuff(bees, cov, rjCount)
+    local b = tonumber(bees) or 0
+    if b < 25 or b >= 35 or type(cov) ~= "table" then return false end
+    if (tonumber(cov.melody) or 0) > 0 and (tonumber(cov.marks) or 0) > 0 then
+        return false
+    end
+    return (tonumber(rjCount) or 0) >= 3
+end
+
 -- Pure Quest Bee-Discovery RJ Guard (unit-testable!):
 -- When an active quest (e.g. Science Bear #21 "Limits of Language" Discover Bees /25) needs more discovered types,
 -- allow HiveArchitect to roll a safe redundant non-gifted duplicate filler while preserving >= min(rjFloor, 10) RJ!
@@ -13993,8 +14030,9 @@ function Hive.TickHiveBrain(preemptPriority)
     local rjFloor = Hive.ComputeEarlyHiveArchitectFloor(#cells, covEarly, dynRes.RoyalJelly, blenderIdleNeedRJ)
     local qDiscNeed = (BSS.Quests and tonumber(BSS.Quests.QuestNeedsDiscoverBees)) or 0
     local wantQuestDisc = Hive.ShouldRollForQuestDiscovery(#cells, qDiscNeed, rjEarly, rjFloor)
-    local earlyRollCd = (wantQuestDisc or (#cells >= 18 and (covEarly.melody == 0 or covEarly.marks == 0))) and 25 or 60
-    local canEarlyStep = (#cells >= 12 and #cells < 35 and rjEarly > rjFloor) or wantQuestDisc
+    local wantStarveRescue = Hive.ShouldRollForStarvingCoreBuff(#cells, covEarly, rjEarly)
+    local earlyRollCd = (wantQuestDisc or wantStarveRescue or (#cells >= 18 and (covEarly.melody == 0 or covEarly.marks == 0))) and 25 or 60
+    local canEarlyStep = (#cells >= 12 and #cells < 35 and rjEarly > rjFloor) or wantQuestDisc or wantStarveRescue
     if canEarlyStep and (clock() - Hive.LastEarlyRollAt) >= earlyRollCd then
         -- Pro Mixed-Hive Core Pillars: 3+ Music, 3+ Carpenter, 2+ BabyLove, 2+ Haste, 3+ Focus, 4+ BlueBoost!
         local needCoreBuff = wantQuestDisc or (covEarly.melody < 3) or (covEarly.marks < 3) or (covEarly.haste < 2) or (covEarly.focus < 3) or (covEarly.blueBoost < 4) or (covEarly.babyLove < 2)
