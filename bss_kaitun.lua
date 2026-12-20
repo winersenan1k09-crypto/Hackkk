@@ -6622,6 +6622,25 @@ function Mobs.IsKingBeetleReady(bees, maxLv, minLv, speedrun)
     return b >= 18 and (tonumber(maxLv) or 0) >= 7
 end
 
+-- Pure Tunnel Bear aerial hover calculator (Tovek v3 Tunnel Bear: AttackRadius=15, WalkSpeed=6, Timeout=150s):
+-- Hover at (bossX + 8, 25.0, -47) -> 18 studs vertical clearance (> AttackRadius=15 = 0 damage!) & 19.7 studs 3D distance
+-- (vs old dx=+28 -> 33.3 studs which dropped bee aggro!) so 100% of bees stay glued on Tunnel Bear!
+function Mobs.ComputeTunnelBearHoverPos(bossPos)
+    local bx = (typeof(bossPos) == "Vector3") and bossPos.X or 365
+    local nextX = math.min(990, math.max(350, bx + 8))
+    return Vector3.new(nextX, 25.0, -47)
+end
+
+-- Pure Tunnel Bear 35s DPS feasibility guard: if <22% HP dealt after 35s (projected >160s > 150s boss timeout),
+-- abort early & back off 1h instead of wasting 135s every 15 minutes!
+function Mobs.ShouldAbortTunnelBearForLowDPS(elapsedSec, hp, maxHp)
+    local el = tonumber(elapsedSec) or 0
+    local mHp = tonumber(maxHp) or 0
+    local cHp = tonumber(hp) or 0
+    if el < 35 or mHp <= 0 then return false end
+    return (cHp / mHp) > 0.78
+end
+
 -- High-value boss readiness helpers (Tunnel Bear = Gifted Egg/Star Jelly/Extracts, Coconut Crab = Tropical Drinks/Star Jelly/Glitter, Commando = Tickets/Star Jelly/Mythic Egg!)
 function Mobs.IsTunnelBearReady(bees, maxLv, minLv, viciousLv, avgLv)
     local b = tonumber(bees) or 0
@@ -6940,7 +6959,8 @@ function Mobs.RunBossIfReady(preemptPriority, forceAntChallenge)
                     Mobs.SpawnerBackoffUntil["TunnelBear"] = clock() + 300
                     return false
                 end
-                local deadline = clock() + 135
+                local fightStartT = clock()
+                local deadline = fightStartT + 135
                 local lastBossPos = r0.Position
                 local lastStepAt = clock()
                 while BSS.IsRunning() and clock() < deadline do
@@ -6948,7 +6968,7 @@ function Mobs.RunBossIfReady(preemptPriority, forceAntChallenge)
                     if BSS.HUD and type(BSS.HUD.Tick) == "function" then BSS.HUD.Tick() end
                     if RetreatToHiveIfLowHP(preemptPriority) then
                         Nav.ReleaseHover()
-                        Mobs.SpawnerBackoffUntil["TunnelBear"] = clock() + 900
+                        Mobs.SpawnerBackoffUntil["TunnelBear"] = clock() + 3600
                         return false
                     end
                     local m, r, h = FindMonsterByPrefix("Tunnel Bear")
@@ -6963,14 +6983,19 @@ function Mobs.RunBossIfReady(preemptPriority, forceAntChallenge)
                             return true
                         end
                     end
+                    if h and Mobs.ShouldAbortTunnelBearForLowDPS(clock() - fightStartT, h.Health, h.MaxHealth) then
+                        Nav.ReleaseHover()
+                        Mobs.SpawnerBackoffUntil["TunnelBear"] = clock() + 3600
+                        BSS.Log("INFO", "Tunnel Bear low DPS at 35s (>78% HP left) -> backing off 1h to farm & level hive")
+                        return false
+                    end
                     lastBossPos = r.Position
                     if useHover then
                         local nowT = clock()
                         local dt = nowT - lastStepAt
                         lastStepAt = nowT
-                        -- Glide smoothly ahead of Tunnel Bear at Y=25.0 (21.7 above floor 3.3, 4.1 below ceiling 29.1, inside Territory [2.3..33.7]!)
-                        local nextX = math.min(990, math.max(350, r.Position.X + 28))
-                        Nav.HoverStep(Vector3.new(nextX, 25.0, -47), dt, 115)
+                        -- Glide closely ahead of Tunnel Bear at Y=25.0 (dx=+8 -> 19.7 studs 3D = 100% bee DPS, 18 studs vertical > AttackRadius=15!)
+                        Nav.HoverStep(Mobs.ComputeTunnelBearHoverPos(r.Position), dt, 115)
                         twait(0.05)
                     else
                         if h and h.MaxHealth > 0 and (h.Health / h.MaxHealth) <= 0.2 then
@@ -6984,7 +7009,7 @@ function Mobs.RunBossIfReady(preemptPriority, forceAntChallenge)
                     end
                 end
                 Nav.ReleaseHover()
-                Mobs.SpawnerBackoffUntil["TunnelBear"] = clock() + 900
+                Mobs.SpawnerBackoffUntil["TunnelBear"] = clock() + 3600
                 return false
             end
         end
