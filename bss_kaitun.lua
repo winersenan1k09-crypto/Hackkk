@@ -3126,6 +3126,23 @@ function Farm.ShouldRefreshBalloonBlessing(hasHiveBalloon, balloonBlessingRemSec
     return (tonumber(sinceConvertSec) or 0) >= 240
 end
 
+-- Pure Pro Human Micro-Converter Full-Bag Evaluator (unit-testable!):
+-- 1) 15-Cap Overflow Protection (>=13/15): always spend 1 so free drops never vanish!
+-- 2) Active Field Boost (>90s) or Active Sprout (>minReserve): preserve momentum without hive trip!
+-- 3) Active Gear-Sprint with high surplus (>=10/15, still keeping 9 safe for Boosts/PopStar): finish reachable gear faster!
+function Farm.ShouldUseMicroConverterOnFullBag(microCount, minReserve, hasBoost, hasSprout, isGearSprint)
+    local mc = tonumber(microCount) or 0
+    local minR = tonumber(minReserve) or 5
+    if mc >= 13 then return true, "cap_overflow" end
+    if mc > minR and (hasBoost == true or hasSprout == true) then
+        return true, "boost_or_sprout"
+    end
+    if isGearSprint == true and mc >= mmax(10, minR + 4) then
+        return true, "gear_sprint_surplus"
+    end
+    return false, "save_micro"
+end
+
 function Farm.ShouldConvert()
     if not Config.AutoConvert then return false end
     local bagPct = Farm.GetBagPct()
@@ -3140,23 +3157,20 @@ function Farm.ShouldConvert()
         act = "enter_balloon"
     end
 
-    -- Pro Human Micro-Converter Brain:
-    -- 1) Preserve field momentum during active Boost (>90s) or Sprout (when micro > reserve)
-    -- 2) 15-Cap Overflow Protection: ALWAYS spend 1 at >=13/15 so new Micro-Converter drops are never lost!
+    -- Pro Human Micro-Converter Brain (Cap Overflow / Active Boost / Sprout / High-Surplus Gear-Sprint!)
     if act == "enter_full" and Config.UseMicroConverterOnPopStar ~= false then
         local minMicro = tonumber(Config.MicroConverterMinReserve) or 5
-        local nearCap = micro >= 13
-        if nearCap or micro > minMicro then
-            local curF = BSS.Stats.TargetField
-            local hasBoost = curF and Cache.GetFieldBoostRemaining and (Cache.GetFieldBoostRemaining(curF) > 90) or false
-            local hasSprout = (BSS.Mobs and type(BSS.Mobs.FindActiveSprout) == "function" and BSS.Mobs.FindActiveSprout() == curF) or false
-            if nearCap or hasBoost or hasSprout then
-                local okM2 = Net.Call1("PlayerActivesCommand", { Name = "Micro-Converter" }, 4.0)
-                if okM2 then
-                    Cache.MarkDirty("Eggs")
-                    BSS.Log("INFO", nearCap and "Micro-Converter >= 13/15 cap -> used to prevent overflow" or "Boosted field / Sprout active at full bag -> used Micro-Converter")
-                    return false
-                end
+        local curF = BSS.Stats.TargetField
+        local hasBoost = curF and Cache.GetFieldBoostRemaining and (Cache.GetFieldBoostRemaining(curF) > 90) or false
+        local hasSprout = (BSS.Mobs and type(BSS.Mobs.FindActiveSprout) == "function" and BSS.Mobs.FindActiveSprout() == curF) or false
+        local isSprint = (BSS.Quests and BSS.Quests.ActiveGearSprintItem ~= nil) or false
+        local useMc, mcWhy = Farm.ShouldUseMicroConverterOnFullBag(micro, minMicro, hasBoost, hasSprout, isSprint)
+        if useMc then
+            local okM2 = Net.Call1("PlayerActivesCommand", { Name = "Micro-Converter" }, 4.0)
+            if okM2 then
+                Cache.MarkDirty("Eggs")
+                BSS.Log("INFO", "Micro-Converter used at full bag [" .. tostring(mcWhy) .. "]")
+                return false
             end
         end
     end
@@ -7459,8 +7473,10 @@ function Mobs.RunFieldMobLoop(preemptPriority)
         end
     end
     -- In FocusBlueSpeedrun: ONLY fight quest-required mobs (45s brisk cadence for Tier-S finisher, 90s normal), SKIP generic grinding!
+    -- During an active reachable Gear-Sprint (e.g. Porcelain Dipper 150M), defer non-finisher field-mob detours so Blue sprint finishes fast!
+    local isGearSprinting = speedrun and BSS.Quests and BSS.Quests.ActiveGearSprintItem ~= nil
     local questCadence = speedrun and (topQuestPrio >= 2.8 and 45 or 90) or 30
-    local canQuestPass = hasQuestMon and (now - Mobs.LastMobLoopAt) >= questCadence
+    local canQuestPass = hasQuestMon and (not isGearSprinting or topQuestPrio >= 2.8) and (now - Mobs.LastMobLoopAt) >= questCadence
     local canGenericPass = (not speedrun) and ((now - Mobs.LastGenericMobAt) >= 150)
     -- Pro Endgame Blue Buff Guard: in P4/P5, NEVER drop Pine Tree Forest's Tide Blessing (<600s) or Bubble Bloat (<900s) for non-quest generic field mobs!
     if canGenericPass and Farm and type(Farm.ShouldProtectBlueBuffs) == "function" then
@@ -7972,6 +7988,8 @@ local Quests = {
     QuestMonsterPriority = {},
     QuestFocusName = "",
     QuestFocusPct = 0,
+    ActiveGearSprintItem = nil,
+    ActiveGearSprintBonus = 0,
     ShareBeanWaitSince = 0,
     PlanterBonusCount = {},
     PlanterBonusLastAt = {},
@@ -8918,6 +8936,58 @@ function Quests.ComputeGearSprintBonus(honey, bees, hasItemFn, getEggFn, speedru
     return 0, nil
 end
 
+-- Pure Pro-Human Early Gear-Sprint Surge (10..24 bees, unit-testable!):
+-- When an early account is >=65% of an immediate reachable Collector/Accessory milestone (>=1M Honey, all mats met:
+-- Port-O-Hive 1.25M, Honey Dipper 1.5M, Bubble Wand 3.5M, Elite Guards 5M, Blue Port-O-Hive 12.5M), sprints Blue home field first!
+function Quests.ComputeEarlyGearSprintBonus(honey, bees, hasItemFn, getEggFn, speedrun)
+    if speedrun == false then return 0, nil end
+    local b = tonumber(bees) or 0
+    local h = tonumber(honey) or 0
+    if b < 10 or b >= 25 or h < 750000 then return 0, nil end
+    local dag = BSS.Hive and BSS.Hive.GEAR_DAG or nil
+    if type(dag) ~= "table" or type(hasItemFn) ~= "function" then return 0, nil end
+    local eggFn = type(getEggFn) == "function" and getEggFn or Cache.GetEggCount
+    for i = 1, #dag do
+        local g = dag[i]
+        local skip = (g.earlySkip == true) or (g.speedrunSkip == true and Config.SkipHoneycombBelt ~= false)
+        if not skip and b >= (g.bees or 0) and (g.honey or 0) >= 1000000
+            and (g.cat == "Collector" or g.cat == "Container" or g.cat == "Accessory")
+            and not hasItemFn(g.cat, g.item) then
+            local matsOk = true
+            if type(g.mats) == "table" then
+                for mk, mv in pairs(g.mats) do
+                    if (tonumber(eggFn(mk)) or 0) < mv then
+                        matsOk = false
+                        break
+                    end
+                end
+            end
+            if matsOk and h >= (g.honey * 0.65) and h < g.honey then
+                return 680, g.item
+            end
+            if matsOk and h < g.honey then
+                break
+            end
+        end
+    end
+    return 0, nil
+end
+
+-- Pure Pro-Human Gear-First Quest Dampener (unit-testable!):
+-- While sprinting for a reachable major Gear/Slot upgrade (sprintBonus > 0):
+--   - Blue fields stay 1.0 (Blue quests double-dip 100% during Blue Gear-Sprint!)
+--   - Almost-done final tasks (unfinishedCount == 1 & taskPct >= 88%) stay 1.0 (finish in 20s & bank reward!)
+--   - Slow off-Blue / 0-bee starter grinds (e.g. Clover 40%) dampen to 0.35 so we buy the stronger gear FIRST, then shred quests 3x faster!
+function Quests.ComputeGearSprintQuestDampener(sprintBonus, isBlueField, taskPct, unfinishedCount)
+    if (tonumber(sprintBonus) or 0) <= 0 or isBlueField == true then
+        return 1.0
+    end
+    if (tonumber(unfinishedCount) or 2) == 1 and (tonumber(taskPct) or 0) >= 0.88 then
+        return 1.0
+    end
+    return 0.35
+end
+
 -- Pure live BSS Planter Token quest parser (unit-testable!):
 -- Handles generic Tag="Planter" AND field-specific Tag="Planter In Mushroom Field" / DisplayAsFrom="Planters in the Spider Field"!
 function Quests.ExtractPlanterQuestField(tag, displayAsFrom)
@@ -8979,6 +9049,7 @@ local function ApplyTaskToScores(taskDef, prog, weight, scores, bees, progRow, s
         local urg = Quests.ComputeTaskUrgency(progRow, bagCap, unfinishedCount, isRed, hasBlueBoostActive, totalTasks)
         local damp = Quests.ComputeBlockedQuestDampener(isBlue, isRed, questBlockedRed, srNow, taskPct)
             * Quests.ComputeBlueBoostRedDampener(isRed, hasBlueBoostActive, srNow, taskPct)
+            * Quests.ComputeGearSprintQuestDampener(Quests.ActiveGearSprintBonus, isBlue, taskPct, unfinishedCount)
         local blueSyn = (isBlue and srNow) and 45 or 0
         scores[taskDef.Zone] = scores[taskDef.Zone] + (180 * weight * urg * damp) + blueSyn
         if not suppressSideHints and string.find(tType, "Goo", 1, true) then
@@ -8995,6 +9066,7 @@ local function ApplyTaskToScores(taskDef, prog, weight, scores, bees, progRow, s
         local urg = Quests.ComputeTaskUrgency(progRow, bagCap, unfinishedCount, isRed, hasBlueBoostActive, totalTasks)
         local damp = Quests.ComputeBlockedQuestDampener(isBlue, isRed, questBlockedRed, srNow, taskPct)
             * Quests.ComputeBlueBoostRedDampener(isRed, hasBlueBoostActive, srNow, taskPct)
+            * Quests.ComputeGearSprintQuestDampener(Quests.ActiveGearSprintBonus, isBlue, taskPct, unfinishedCount)
         for fn, sc in pairs(scores) do
             local fDef = Cache.Fields[fn]
             if fDef then
@@ -9332,6 +9404,13 @@ function Quests.ScoreBestField(overrideBees)
     local bagCap = Cache.GetCapacity()
     local hasBlueBoostActive = (Cache.GetFieldBoostRemaining("Pine Tree Forest") > 60)
         or (Cache.GetFieldBoostRemaining("Bamboo Field") > 60)
+    local srGlobal = Config.FocusBlueSpeedrun ~= false
+    local sprintBonus, sprintItem = Quests.ComputeGearSprintBonus(Cache.GetHoney(), bees, Cache.HasItem, Cache.GetEggCount, srGlobal, Cache.GetUnlockedCells())
+    if sprintBonus <= 0 and bees >= 10 and bees < 25 then
+        sprintBonus, sprintItem = Quests.ComputeEarlyGearSprintBonus(Cache.GetHoney(), bees, Cache.HasItem, Cache.GetEggCount, srGlobal)
+    end
+    Quests.ActiveGearSprintBonus = sprintBonus or 0
+    Quests.ActiveGearSprintItem = sprintItem
     local bestFocusScore = -1
 
     -- Accumulate active quest overlap weights + multi-quest overlap synergy bonus!
@@ -9424,15 +9503,18 @@ function Quests.ScoreBestField(overrideBees)
     for fn, cnt in pairs(overlapCount) do
         if cnt >= 2 and scores[fn] then
             local fDefOv = Cache.Fields[fn]
-            -- During an active Blue Field Boost (Pine Tree / Bamboo), suppress off-color Red multi-quest overlap so we milk the 15m 2x/3x Blue Boost first!
-            local ovPer = (hasBlueBoostActive and Config.FocusBlueSpeedrun ~= false and fDefOv and fDefOv.color == "Red") and 0 or 420
+            -- During an active Blue Field Boost (Pine Tree / Bamboo) or active Gear-Sprint, suppress off-color multi-quest overlap!
+            local suppressOv = Config.FocusBlueSpeedrun ~= false and fDefOv ~= nil and (
+                (hasBlueBoostActive and fDefOv.color == "Red")
+                or (sprintBonus > 0 and fDefOv.color ~= "Blue")
+            )
+            local ovPer = suppressOv and 0 or 420
             scores[fn] = scores[fn] + (cnt - 1) * ovPer
         end
     end
     Quests.ActiveQuestCount = actionableCnt
 
-    -- Pro-Human Gear-Sprint Blue Surge: when >=78% of an immediate major Collector/Container/Mask/Sprinkler or 30/35-Bee Gate Slot, sprint Blue home field!
-    local sprintBonus = Quests.ComputeGearSprintBonus(Cache.GetHoney(), bees, Cache.HasItem, Cache.GetEggCount, Config.FocusBlueSpeedrun ~= false, Cache.GetUnlockedCells())
+    -- Pro-Human Gear-Sprint Blue Surge (10..50 bees): boosts best accessible Blue home field (+680) to grab reachable gear FIRST!
     if sprintBonus > 0 then
         local blueSprintFields = { "Pine Tree Forest", "Bamboo Field", "Blue Flower Field" }
         for si = 1, #blueSprintFields do
@@ -9851,6 +9933,7 @@ end
 local TOY_TARGETS = {
     { name = "Wealth Clock",              gate = 0,  cd = 3600,  playtime = false, cfg = "AutoWealthClock" },
     { name = "Blue Field Booster",        gate = 5,  cd = 2700,  playtime = false, cfg = "AutoFieldBoosters" },
+    { name = "Field Booster",             gate = 25, cd = 2700,  playtime = false, cfg = "AutoFieldBoosters" },
     { name = "Red Field Booster",         gate = 5,  cd = 2700,  playtime = false, cfg = "AutoFieldBoosters" },
     { name = "Honey Dispenser",           gate = 0,  cd = 3600,  playtime = false, cfg = "AutoDispensers" },
     { name = "Blueberry Dispenser",       gate = 5,  cd = 14400, playtime = false, cfg = "AutoDispensers" },
@@ -9861,7 +9944,6 @@ local TOY_TARGETS = {
     { name = "Free Robo Pass Dispenser",  gate = 30, cd = 79200, playtime = false, cfg = "AutoDispensers" },
     { name = "Coconut Dispenser",         gate = 35, cd = 14400, playtime = false, cfg = "AutoDispensers" },
     { name = "Honeystorm",                gate = 10, cd = 14400, playtime = false, cfg = "AutoDispensers" },
-    { name = "Field Booster",             gate = 25, cd = 2700,  playtime = false, cfg = "AutoFieldBoosters" },
     { name = "Sprout Summoner",           gate = 0,  cd = 57600, playtime = false, cfg = "AutoDispensers" },
     { name = "Mythic Meteor Shower",      gate = 15, cd = 79200, playtime = false, cfg = "AutoMeteorShower" },
 }
@@ -17027,7 +17109,13 @@ end
 local function RunP6FarmAndP7Upgrade()
     if BSS.TryAcquireLease("P7_IdleUpgrade", 7, 25) then
         -- Zero-travel remote upgrades run immediately without ever interrupting field farming!
-        local up = Hive.TickAutoEquipBestGear() or Hive.TickShopDAG()
+        local boughtShop = Hive.TickShopDAG()
+        local up = Hive.TickAutoEquipBestGear() or boughtShop
+        if boughtShop then
+            -- Immediately unlock & re-score fields right after buying Gear/HiveSlot so bot pivots smoothly back to quests with new gear!
+            Arbiter.LastFieldScoreAt = -1e9
+            Arbiter.FieldLockedUntil = 0
+        end
         if not up then
             local bagPct = Farm.GetBagPct()
             local platH = Cache.GetOwnHivePlatform()
