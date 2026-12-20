@@ -5168,18 +5168,54 @@ local function IsMonsterImmune(mon)
 end
 Mobs.IsMonsterImmune = IsMonsterImmune
 
--- 1. Night Vicious Bee Spike Sniper (requires >= 12 bees + >= 80% HP + outside retreat cooldown)
+local VICIOUS_FIELD_EST_LV = {
+    ["Clover Field"] = 3,
+    ["Spider Field"] = 5,
+    ["Cactus Field"] = 7,
+    ["Rose Field"] = 7,
+    ["Mountain Top Field"] = 9,
+    ["Pepper Patch"] = 11,
+}
+
+-- Pure Wild Vicious Bee readiness gate (Tovek v3: Health=floor(lv^1.7)*1000, Gifted=2x HP!):
+-- Only engage Vicious Bee when hive can actually hit & kill it cleanly (skips over-leveled Pepper/Mountain Top/Gifted Vicious!).
+function Mobs.IsViciousBeeReady(bees, maxLv, avgLv, mobLv, isGifted, fieldName)
+    local b = tonumber(bees) or 0
+    if b < 12 then return false end
+    local vLv = tonumber(mobLv) or 0
+    if vLv <= 0 and type(fieldName) == "string" then
+        vLv = VICIOUS_FIELD_EST_LV[fieldName] or 3
+    end
+    if vLv <= 0 then return true end
+    if vLv >= 11 and b < 35 then return false end
+    if vLv >= 9 and b < 28 then return false end
+    if vLv >= 7 and b < 20 then return false end
+    local mx = tonumber(maxLv) or 0
+    local avg = tonumber(avgLv) or mx
+    if isGifted then
+        return mx >= vLv and avg >= (vLv - 1.0)
+    end
+    return mx >= (vLv - 1) and avg >= (vLv - 1.5)
+end
+
+-- 1. Night Vicious Bee Spike Sniper (requires >= 12 bees + >= 88% HP + level-ready for target field/Vicious!)
 function Mobs.FindActiveVicious()
     if not Config.AutoNightVicious then return nil, nil end
     if clock() < Mobs.ViciousBackoffUntil then return nil, nil end
     if not Mobs.CanEngageCombat(12) then return nil, nil end
+    local bees, maxLv, _, _, _, _, avgLv = Cache.CountBeesAndStats()
     local mon, hrp = FindMonsterByPrefix("Vicious Bee")
     if mon and hrp then
         local fn = Nav.FindFieldAtPosition(hrp.Position)
         if fn and Mobs.IsSafeEventField(fn) then
-            -- Live BSS keeps sleeping Vicious Bee inside Workspace.Monsters with Immune=true until player touches spike!
-            local kind = IsMonsterImmune(mon) and "spike" or "mob"
-            return kind, hrp.Position, fn
+            local mName = tostring(mon.Name or "")
+            local mLv = tonumber(string.match(mName, "Lvl (%d+)")) or 0
+            local isGifted = string.find(mName, "Gifted", 1, true) ~= nil
+            if Mobs.IsViciousBeeReady(bees, maxLv, avgLv, mLv, isGifted, fn) then
+                -- Live BSS keeps sleeping Vicious Bee inside Workspace.Monsters with Immune=true until player touches spike!
+                local kind = IsMonsterImmune(mon) and "spike" or "mob"
+                return kind, hrp.Position, fn
+            end
         end
     end
     local ws = Svc.Workspace
@@ -5192,7 +5228,7 @@ function Mobs.FindActiveVicious()
                 local pos = Nav.GetInstPosition(p)
                 if pos then
                     local fn = Nav.FindFieldAtPosition(pos)
-                    if fn and Mobs.IsSafeEventField(fn) then
+                    if fn and Mobs.IsSafeEventField(fn) and Mobs.IsViciousBeeReady(bees, maxLv, avgLv, 0, false, fn) then
                         return "spike", pos, fn
                     end
                 end
@@ -5512,17 +5548,18 @@ function Mobs.RunVicious(preemptPriority)
     return false
 end
 
--- Pure Wild Windy Bee level readiness gate (unit-testable!):
--- Skips high-level Wild Windy Bees (e.g. Lv9-14) when hive bees are too low level to hit reliably!
+-- Pure Wild Windy Bee level readiness gate (Tovek v3: Health=lv^2*250+250, Timeout=300s):
+-- Requires 100% hit-capable maxLv >= wLv and avgLv >= wLv-1.2 so we only fight Wild Windy when we can actually beat it cleanly!
 function Mobs.IsWildWindyReady(bees, maxLv, avgLv, windyLv)
     local b = tonumber(bees) or 0
-    if b < 12 then return false end
+    if b < 15 then return false end
     local wLv = tonumber(windyLv) or 0
     if wLv <= 0 then return true end
     local mx = tonumber(maxLv) or 0
     local avg = tonumber(avgLv) or mx
-    if wLv > (mx + 1) then return false end
-    if wLv >= 8 and b < 30 and avg < 7.8 then return false end
+    if mx < wLv or avg < (wLv - 1.2) then return false end
+    if wLv >= 8 and b < 30 then return false end
+    if wLv >= 11 and b < 35 then return false end
     return true
 end
 
@@ -5699,19 +5736,28 @@ end
 -- Pure Mondo Chick readiness gate (unit-testable!):
 -- Strictly skips Lv8 300K-HP Mondo Chick until hive has >= 30 bees AND (avgLv >= 8.0 OR Vicious Lv8+)!
 -- Prevents low-level 26-bee Lv5-7 hives from wasting 10-15m missing hits on Mondo Chick!
+-- Pure Mondo Chick guaranteed-kill gate (Tovek v3: Lv8, 300,000 HP, HealthDPS=333, Timeout=900s):
+-- Full-HP solo kill requires 35+ bees w/ Vicious Lv10+ OR 40+ bees Lv10+ (melts 300k HP fast inside 300s without hurting Pine Tree HPH);
+-- wounded server snipe (<=30% HP left) unlocks earlier at 30+ bees & (avgLv>=8.5 or Vicious Lv9+).
 function Mobs.IsMondoChickReady(bees, avgLv, viciousLv, mondoHp, mondoMaxHp)
     local b = tonumber(bees) or 0
     if b < 30 then return false, "bee_gate" end
     local avg = tonumber(avgLv) or 0
     local vLv = tonumber(viciousLv) or 0
-    if avg >= 8.0 or vLv >= 8 then
+    local hp = tonumber(mondoHp) or 300000
+    local mHp = tonumber(mondoMaxHp) or 300000
+    if hp > 0 and mHp > 0 and (hp / mHp) <= 0.30 and (avg >= 8.5 or vLv >= 9) then
+        return true, "wounded_snipe"
+    end
+    if b >= 35 and (vLv >= 10 or (b >= 40 and avg >= 10.0)) then
         return true, "ready"
     end
     return false, "under_level"
 end
 
 -- Pure unengaged world-boss field blocker classifier (unit-testable!):
--- Flags Mondo Chick (when hive under-leveled), Wild Windy Bee (when hive fails IsWildWindyReady), Stick Bug, and Snowbear!
+-- Flags Mondo Chick (when hive under-leveled), Wild Windy Bee (when hive fails IsWildWindyReady),
+-- over-leveled Vicious Bee (when hive fails IsViciousBeeReady), Stick Bug, and Snowbear!
 function Mobs.IsUnengagedFieldBoss(mobName, bees, maxLv, avgLv, viciousLv)
     if type(mobName) ~= "string" then return false end
     if string.sub(mobName, 1, 11) == "Mondo Chick" then
@@ -5719,6 +5765,12 @@ function Mobs.IsUnengagedFieldBoss(mobName, bees, maxLv, avgLv, viciousLv)
     elseif string.sub(mobName, 1, 14) == "Wild Windy Bee" then
         local wLv = tonumber(string.match(mobName, "Lvl (%d+)")) or 0
         return not Mobs.IsWildWindyReady(bees, maxLv, avgLv, wLv)
+    elseif Mobs.MatchMonsterName(mobName, "Vicious Bee") then
+        local vLv = tonumber(string.match(mobName, "Lvl (%d+)")) or 0
+        if vLv > 0 then
+            local isGifted = string.find(mobName, "Gifted", 1, true) ~= nil
+            return not Mobs.IsViciousBeeReady(bees, maxLv, avgLv, vLv, isGifted, nil)
+        end
     elseif string.sub(mobName, 1, 9) == "Stick Bug" or string.sub(mobName, 1, 8) == "Snowbear" then
         return true
     end
@@ -6610,16 +6662,18 @@ function Mobs.PickSafestKingBeetleHoverCorner(myPos, bossPos, curIdx)
     return c2, adj2
 end
 
-function Mobs.IsKingBeetleReady(bees, maxLv, minLv, speedrun)
+function Mobs.IsKingBeetleReady(bees, maxLv, minLv, speedrun, avgLv)
     local b = tonumber(bees) or 0
+    local mx = tonumber(maxLv) or 0
+    if avgLv ~= nil and (tonumber(avgLv) or 0) < 6.5 then return false end
     if speedrun then
-        -- With BossHoverMode overhead hover (0 damage!), 22+ bees & Lv7+ bees melt King Beetle cleanly for Amulet/Extracts/Tickets/RJ!
+        -- With BossHoverMode overhead hover (0 damage!), 22+ bees & Lv7+ (avg>=6.5) melt Lv7 King Beetle (2,500 HP) cleanly!
         if Config.BossHoverMode ~= false then
-            return b >= 22 and (tonumber(maxLv) or 0) >= 7
+            return b >= 22 and mx >= 7
         end
         return b >= 25 and (tonumber(minLv) or 0) >= 7
     end
-    return b >= 18 and (tonumber(maxLv) or 0) >= 7
+    return b >= 18 and mx >= 7
 end
 
 -- Pure Tunnel Bear aerial hover calculator (Tovek v3 Tunnel Bear: AttackPower=1000, AttackRadius=15, WalkSpeed=6, LungePower=5, Timeout=150s):
@@ -6670,18 +6724,22 @@ function Mobs.ShouldAbortTunnelBearForLowDPS(elapsedSec, hp, maxHp)
     return (cHp / mHp) > 0.78
 end
 
--- High-value boss readiness helpers (Tunnel Bear = Gifted Egg/Star Jelly/Extracts, Coconut Crab = Tropical Drinks/Star Jelly/Glitter, Commando = Tickets/Star Jelly/Mythic Egg!)
+-- High-value boss guaranteed-kill readiness gates (calibrated strictly to Tovek v3 MonsterTypes HP/Lv/Timeout/Defense):
+-- Tunnel Bear (Lv9, 10,000 HP, 150s timeout, 1000-DMG 1-shot): requires Vicious Lv9+ (28+ bees) OR 30+ bees Lv9 (100% hit rate)!
 function Mobs.IsTunnelBearReady(bees, maxLv, minLv, viciousLv, avgLv)
     local b = tonumber(bees) or 0
     local mx = tonumber(maxLv) or 0
     local vl = tonumber(viciousLv) or 0
+    if b < 28 then return false end
+    if vl >= 9 then return true end
+    if b < 30 or mx < 9 then return false end
     if avgLv ~= nil then
-        local avg = tonumber(avgLv) or 0
-        return b >= 25 and ((mx >= 8 and avg >= 7.8) or vl >= 8)
+        return (tonumber(avgLv) or 0) >= 8.8
     end
-    return b >= 25 and (mx >= 8 or vl >= 8)
+    return true
 end
 
+-- Coconut Crab (Lv12, 250,000 HP, Defense=5, 420s loop budget): requires 35+ bees w/ Vicious Lv12+, OR 40+ Lv10.5+ w/ Vicious Lv11+, OR 42+ Lv12 hive!
 function Mobs.IsCoconutCrabReady(bees, maxLv, minLv, viciousLv, avgLv)
     local b = tonumber(bees) or 0
     local mx = tonumber(maxLv) or 0
@@ -6690,12 +6748,14 @@ function Mobs.IsCoconutCrabReady(bees, maxLv, minLv, viciousLv, avgLv)
     local minVic = tonumber(Config.CoconutCrabMinViciousLv) or 12
     if b < 35 then return false end
     if Config.BossHoverMode ~= false then
-        -- Overhead hover (0 damage, never resets Crab) lets 35+ bees kill Crab cleanly from Vicious Lv10 or Lv11+ hive!
-        return vl >= math.min(10, minVic) or mx >= 11 or (b >= 40 and effLv >= 10)
+        if vl >= math.min(12, minVic) then return true end
+        if vl >= 11 and b >= 40 and effLv >= 10.5 then return true end
+        return b >= 42 and mx >= 12 and effLv >= 11.5
     end
     return vl >= minVic
 end
 
+-- Commando Chick (Lv1..Lv13, HP 50 -> 10M, SaveHP=true): gates high-HP (>=Lv8 / 50k..400k+ HP) behind 35+ bees & matching level/Vicious!
 function Mobs.IsCommandoReady(bees, maxLv, minLv, kills, speedrun, avgLv, viciousLv)
     local b = tonumber(bees) or 0
     local mx = tonumber(maxLv) or 0
@@ -6706,12 +6766,16 @@ function Mobs.IsCommandoReady(bees, maxLv, minLv, kills, speedrun, avgLv, viciou
     local maxKills = tonumber(Config.CommandoMaxKills) or 50
     if k >= maxKills then return false end
     local reqLv = Mobs.GetCommandoChickLevel(k)
+    if reqLv >= 8 then
+        return (b >= 35 and vl >= reqLv and effLv >= (reqLv - 1))
+            or (b >= 38 and effLv >= (reqLv + 1) and mx >= (reqLv + 1))
+    end
     if speedrun then
-        -- Commando hides with BonusDefense=15 & 60% Dodge: in Speedrun ONLY spend time on >=3 kills once we melt it fast (Vicious Bee OR 30+ bees +2 Lv)!
         if k < 3 then
             return b >= 20 and effLv >= reqLv and mx >= (reqLv + 1)
         end
-        return (b >= 22 and vl >= reqLv) or (b >= 30 and effLv >= (reqLv + 2) and mx >= (reqLv + 2))
+        return (b >= 25 and vl >= reqLv and effLv >= (reqLv - 1))
+            or (b >= 30 and effLv >= (reqLv + 2) and mx >= (reqLv + 2))
     end
     if Config.BossHoverMode ~= false then
         return b >= 20 and effLv >= reqLv and mx >= (reqLv + 1)
@@ -6875,7 +6939,7 @@ function Mobs.RunBossIfReady(preemptPriority, forceAntChallenge)
     local useHover = Config.BossHoverMode ~= false
 
     -- King Beetle (MonsterLevel=7; live-verified KingBeetleCave Territory Y=[-0.1..25.9], floor=1.1, ceiling=26.87 -> aerial 4-corner hover Y=22.5!)
-    local kbReady = Mobs.IsKingBeetleReady(bees, maxLv, minLv, Config.FocusBlueSpeedrun ~= false)
+    local kbReady = Mobs.IsKingBeetleReady(bees, maxLv, minLv, Config.FocusBlueSpeedrun ~= false, avgLv)
     if Config.AutoKingBeetle and kbReady and Mobs.IsSpawnerEligible("King Beetle Cave") then
         local sp = Cache.Spawners["King Beetle Cave"]
         if sp then
