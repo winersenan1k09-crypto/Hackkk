@@ -8892,7 +8892,7 @@ function Quests.ComputeGearSprintBonus(honey, bees, hasItemFn, getEggFn, speedru
         local g = dag[i]
         local skip = (g.earlySkip == true) or (g.speedrunSkip == true and Config.SkipHoneycombBelt ~= false)
         if not skip and b >= (g.bees or 0) and (g.honey or 0) >= 15000000
-            and (g.cat == "Collector" or g.cat == "Accessory" or g.cat == "Sprinkler")
+            and (g.cat == "Collector" or g.cat == "Container" or g.cat == "Accessory" or g.cat == "Sprinkler")
             and not hasItemFn(g.cat, g.item) then
             local matsOk = true
             if type(g.mats) == "table" then
@@ -8903,7 +8903,10 @@ function Quests.ComputeGearSprintBonus(honey, bees, hasItemFn, getEggFn, speedru
                     end
                 end
             end
-            if matsOk and h >= (g.honey * 0.78) and h < g.honey then
+            -- Major >=100M power-spike walls (Porcelain Dipper 150M, Bubble/Honey Mask 100M, Port-O-Hive 250M, Diamond Mask 5B+):
+            -- sprint Blue home field from 60% so 31-bee Blue hive never stalls for hours in 0-bee starter fields (Clover/Dandelion)!
+            local sprintFrac = ((g.honey or 0) >= 100000000) and 0.60 or 0.78
+            if matsOk and h >= (g.honey * sprintFrac) and h < g.honey then
                 return 680, g.item
             end
             -- Stop at first unowned accessible major honey-milestone (don't look past an unowned gear wall)
