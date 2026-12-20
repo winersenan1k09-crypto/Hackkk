@@ -11882,9 +11882,9 @@ function Quests.TickBlender(preemptPriority)
         if bees >= 25 and bees < 35 and type(BSS.Hive.ParseHiveCells) == "function" and type(BSS.Hive.AnalyzeBuffCoverage) == "function" then
             local _, tcB, gcB = BSS.Hive.ParseHiveCells(st.Honeycomb)
             local covB = BSS.Hive.AnalyzeBuffCoverage(tcB, gcB)
-            local isStrongB = type(BSS.Hive.IsStrongEnoughForRJFarm) == "function" and BSS.Hive.IsStrongEnoughForRJFarm(bees, Cache.HasItem, BSS.Stats.Phase) or false
-            local minNeedB = isStrongB and 2 or 1
-            starvingCoreB = (covB.melody < minNeedB or covB.marks < minNeedB)
+            -- Only shield 6 RJ from Blender during true 0-Music Melody starvation; once >=1 Music is landed,
+            -- Bubble/Honey Mask Blender crafts (BlueExtract/Oil/Enzymes) get full 10-RJ priority!
+            starvingCoreB = (covB.melody == 0)
         end
     end
     local recipe, batch, reason = Quests.ComputeNextCraftOrder(Cache.GetEggCount, reserves, missingCrafted, Quests.QuestNeedsCraft, bees, BSS.Stats.Phase, Quests.QuestNeedsCraftAmount, starvingCoreB)
@@ -11954,6 +11954,7 @@ local Hive = {
     LastTreatBuyAt = -1e9,
     LastTicketBuyAt = -1e9,
     LastBulkTreatAt = -1e9,
+    LastStrongRJBuyAt = -1e9,
     LastMutationAt = -1e9,
     LastAmuletAt = -1e9,
     LastBuyAmuletAt = -1e9,
@@ -13021,10 +13022,10 @@ function Hive.ShouldBuyRoyalJellyFromShop(rjCost, honey, rjCount, bees, holdingF
         if missMats > 0 and blenderBusy ~= true and rj == 10 and h >= 20000000 and c <= (h * 0.05) then
             return true, 1
         end
-        -- Strong-Hive Dedicated Royal Jelly Farm Sprint (25..34 bees w/ Porcelain Dipper+, outside gear/slot save window, >=25M Honey):
-        -- Buys bounded 3..8 RJ batches (<=15% Honey, target 25 RJ) so strong hives lock 2 Music + 2 Carpenter in minutes!
-        if strongRJSprint == true and rj < 25 and h >= 25000000 and c <= (h * 0.06) then
-            local batchStrong = mmin(8, mmin(25 - rj, mfloor((h * 0.15) / c)))
+        -- Strong-Hive Dedicated Royal Jelly Farm Sprint (25..34 bees w/ Porcelain Dipper+, outside gear/slot save window, >=40M Honey):
+        -- Buys bounded 3..5 RJ batches (<=8% Honey, target 25 RJ) paired with 300s shop cooldown -> NEVER traps Honey at 25M before HiveSlot/Bubble Mask!
+        if strongRJSprint == true and rj < 25 and h >= 40000000 and c <= (h * 0.03) then
+            local batchStrong = mmin(5, mmin(25 - rj, mfloor((h * 0.08) / c)))
             if batchStrong >= 1 then return true, batchStrong end
         end
         -- Harmonious Gear-Safe Core-Buff Starvation Rescue (25..34 bees):
@@ -13534,8 +13535,9 @@ function Hive.TickShopDAG()
     local bsShop = st and (st.BlenderState or st.Blender) or nil
     local blenderBusyShop = type(bsShop) == "table" and type(bsShop.Recipe) == "string" and (tonumber(bsShop.Count) or 0) > 0
     local covShop = Hive.AnalyzeBuffCoverage(typeCountsShop, giftedShop)
-    local starvingCoreShop = (bees >= 25 and bees < 35) and (covShop.melody == 0 or covShop.marks == 0)
-    local rjFarmOkShop = Hive.ComputeRJFarmTarget(
+    local rjBuyCdOk = (now - Hive.LastStrongRJBuyAt) >= 300
+    local starvingCoreShop = rjBuyCdOk and (bees >= 25 and bees < 35) and (covShop.melody == 0 or (covShop.marks == 0 and honey >= 50000000))
+    local rjFarmOkShop = rjBuyCdOk and Hive.ComputeRJFarmTarget(
         bees, Cache.HasItem, covShop, Cache.GetGiftedDiscoveredCount(), curPhaseShop,
         needBlueMythics, honey, Cache.GetEggCount("RoyalJelly"), savingForGear or nearSlotHold
     )
@@ -13543,7 +13545,12 @@ function Hive.TickShopDAG()
     local wantRJ, rjBatch = Hive.ShouldBuyRoyalJellyFromShop(rjCost, honey, Cache.GetEggCount("RoyalJelly"), bees, savingForGear or nearSlotHold, curPhaseShop, needBlueMythics, type(missingCraftShop) == "table" and #missingCraftShop or 0, blenderBusyShop, starvingCoreShop, rjFarmOkShop)
     if wantRJ and rjBatch >= 1 then
         if Hive.CanAffordItem("Eggs", "RoyalJelly", rjCost * rjBatch, nil) then
-            if Hive.TryBuyItem("Eggs", "RoyalJelly", rjBatch) then return true end
+            if Hive.TryBuyItem("Eggs", "RoyalJelly", rjBatch) then
+                if bees < 35 and (rjFarmOkShop or starvingCoreShop) then
+                    Hive.LastStrongRJBuyAt = now
+                end
+                return true
+            end
         end
     end
 
@@ -14130,7 +14137,14 @@ function Hive.ComputeRJFarmTarget(bees, hasItemFn, cov, giftedDisc, phase, needB
     local b = tonumber(bees) or 0
     local rj = tonumber(rjCount) or 0
     if b >= 25 and b < 35 and type(cov) == "table" then
-        local needCore = (tonumber(cov.melody) or 0) < 2 or (tonumber(cov.marks) or 0) < 2
+        local hasMidMask = hasItemFn("Accessory", "Bubble Mask")
+            or hasItemFn("Accessory", "Honey Mask")
+            or hasItemFn("Accessory", "Diamond Mask")
+        -- Pre-Bubble/Honey Mask: ONLY pause quests for true 0-Music Melody emergency so Honey/Blender rushes Bubble Mask (100M) + 35-Bee Zone first!
+        -- Once wearing Bubble/Honey/Diamond Mask: sprint RJ until >=2 Music AND >=2 Carpenter!
+        local needCore = hasMidMask
+            and ((tonumber(cov.melody) or 0) < 2 or (tonumber(cov.marks) or 0) < 2)
+            or ((tonumber(cov.melody) or 0) < 1)
         if needCore then
             return true, 25, "RJ_CoreBuffs", 620
         end
@@ -14146,17 +14160,22 @@ function Hive.ComputeRJFarmTarget(bees, hasItemFn, cov, giftedDisc, phase, needB
 end
 
 -- Pure Core-Buff Starvation Roll Guard (unit-testable!):
--- When a 25..34-bee hive has 0 Music (Melody +100% Crit Power) or 0 Carpenter (Honey/Pollen Marks),
--- OR a strong Porcelain Dipper+ hive (25..34 bees) has <2 Music or <2 Carpenter,
--- lets HiveArchitect spend RJ down to floor=2 (coordinated with Blender's 6-RJ shield!) so rescue RJs actually roll!
-function Hive.ShouldRollForStarvingCoreBuff(bees, cov, rjCount, isStrongHive)
+-- When a 25..34-bee hive has 0 Music (Melody +100% Crit Power), spends RJ down to floor=2;
+-- once >=1 Music is landed AND gear Blender mats (BlueExtract/Oil/Enzymes) are still missing, protects 12 RJ for Blender (only rolls >=13 RJ)!
+function Hive.ShouldRollForStarvingCoreBuff(bees, cov, rjCount, isStrongHive, needGearBlenderMats)
     local b = tonumber(bees) or 0
     if b < 25 or b >= 35 or type(cov) ~= "table" then return false end
     local minNeed = (isStrongHive == true) and 2 or 1
-    if (tonumber(cov.melody) or 0) >= minNeed and (tonumber(cov.marks) or 0) >= minNeed then
+    local mel = tonumber(cov.melody) or 0
+    local mrk = tonumber(cov.marks) or 0
+    if mel >= minNeed and mrk >= minNeed then
         return false
     end
-    return (tonumber(rjCount) or 0) >= 3
+    local rj = tonumber(rjCount) or 0
+    if needGearBlenderMats == true and mel >= 1 then
+        return rj >= 13
+    end
+    return rj >= 3
 end
 
 -- Pure Quest Bee-Discovery RJ Guard (unit-testable!):
@@ -14310,9 +14329,10 @@ function Hive.TickHiveBrain(preemptPriority)
     local rjFloor = Hive.ComputeEarlyHiveArchitectFloor(#cells, covEarly, dynRes.RoyalJelly, blenderIdleNeedRJ)
     local qDiscNeed = (BSS.Quests and tonumber(BSS.Quests.QuestNeedsDiscoverBees)) or 0
     local wantQuestDisc = Hive.ShouldRollForQuestDiscovery(#cells, qDiscNeed, rjEarly, rjFloor)
+    local needGearBlender = type(dynMissCraft) == "table" and #dynMissCraft > 0
     local strongHiveEarly = Hive.IsStrongEnoughForRJFarm(#cells, Cache.HasItem, phase)
-    local wantStarveRescue = Hive.ShouldRollForStarvingCoreBuff(#cells, covEarly, rjEarly, strongHiveEarly)
-    local earlyRollCd = (wantQuestDisc or wantStarveRescue or (#cells >= 18 and (covEarly.melody == 0 or covEarly.marks == 0))) and 25 or 60
+    local wantStarveRescue = Hive.ShouldRollForStarvingCoreBuff(#cells, covEarly, rjEarly, strongHiveEarly, needGearBlender)
+    local earlyRollCd = (wantQuestDisc or wantStarveRescue or (#cells >= 18 and covEarly.melody == 0)) and 25 or 60
     local canEarlyStep = (#cells >= 12 and #cells < 35 and rjEarly > rjFloor) or wantQuestDisc or wantStarveRescue
     if canEarlyStep and (clock() - Hive.LastEarlyRollAt) >= earlyRollCd then
         -- Pro Mixed-Hive Core Pillars: 3+ Music, 3+ Carpenter, 2+ BabyLove, 2+ Haste, 3+ Focus, 4+ BlueBoost!
@@ -14334,7 +14354,7 @@ function Hive.TickHiveBrain(preemptPriority)
                     for _ = 1, maxBurst do
                         if not BSS.IsRunning() or not curVictim then break end
                         local rjLeft = Cache.GetEggCount("RoyalJelly")
-                        local stopFloor = wantStarveRescue and 2 or rjFloor
+                        local stopFloor = (wantStarveRescue and not (needGearBlender and covEarly.melody >= 1)) and 2 or ((wantStarveRescue and needGearBlender and covEarly.melody >= 1) and 12 or rjFloor)
                         if rjLeft <= stopFloor then break end
                         if not Net.ConstructHiveCell(curVictim.x, curVictim.y, "RoyalJelly", 1, false, nil) then
                             break
@@ -14353,13 +14373,13 @@ function Hive.TickHiveBrain(preemptPriority)
                         local covR = Hive.AnalyzeBuffCoverage(tcR, gcR)
                         if bNow == "Music" or bNow == "Carpenter" or bNow == "Baby" or gNow or (bNow and Cache.MythicBees[bNow]) then
                             BSS.Log("INFO", "HiveArchitect micro-burst landed " .. tostring(bNow) .. (gNow and " (Gifted!)" or "") .. "!")
-                            if not Hive.ShouldRollForStarvingCoreBuff(#cellsR, covR, Cache.GetEggCount("RoyalJelly"), strongHiveEarly) then
+                            if not Hive.ShouldRollForStarvingCoreBuff(#cellsR, covR, Cache.GetEggCount("RoyalJelly"), strongHiveEarly, needGearBlender) then
                                 break
                             end
                             curVictim = Hive.PickEarlyDuplicateVictim(cellsR, tcR, gcR, phase, Cache.GetEggCount("Star"), Cache.GetGiftedDiscoveredCount())
                                 or Hive.PickBestRollVictim(cellsR, tcR, gcR, phase, Cache.GetEggCount("Star"), Cache.GetGiftedDiscoveredCount())
                         else
-                            if not Hive.ShouldRollForStarvingCoreBuff(#cellsR, covR, Cache.GetEggCount("RoyalJelly"), strongHiveEarly) then
+                            if not Hive.ShouldRollForStarvingCoreBuff(#cellsR, covR, Cache.GetEggCount("RoyalJelly"), strongHiveEarly, needGearBlender) then
                                 break
                             end
                             curVictim = Hive.PickEarlyDuplicateVictim(cellsR, tcR, gcR, phase, Cache.GetEggCount("Star"), Cache.GetGiftedDiscoveredCount())
@@ -17506,7 +17526,9 @@ local function RunP6FarmAndP7Upgrade()
                 if #cellsRJ7 >= 25 and #cellsRJ7 < 35 then
                     local covRJ7 = Hive.AnalyzeBuffCoverage(tcRJ7, gcRJ7)
                     local strongRJ7 = type(Hive.IsStrongEnoughForRJFarm) == "function" and Hive.IsStrongEnoughForRJFarm(#cellsRJ7, Cache.HasItem, BSS.Stats.Phase) or false
-                    hasUrgentCoreRJ = Hive.ShouldRollForStarvingCoreBuff(#cellsRJ7, covRJ7, Cache.GetEggCount("RoyalJelly"), strongRJ7)
+                    local _, missCraftRJ7 = Hive.ComputeMaterialReserves(Cache.HasItem, Cache.GetEggCount, #cellsRJ7, (tcRJ7.Vicious or 0) > 0)
+                    local needBlenderRJ7 = type(missCraftRJ7) == "table" and #missCraftRJ7 > 0
+                    hasUrgentCoreRJ = Hive.ShouldRollForStarvingCoreBuff(#cellsRJ7, covRJ7, Cache.GetEggCount("RoyalJelly"), strongRJ7, needBlenderRJ7)
                 end
             end
             -- Stay in the field & farm! Only run Hive-travel tasks when ALREADY near Hive, hatching a new bee/StarTreat, cashing a full/150+ feed batch, or rolling urgent Core-Buff RJs!
