@@ -12671,10 +12671,10 @@ function Hive.ShouldHoldShopForNextSlot(honey, bees, unlocked, nextSlotCost)
 end
 
 -- Pro-human Phase-Aware Royal Jelly Shop Evaluator (unit-testable!):
--- P2_Mid35 (25..34 bees): buys cheap RJ (up to 45) when >=25M Honey (or up to 15 RJ at >=20M when immediate gear Blender needs RJ!)
+-- P2_Mid35 (25..34 bees): buys cheap RJ (up to 45) when >=25M Honey (or 1-RJ Blender bridge, or bounded 1..3 RJ Melody/Marks starvation rescue in surplus window!)
 -- P3_PreSSA45 (35+ bees, >=50M): buys up to 500 RJ (for SSA gifted discovery + Blender)
 -- P4_BluePivot / P5_EndBlue50 (Pop Star SSA owned, need Buoyant/Tadpole, >=50B Honey): buys bulk RJ batches up to 25,000 RJ!
-function Hive.ShouldBuyRoyalJellyFromShop(rjCost, honey, rjCount, bees, holdingForGear, phase, needBlueMythics, missingGearMatCount, blenderBusy)
+function Hive.ShouldBuyRoyalJellyFromShop(rjCost, honey, rjCount, bees, holdingForGear, phase, needBlueMythics, missingGearMatCount, blenderBusy, starvingCoreBuff)
     if holdingForGear then return false, 0 end
     local b = tonumber(bees) or 0
     local h = tonumber(honey) or 0
@@ -12698,6 +12698,12 @@ function Hive.ShouldBuyRoyalJellyFromShop(rjCost, honey, rjCount, bees, holdingF
         -- NEVER burn 1M Honey/RJ from rj=0..9 or while Blender is already crafting (free RJ from Memory Match/Mobs/Planters fills 0->10!).
         if missMats > 0 and blenderBusy ~= true and rj == 10 and h >= 20000000 and c <= (h * 0.05) then
             return true, 1
+        end
+        -- Harmonious Gear-Safe Core-Buff Starvation Rescue (25..34 bees):
+        -- ONLY outside gear/slot save windows & Honey >= 35M when 0 Music (Melody) or 0 Carpenter (Marks); capped <= 6% Honey (1..3 RJ)!
+        if starvingCoreBuff == true and rj < 16 and h >= 35000000 and c <= (h * 0.035) then
+            local batchRescue = mmin(3, mmin(16 - rj, mfloor((h * 0.06) / c)))
+            if batchRescue >= 1 then return true, batchRescue end
         end
         -- Bulk RJ top-up (<35 bees): cheap RJ (<=350K) at >=25M Honey, or rich midgame (>=120M Honey & <=2% Honey/RJ) — NEVER drain 45M Honey at 25M!
         if h >= 25000000 and rj < 45 and ((c <= 350000 and c <= (h * 0.04)) or (h >= 120000000 and c <= (h * 0.02))) then
@@ -13199,8 +13205,10 @@ function Hive.TickShopDAG()
     local nearSlotHold = Hive.ShouldHoldShopForNextSlot(honey, bees, unlocked, nextSlotCostT)
     local bsShop = st and (st.BlenderState or st.Blender) or nil
     local blenderBusyShop = type(bsShop) == "table" and type(bsShop.Recipe) == "string" and (tonumber(bsShop.Count) or 0) > 0
+    local covShop = Hive.AnalyzeBuffCoverage(typeCountsShop, giftedShop)
+    local starvingCoreShop = (bees >= 25 and bees < 35) and (covShop.melody == 0 or covShop.marks == 0)
     local rjCost = Hive.GetEggHoneyCost("RoyalJelly", st)
-    local wantRJ, rjBatch = Hive.ShouldBuyRoyalJellyFromShop(rjCost, honey, Cache.GetEggCount("RoyalJelly"), bees, savingForGear or nearSlotHold, curPhaseShop, needBlueMythics, type(missingCraftShop) == "table" and #missingCraftShop or 0, blenderBusyShop)
+    local wantRJ, rjBatch = Hive.ShouldBuyRoyalJellyFromShop(rjCost, honey, Cache.GetEggCount("RoyalJelly"), bees, savingForGear or nearSlotHold, curPhaseShop, needBlueMythics, type(missingCraftShop) == "table" and #missingCraftShop or 0, blenderBusyShop, starvingCoreShop)
     if wantRJ and rjBatch >= 1 then
         if Hive.CanAffordItem("Eggs", "RoyalJelly", rjCost * rjBatch, nil) then
             if Hive.TryBuyItem("Eggs", "RoyalJelly", rjBatch) then return true end
@@ -13343,12 +13351,25 @@ function Hive.ParseHiveCells(hc)
                     local g = Cache.IsCellGifted(cell)
                     local lv = tonumber(cell.Lvl) or 1
                     local bnd = tonumber(cell.Bond) or 0
-                    local hasMut = cell.Mut ~= nil and cell.Mut ~= "" and cell.Mut ~= false
+                    local hasMut = false
                     local mutKind = ""
-                    if type(cell.Mut) == "table" then
-                        mutKind = tostring(cell.Mut[1] or cell.Mut.Type or "")
-                    elseif type(cell.Mut) == "string" then
-                        mutKind = cell.Mut
+                    -- Tovek v3 BeeMutations.luau exact schema: live BSS stores mutations in cell.Mutas = { [mutKey] = val }!
+                    if type(cell.Mutas) == "table" then
+                        for mk, mv in pairs(cell.Mutas) do
+                            if type(mk) == "string" and mk ~= "" and mv ~= nil and mv ~= false then
+                                hasMut = true
+                                mutKind = mk
+                                break
+                            end
+                        end
+                    end
+                    if not hasMut and cell.Mut ~= nil and cell.Mut ~= "" and cell.Mut ~= false then
+                        hasMut = true
+                        if type(cell.Mut) == "table" then
+                            mutKind = tostring(cell.Mut[1] or cell.Mut.Type or "")
+                        elseif type(cell.Mut) == "string" then
+                            mutKind = cell.Mut
+                        end
                     end
                     cells[#cells + 1] = { x = cx, y = ry, bee = t, lvl = lv, bond = bnd, gifted = g, mutated = hasMut, mutType = mutKind }
                     typeCounts[t] = (typeCounts[t] or 0) + 1
@@ -13403,10 +13424,31 @@ function Hive.ComputeTargetDiamondCount(phase, underfillState, buoyants)
     return 1
 end
 
+-- Pro 2025/2026 Melody Beequip Counter & Target Music Evaluator (unit-testable!):
+-- BSGH / Meta-Bee: P4/P5 End-Blue keeps 4 Music Bees normally, or 3 Music Bees once Toy Horn / Kazoo (Melody) is equipped!
+function Hive.CountMelodyBeequips(beequips)
+    if type(beequips) ~= "table" or type(beequips.Case) ~= "table" then return 0 end
+    local cnt = 0
+    for _, rawEntry in pairs(beequips.Case) do
+        local norm = Hive.NormalizeBeequipCaseEntry(rawEntry)
+        if norm and norm.isEquipped and (norm.name == "Toy Horn" or norm.name == "Kazoo") then
+            cnt = cnt + 1
+        end
+    end
+    return cnt
+end
+
+function Hive.ComputeTargetMusicCount(phase, melodyBeequips)
+    if phase == "P4_BluePivot" or phase == "P5_EndBlue50" then
+        return (tonumber(melodyBeequips) or 0) >= 1 and 3 or 4
+    end
+    return 2
+end
+
 -- Pro 2025/2026 Late-Blue Event Bee Drop Evaluator (unit-testable!):
 -- P0..P4: ALL Event Bees strictly protected.
 -- P5_EndBlue50 (24+ Buoyant/Tadpole, Lv17+): drops Photon/Crimson, drops Cobalt when UNDERFILL (instant convert burns balloons!),
--- drops Vicious once Tide Popper owned (or endgame macro), drops Puppy only at Lv20 without Reindeer Antlers!
+-- drops Vicious once Tide Popper owned, drops solo Windy at 26+ Blue Mythics + Tide Popper (Tornado steals Haste/balloons), drops Puppy at Lv20 without Antlers!
 function Hive.CanDropLateBlueEventBee(beeName, phase, underfillState, buoyants, tadpoles, hasTidePopper, minLv, hasAntlers)
     if phase ~= "P5_EndBlue50" then return false end
     local blueMyth = (tonumber(buoyants) or 0) + (tonumber(tadpoles) or 0)
@@ -13419,6 +13461,9 @@ function Hive.CanDropLateBlueEventBee(beeName, phase, underfillState, buoyants, 
     end
     if beeName == "Vicious" then
         return hasTidePopper == true
+    end
+    if beeName == "Windy" then
+        return hasTidePopper == true and blueMyth >= 26
     end
     if beeName == "Puppy" then
         return (tonumber(minLv) or 0) >= 20 and hasAntlers ~= true
@@ -13514,8 +13559,11 @@ function Hive.IsSafeRollSlot(cell, typeCounts, giftedCounts, phase, starEggs, gi
         end
     end
 
-    -- Core Buff Coverage Guard (NEVER roll last Music / Baby / Haste / Focus source!)
-    if t == "Music" and cov.melody <= 2 then
+    -- Core Buff Coverage Guard (NEVER roll last Music / Baby / Haste / Focus source; P4/P5 preserves 3-4 Music per Melody Beequips!)
+    local stMel = Cache.GetStats(false)
+    local melBq = Hive.CountMelodyBeequips(stMel and stMel.Beequips)
+    local tgtMusic = Hive.ComputeTargetMusicCount(phase, melBq)
+    if t == "Music" and cov.melody <= tgtMusic then
         return false, "core_buff_melody"
     end
     local tgtBaby = Hive.ComputeTargetBabyCount(cov.giftedTadpoles)
@@ -14699,7 +14747,7 @@ function Hive.IsWeakBlueMutation(beeName, mutType, underfillState)
     local isGather = string.find(m, "gather", 1, true) ~= nil
     local isEnergy = string.find(m, "energy", 1, true) ~= nil
     local isAttack = string.find(m, "attack", 1, true) ~= nil
-    local isConvert = string.find(m, "convert", 1, true) ~= nil
+    local isConvert = string.find(m, "conv", 1, true) ~= nil and string.find(m, "instant", 1, true) == nil
     local isInstant = string.find(m, "instant", 1, true) ~= nil
     if beeName == "Vicious" then
         return isGather or isEnergy or isConvert
