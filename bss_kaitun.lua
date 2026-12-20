@@ -10116,8 +10116,12 @@ end
 
 -- Pure End-Blue Speedrun toy filter (unit-testable!): trims Red/low-ROI detours while preserving Blue & Ticket multipliers
 function Quests.ShouldUseToyInSpeedrun(toyName, bees, getEggFn, focusSpeedrun)
-    if focusSpeedrun == false then return true, "normal_mode" end
     local b = tonumber(bees) or 0
+    -- Passive Honeystorm ONLY for early/weak accounts (<25 bees); 25+ bees ONLY triggers Honeystorm via Quest Priority 0!
+    if toyName == "Honeystorm" and b >= 25 then
+        return false, "skip_honeystorm_midgame"
+    end
+    if focusSpeedrun == false then return true, "normal_mode" end
     if toyName == "Red Field Booster" then
         return false, "speedrun_skip_red_booster"
     end
