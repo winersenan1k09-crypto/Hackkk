@@ -4069,6 +4069,7 @@ local FAST_DANGEROUS_MOBS = {
     Mantis = 30,
     Scorpion = 29,
     Spider = 26,
+    ["Stump Snail"] = 26,
 }
 
 local function GetMonsterThreatRadius(mobName)
@@ -4137,6 +4138,8 @@ function Farm.GetFieldMobHoverOffset(mobName, fieldName)
             or string.sub(mobName, 1, 8) == "Snowbear"
             or string.sub(mobName, 1, 13) == "Rogue Vicious" then
             return 24.5
+        elseif string.sub(mobName, 1, 11) == "Stump Snail" then
+            return 22.5
         elseif string.sub(mobName, 1, 8) == "Werewolf" then
             return 20.5
         elseif string.sub(mobName, 1, 6) == "Mantis"
@@ -4205,15 +4208,25 @@ function Farm.FindNearbyThreatInField(myPos, fieldName, maxDy, extraRad)
     return Vector3.new(sumX / hits, sumY / hits, sumZ / hits), topMobName
 end
 
+-- Pure unkillable 30M-HP Stump Snail classifier (Tovek v3 MonsterTypes/Stump Snail.luau: Health=30M, AttackRadius=15, WalkSpeed=9):
+-- Never hovers 20s waiting for bees to kill Stump Snail (would drop back onto shell!); hops aerially to the far clear side of Stump Field!
+function Farm.IsUnkillableFieldSnail(mobName)
+    return type(mobName) == "string" and string.sub(mobName, 1, 11) == "Stump Snail"
+end
+
 -- Pure Vertical-First Mob Hover Target Calculator (unit-testable!):
 -- NEVER flies diagonally into a charging monster's face while still at ground/biting height!
 -- Phase 1: if myPos.Y < hoverY - 3.5 -> climb STRAIGHT UP at (myPos.X, hoverY, myPos.Z) in 1 frame!
--- Phase 2: once safely airborne -> track directly over (mobPos.X, hoverY, mobPos.Z) clamped safely!
+-- Phase 2: once safely airborne -> track directly over (mobPos.X, hoverY, mobPos.Z) clamped safely (or hop AWAY from 30M-HP Stump Snail)!
 function Farm.ComputeMobHoverTarget(myPos, mobPos, mobName, fieldName, groundY)
     local hOff = Farm.GetFieldMobHoverOffset(mobName, fieldName)
     local hoverY = (tonumber(groundY) or (mobPos.Y - 3)) + hOff
     if myPos.Y < (hoverY - 3.5) then
         return Vector3.new(myPos.X, hoverY, myPos.Z), true
+    end
+    if Farm.IsUnkillableFieldSnail(mobName) then
+        local esc = Farm.ComputeSafeEscapePos(myPos, mobPos, fieldName or "Stump Field", 36)
+        return Vector3.new(esc.X, hoverY, esc.Z), false
     end
     local hx, hz = mobPos.X, mobPos.Z
     if type(mobName) == "string" and string.sub(mobName, 1, 8) == "Werewolf" then
@@ -4269,7 +4282,8 @@ function Farm.DoInFieldThreatDodge(hum, hrp, threatPos, fieldName, preemptPriori
             curName = detName
         end
         local isWolfInit = type(curName) == "string" and string.sub(curName, 1, 8) == "Werewolf"
-        local hoverEnd = clock() + (isWolfInit and 28.0 or 20.0)
+        local isSnailInit = Farm.IsUnkillableFieldSnail(curName)
+        local hoverEnd = clock() + (isSnailInit and 2.4 or (isWolfInit and 28.0 or 20.0))
         local lastStepAt = clock()
         local firstStep = true
         while BSS.IsRunning() and clock() < hoverEnd do
@@ -4300,6 +4314,13 @@ function Farm.DoInFieldThreatDodge(hum, hrp, threatPos, fieldName, preemptPriori
             if not rCheck then
                 Nav.ReleaseHover()
                 return "dead"
+            end
+            if Farm.IsUnkillableFieldSnail(curName) then
+                local sdx = rCheck.Position.X - curT.X
+                local sdz = rCheck.Position.Z - curT.Z
+                if (sdx * sdx + sdz * sdz) >= 784 then -- >= 28 studs clear of AttackRadius=15 Snail -> land safely & resume farming!
+                    break
+                end
             end
             -- Wider hover hysteresis (+18 studs, maxDy=32) so we NEVER drop early onto an alive Ladybug/Rhino/Werewolf!
             local nextT, nextName = Farm.FindNearbyThreatInField(rCheck.Position, fieldName, 32, 18)
