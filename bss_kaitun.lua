@@ -29,11 +29,19 @@ local BSS_DEFAULTS = {
     FocusBlueSpeedrun = true,
     LogLevel = "INFO",
     ConfigPollSec = 5,
-    FPSCap = 60,
+    FPSCap = 20,
     CPUSaver = true,
+    LowMemoryMode = true,
     ApplyNativePerfSettings = true,
     MuteVisualRemotes = true,
     Disable3D = false,
+    AntiAFK = true,
+    AntiAFKIntervalSec = 540,
+    AutoRejoin = true,
+    AutoRejoinDelaySec = 4,
+    AutoRejoinSameServer = false,
+    AutoRejoinQueueScript = true,
+    AutoRejoinScriptURL = "https://raw.githubusercontent.com/winersenan1k09-crypto/Hackkk/main/bss_kaitun.lua",
     NavSpeed = 115,
     SafeWalkSpeed = 42,
     NavClearanceY = 18,
@@ -663,6 +671,18 @@ function BSS.NormalizeConfig()
     if maxTrans < 0.1 then maxTrans = 0.1 elseif maxTrans > 0.95 then maxTrans = 0.95 end
     cfg.TokenMaxTransparency = maxTrans
 
+    local fpsCap = tonumber(cfg.FPSCap) or 20
+    if fpsCap < 0 then fpsCap = 0 elseif fpsCap > 240 then fpsCap = 240 end
+    cfg.FPSCap = fpsCap
+
+    local afkSec = tonumber(cfg.AntiAFKIntervalSec) or 540
+    if afkSec < 60 then afkSec = 60 elseif afkSec > 900 then afkSec = 900 end
+    cfg.AntiAFKIntervalSec = afkSec
+
+    local rjDelay = tonumber(cfg.AutoRejoinDelaySec) or 4
+    if rjDelay < 1 then rjDelay = 1 elseif rjDelay > 60 then rjDelay = 60 end
+    cfg.AutoRejoinDelaySec = rjDelay
+
     BSS.Config = cfg
     return cfg
 end
@@ -690,6 +710,8 @@ local clock = os.clock
 
 local CPU = {
     AppliedNative = false,
+    AppliedLowMem = false,
+    DimmedVfxCount = 0,
     MutedRemotes = {},
     MutedCount = 0,
     Applied3D = nil,
@@ -714,6 +736,114 @@ local VISUAL_REMOTES = {
 
 local rawGetConns = type(getconnections) == "function" and getconnections or nil
 local rawSetFps = type(setfpscap) == "function" and setfpscap or nil
+local rawSettings = type(settings) == "function" and settings or nil
+
+-- Gameplay-critical Workspace top-level folders whose Particle/Beam/Trail objects MUST stay intact
+-- (Vicious spikes, Windy cloud, Sprout/Puffshroom/Firefly particles, Collectibles, Balloons, Mobs, NPCs).
+local PROTECTED_VFX_FOLDERS = {
+    Collectibles = true,
+    Particles = true,
+    Monsters = true,
+    MonsterSpawners = true,
+    FlowerZones = true,
+    NPCs = true,
+    Honeycombs = true,
+    Balloons = true,
+    HiveBalloons = true,
+    Toys = true,
+    FieldDecos = false,
+}
+
+function CPU.IsProtectedVfxFolder(name)
+    if type(name) ~= "string" then return true end
+    return PROTECTED_VFX_FOLDERS[name] == true
+end
+
+local function DisablePostEffectSafe(inst)
+    inst.Enabled = false
+end
+
+local function SetLightingLowSafe(lighting)
+    lighting.GlobalShadows = false
+    lighting.FogEnd = 9e9
+end
+
+local function SetTerrainLowSafe(terrain)
+    terrain.WaterWaveSize = 0
+    terrain.WaterWaveSpeed = 0
+    terrain.WaterReflectance = 0
+    terrain.WaterTransparency = 0
+end
+
+local function SetRenderQualityLowSafe()
+    if not rawSettings then return end
+    local s = rawSettings()
+    if s and s.Rendering and Enum and Enum.QualityLevel then
+        s.Rendering.QualityLevel = Enum.QualityLevel.Level01
+    end
+end
+
+-- Safe Low-Memory / Anti-Crash pass (AGENTS.md §5 compliant: NEVER :Destroy() parts/UI/CanCollide/Sounds;
+-- only toggles Lighting/Terrain/QualityLevel and non-gameplay decorative VFX .Enabled = false).
+function CPU.ApplyLowMemoryMode()
+    if CPU.AppliedLowMem or not Config.CPUSaver or Config.LowMemoryMode == false then
+        return false
+    end
+    CPU.AppliedLowMem = true
+
+    local lighting = Svc.Lighting
+    if lighting then
+        pcall(SetLightingLowSafe, lighting)
+        local okCh, children = pcall(lighting.GetChildren, lighting)
+        if okCh and type(children) == "table" then
+            for i = 1, #children do
+                local ch = children[i]
+                if ch and (ch:IsA("PostEffect") or ch:IsA("BloomEffect") or ch:IsA("BlurEffect")
+                    or ch:IsA("SunRaysEffect") or ch:IsA("ColorCorrectionEffect") or ch:IsA("DepthOfFieldEffect")) then
+                    pcall(DisablePostEffectSafe, ch)
+                end
+            end
+        end
+    end
+
+    local ws = Svc.Workspace
+    if ws then
+        local terrain = ws:FindFirstChildOfClass("Terrain")
+        if terrain then
+            pcall(SetTerrainLowSafe, terrain)
+        end
+        local okTop, topChildren = pcall(ws.GetChildren, ws)
+        if okTop and type(topChildren) == "table" then
+            local dimmed = 0
+            local scanned = 0
+            for i = 1, #topChildren do
+                local top = topChildren[i]
+                if top and not CPU.IsProtectedVfxFolder(top.Name) and not top:IsA("Terrain")
+                    and not top:FindFirstChildOfClass("Humanoid") then
+                    local okDesc, desc = pcall(top.GetDescendants, top)
+                    if okDesc and type(desc) == "table" then
+                        for j = 1, #desc do
+                            scanned = scanned + 1
+                            if scanned > 4000 then break end
+                            local d = desc[j]
+                            if d and (d:IsA("ParticleEmitter") or d:IsA("Trail") or d:IsA("Beam")
+                                or d:IsA("Smoke") or d:IsA("Fire") or d:IsA("Sparkles")) then
+                                if pcall(DisablePostEffectSafe, d) then
+                                    dimmed = dimmed + 1
+                                end
+                            end
+                        end
+                    end
+                    if scanned > 4000 then break end
+                end
+            end
+            CPU.DimmedVfxCount = dimmed
+        end
+    end
+
+    pcall(SetRenderQualityLowSafe)
+    return true
+end
 
 local function ReadConnLua(c) return c.LuaConnection end
 local function ReadConnForeign(c) return c.ForeignState end
@@ -837,6 +967,7 @@ function CPU.Sync()
 
     if Config.CPUSaver then
         CPU.ApplyNativeSettings()
+        CPU.ApplyLowMemoryMode()
     end
 
     if Config.CPUSaver and Config.MuteVisualRemotes then
@@ -17182,6 +17313,11 @@ local Arbiter = {
     WatchdogRecoveries = 0,
     CurrentField = "Sunflower Field",
     LastErrorMsg = "",
+    LastAntiAFKAt = clock(),
+    AntiAFKPulses = 0,
+    RejoinInProgress = false,
+    RejoinAttempts = 0,
+    TeleportQueued = false,
 }
 BSS.Arbiter = Arbiter
 
@@ -17674,6 +17810,13 @@ function Arbiter.StepOnce()
 
     PruneOvernightCaches()
     Arbiter.WatchdogCheck()
+    if Config.AntiAFK ~= false then
+        local afkNow = clock()
+        local afkInt = tonumber(Config.AntiAFKIntervalSec) or 540
+        if (afkNow - (tonumber(Arbiter.LastAntiAFKAt) or 0)) >= afkInt then
+            Arbiter.PulseAntiAFK("periodic")
+        end
+    end
 
     BSS.Stats.Cycles = BSS.Stats.Cycles + 1
     Farm.DetectPhase()
@@ -17719,14 +17862,161 @@ function Arbiter.StepOnce()
     return RunP6FarmAndP7Upgrade()
 end
 
--- VirtualUser AntiAFK & Disconnect/Removal Watchers (named static callbacks, zero inline closures)
-local function OnPlayerIdled()
-    if not BSS.IsAlive() then return end
+-- Hardened AntiAFK (VirtualUser + F13 VirtualInputManager pulse) & Auto-Rejoin Watchers (zero inline closures)
+local rawGetConnsEntry = type(getconnections) == "function" and getconnections or nil
+
+local function FindQueueOnTeleport()
+    if type(queue_on_teleport) == "function" then return queue_on_teleport end
+    if type(queueonteleport) == "function" then return queueonteleport end
+    local genv = BSS.Genv
+    if type(genv) == "table" then
+        if type(genv.queue_on_teleport) == "function" then return genv.queue_on_teleport end
+        if type(genv.queueonteleport) == "function" then return genv.queueonteleport end
+        local synTbl = rawget(genv, "syn")
+        if type(synTbl) == "table" and type(synTbl.queue_on_teleport) == "function" then
+            return synTbl.queue_on_teleport
+        end
+        local flxTbl = rawget(genv, "fluxus")
+        if type(flxTbl) == "table" and type(flxTbl.queue_on_teleport) == "function" then
+            return flxTbl.queue_on_teleport
+        end
+    end
+    return nil
+end
+
+function Arbiter.PulseAntiAFK(reason)
+    if not BSS.IsAlive() or Config.AntiAFK == false then return false end
+    Arbiter.LastAntiAFKAt = clock()
+    Arbiter.AntiAFKPulses = (tonumber(Arbiter.AntiAFKPulses) or 0) + 1
+    local pulsed = false
     local vu = Svc.VirtualUser
     if vu then
-        pcall(vu.CaptureController, vu)
-        pcall(vu.ClickButton2, vu, Vector2.new())
+        local ok1 = pcall(vu.CaptureController, vu)
+        local ok2 = pcall(vu.ClickButton2, vu, Vector2.new())
+        if ok1 or ok2 then pulsed = true end
     end
+    local vim = Svc.VirtualInputManager
+    if vim and Enum and Enum.KeyCode and Enum.KeyCode.F13 then
+        local okK1 = pcall(vim.SendKeyEvent, vim, true, Enum.KeyCode.F13, false, game)
+        local okK2 = pcall(vim.SendKeyEvent, vim, false, Enum.KeyCode.F13, false, game)
+        if okK1 or okK2 then pulsed = true end
+    end
+    if reason == "idled" then
+        BSS.LogThrottled("antiafk_idled", 60, "INFO", "AntiAFK pulse fired (idled, total=" .. tostring(Arbiter.AntiAFKPulses) .. ")")
+    end
+    return pulsed
+end
+
+function Arbiter.ShouldAutoRejoin(cfg)
+    local c = cfg or Config
+    if type(c) ~= "table" then return true end
+    return c.AutoRejoin ~= false
+end
+
+function Arbiter.BuildQueuePayload(url)
+    local clean = tostring(url or "")
+    if clean == "" then return "" end
+    clean = string.gsub(clean, "\\", "\\\\")
+    clean = string.gsub(clean, '"', '\\"')
+    return 'if not game:IsLoaded() then game.Loaded:Wait() end; task.wait(2); ' .. 'load' .. 'string(game:HttpGet("' .. clean .. '"))()'
+end
+
+function Arbiter.QueueSelfOnTeleport()
+    if Arbiter.TeleportQueued or Config.AutoRejoinQueueScript == false then return false end
+    local qFn = FindQueueOnTeleport()
+    if not qFn then return false end
+    local payload = Arbiter.BuildQueuePayload(Config.AutoRejoinScriptURL)
+    if payload == "" then return false end
+    local ok = pcall(qFn, payload)
+    if ok then
+        Arbiter.TeleportQueued = true
+        return true
+    end
+    return false
+end
+
+local function ExecuteRejoinWorker(reason)
+    if not BSS.IsAlive() then
+        Arbiter.RejoinInProgress = false
+        return
+    end
+    local attempt = Arbiter.RejoinAttempts
+    local baseDelay = tonumber(Config.AutoRejoinDelaySec) or 4
+    local waitSec = baseDelay
+    if attempt == 2 then
+        waitSec = math.max(baseDelay, 8)
+    elseif attempt == 3 then
+        waitSec = math.max(baseDelay, 15)
+    elseif attempt >= 4 then
+        waitSec = math.max(baseDelay, 25)
+    end
+
+    BSS.Stats.ArbiterTask = "Rejoining(#" .. tostring(attempt) .. ")"
+    BSS.LogThrottled("rejoin_try", 3, "WARN", "AutoRejoin #" .. tostring(attempt) .. " in " .. tostring(waitSec) .. "s (reason=" .. tostring(reason) .. ")")
+    if BSS.Genv.__BSS_HARNESS_MODE ~= true then
+        twait(waitSec)
+    end
+    if not BSS.IsAlive() then
+        Arbiter.RejoinInProgress = false
+        return
+    end
+
+    Arbiter.QueueSelfOnTeleport()
+    local ts = Svc.TeleportService
+    local lp = BSS.LP
+    local placeId = (game and tonumber(game.PlaceId)) or BSS.PlaceId
+    if ts and lp and placeId and placeId > 0 then
+        local jobId = game and tostring(game.JobId or "") or ""
+        local useSame = (Config.AutoRejoinSameServer == true) and jobId ~= "" and attempt == 1
+        local okTp = false
+        if useSame and type(ts.TeleportToPlaceInstance) == "function" then
+            okTp = pcall(ts.TeleportToPlaceInstance, ts, placeId, jobId, lp)
+        end
+        if not okTp and type(ts.Teleport) == "function" then
+            okTp = pcall(ts.Teleport, ts, placeId, lp)
+        end
+        if not okTp then
+            Arbiter.RejoinInProgress = false
+            if attempt < 8 then
+                Arbiter.TriggerRejoin("teleport_call_failed")
+            end
+        end
+    else
+        Arbiter.RejoinInProgress = false
+    end
+end
+
+function Arbiter.TriggerRejoin(reason, errMsg)
+    if not BSS.IsAlive() then return false end
+    if not Arbiter.ShouldAutoRejoin(Config) then
+        BSS.Teardown(tostring(reason or "disconnect_prompt"))
+        return false
+    end
+    if Arbiter.RejoinInProgress then return true end
+    if Arbiter.RejoinAttempts >= 8 then
+        BSS.LogThrottled("rejoin_cap", 30, "ERROR", "AutoRejoin reached max 8 attempts; stopping.")
+        BSS.Teardown("rejoin_exhausted")
+        return false
+    end
+
+    Arbiter.RejoinInProgress = true
+    Arbiter.RejoinAttempts = Arbiter.RejoinAttempts + 1
+    Farm.StopFieldAutoClick()
+    Nav.ClearMoveState()
+    BSS.ReleaseLease(nil)
+    if type(errMsg) == "string" and errMsg ~= "" then
+        Arbiter.LastErrorMsg = errMsg
+    end
+    if BSS.Genv.__BSS_HARNESS_MODE == true then
+        ExecuteRejoinWorker(reason)
+    else
+        BSS.Spawn(ExecuteRejoinWorker, reason)
+    end
+    return true
+end
+
+local function OnPlayerIdled()
+    Arbiter.PulseAntiAFK("idled")
 end
 
 local function OnPlayerRemoving(plr)
@@ -17747,13 +18037,42 @@ local function OnGuiErrorMessage(msg)
     if not BSS.IsAlive() then return end
     if type(msg) == "string" and msg ~= "" then
         BSS.LogThrottled("gui_err", 10, "WARN", "Disconnect/Error prompt detected: " .. msg)
-        BSS.Teardown("disconnect_prompt")
+        Arbiter.TriggerRejoin("disconnect_prompt", msg)
+    end
+end
+
+local function OnPromptOverlayChildAdded(child)
+    if not BSS.IsAlive() or not child then return end
+    if child.Name == "ErrorPrompt" then
+        BSS.LogThrottled("prompt_err", 10, "WARN", "RobloxPromptGui ErrorPrompt detected -> AutoRejoin")
+        Arbiter.TriggerRejoin("error_prompt", "ErrorPrompt")
+    end
+end
+
+local function OnTeleportInitFailed(_player, teleportResult, errorMessage)
+    if not BSS.IsAlive() then return end
+    Arbiter.RejoinInProgress = false
+    local detail = tostring(teleportResult or "") .. " " .. tostring(errorMessage or "")
+    BSS.LogThrottled("tp_fail", 5, "WARN", "TeleportInitFailed: " .. detail)
+    if Arbiter.ShouldAutoRejoin(Config) then
+        Arbiter.TriggerRejoin("teleport_init_failed", detail)
     end
 end
 
 local function BindLifecycleWatchers()
     local lp = BSS.LP
     if lp and lp.Idled then
+        if Config.AntiAFK ~= false and rawGetConnsEntry then
+            local okC, conns = pcall(rawGetConnsEntry, lp.Idled)
+            if okC and type(conns) == "table" then
+                for i = 1, #conns do
+                    local c = conns[i]
+                    if c and not BSS.OwnConnSet[c] then
+                        pcall(c.Disable, c)
+                    end
+                end
+            end
+        end
         BSS.Bind(lp.Idled, OnPlayerIdled)
     end
     if lp and lp.CharacterAdded then
@@ -17766,6 +18085,18 @@ local function BindLifecycleWatchers()
     local guiSvc = Svc.GuiService
     if guiSvc and guiSvc.ErrorMessageChanged then
         BSS.Bind(guiSvc.ErrorMessageChanged, OnGuiErrorMessage)
+    end
+    local coreGui = Svc.CoreGui
+    if coreGui then
+        local promptGui = coreGui:FindFirstChild("RobloxPromptGui")
+        local overlay = promptGui and promptGui:FindFirstChild("promptOverlay")
+        if overlay and overlay.ChildAdded then
+            BSS.Bind(overlay.ChildAdded, OnPromptOverlayChildAdded)
+        end
+    end
+    local ts = Svc.TeleportService
+    if ts and ts.TeleportInitFailed then
+        BSS.Bind(ts.TeleportInitFailed, OnTeleportInitFailed)
     end
 end
 
