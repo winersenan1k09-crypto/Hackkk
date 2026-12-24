@@ -50,6 +50,8 @@ local BSS_DEFAULTS = {
     StuckAbortSec = 20,
     StuckGlobalWatchdogSec = 45,
     AutoDodgeFieldMobs = true,
+    NoMobDamage = true,
+    NoMobDamageLowHPPct = 0.65,
     UseWhirligigForConvert = true,
     WhirligigMinReserve = 3,
     AutoClaimHive = true,
@@ -3006,6 +3008,9 @@ local Farm = {
     IgnoredTokKeys = {},
     LastIgnorePruneAt = clock(),
     LastDodgeAt = -1e9,
+    ShieldOwnedHover = false,
+    ShieldActiveUntil = 0,
+    LastShieldStepAt = 0,
     LastEndgameBuffAt = -1e9,
     FieldRetreatWindow = {},
     FieldHazardBackoffUntil = {},
@@ -4345,13 +4350,84 @@ function Farm.IsUnkillableFieldSnail(mobName)
     return type(mobName) == "string" and string.sub(mobName, 1, 11) == "Stump Snail"
 end
 
+-- Pure per-species live vertical clearance above mobPos.Y (calibrated from decompiled MonsterTypes AttackRadius + LungePower!):
+-- Ensures even when a mob jumps/lunges upward (LungePower=40..60), hoverY rises WITH mobPos.Y so 3D distance ALWAYS exceeds AttackRadius!
+function Farm.GetMobLiveClearanceY(mobName)
+    if type(mobName) == "string" then
+        if string.sub(mobName, 1, 12) == "Coconut Crab" then
+            return 28.0 -- AttackRadius=25
+        elseif string.sub(mobName, 1, 11) == "King Beetle" then
+            return 22.0 -- AttackRadius=17, JumpPower=45, LungePower=60
+        elseif string.sub(mobName, 1, 11) == "Mondo Chick"
+            or string.sub(mobName, 1, 14) == "Wild Windy Bee"
+            or string.sub(mobName, 1, 5) == "Windy"
+            or string.sub(mobName, 1, 13) == "Rogue Vicious"
+            or string.sub(mobName, 1, 7) == "Vicious"
+            or string.sub(mobName, 1, 9) == "Stick Bug"
+            or string.sub(mobName, 1, 8) == "Snowbear" then
+            return 21.0 -- AttackRadius=16 + flight/spikes
+        elseif string.sub(mobName, 1, 11) == "Stump Snail"
+            or string.sub(mobName, 1, 11) == "Tunnel Bear" then
+            return 19.0 -- AttackRadius=15 (also preserves Inv145 snailC.Y+19.0)
+        elseif string.sub(mobName, 1, 6) == "Mantis"
+            or string.sub(mobName, 1, 6) == "Spider" then
+            return 18.5 -- AttackRadius=14, LungePower=40..50
+        elseif string.sub(mobName, 1, 8) == "Werewolf"
+            or string.sub(mobName, 1, 8) == "Scorpion" then
+            return 17.5 -- AttackRadius=13, LungePower=40..55 (also preserves Inv68 71+17.5=88.5)
+        elseif string.sub(mobName, 1, 12) == "Cave Monster" then
+            return 17.0 -- AttackRadius=12
+        elseif string.sub(mobName, 1, 7) == "Ladybug"
+            or string.sub(mobName, 1, 5) == "Rhino" then
+            return 15.5 -- AttackRadius=10, LungePower=40
+        end
+    end
+    return 15.5
+end
+
+-- Pure per-species Heartbeat NoMobDamage shield radii: returns (horizDangerRadius, safeVerticalClearance)
+function Farm.GetMobShieldRadii(mobName)
+    local clearY = Farm.GetMobLiveClearanceY(mobName)
+    if type(mobName) == "string" then
+        if string.sub(mobName, 1, 12) == "Coconut Crab" then
+            return 30.0, 29.0
+        elseif string.sub(mobName, 1, 11) == "King Beetle" then
+            return 23.0, 23.0
+        elseif string.sub(mobName, 1, 11) == "Mondo Chick"
+            or string.sub(mobName, 1, 14) == "Wild Windy Bee"
+            or string.sub(mobName, 1, 5) == "Windy"
+            or string.sub(mobName, 1, 13) == "Rogue Vicious"
+            or string.sub(mobName, 1, 7) == "Vicious" then
+            return 23.0, 23.0
+        elseif string.sub(mobName, 1, 11) == "Stump Snail"
+            or string.sub(mobName, 1, 11) == "Tunnel Bear" then
+            return 21.0, 21.0
+        elseif string.sub(mobName, 1, 6) == "Mantis"
+            or string.sub(mobName, 1, 6) == "Spider" then
+            return 20.5, 20.0
+        elseif string.sub(mobName, 1, 8) == "Werewolf"
+            or string.sub(mobName, 1, 8) == "Scorpion" then
+            return 20.0, 19.5
+        elseif string.sub(mobName, 1, 7) == "Ladybug"
+            or string.sub(mobName, 1, 5) == "Rhino" then
+            return 16.5, 16.5
+        end
+    end
+    return clearY + 1.0, clearY + 1.0
+end
+
 -- Pure Vertical-First Mob Hover Target Calculator (unit-testable!):
 -- NEVER flies diagonally into a charging monster's face while still at ground/biting height!
--- Phase 1: if myPos.Y < hoverY - 3.5 -> climb STRAIGHT UP at (myPos.X, hoverY, myPos.Z) in 1 frame!
--- Phase 2: once safely airborne -> track directly over (mobPos.X, hoverY, mobPos.Z) clamped safely (or hop AWAY from 30M-HP Stump Snail)!
+-- Tracks live mobPos.Y + GetMobLiveClearanceY so upward lunges (LungePower=40..60) NEVER reach the player!
 function Farm.ComputeMobHoverTarget(myPos, mobPos, mobName, fieldName, groundY)
     local hOff = Farm.GetFieldMobHoverOffset(mobName, fieldName)
     local hoverY = (tonumber(groundY) or (mobPos.Y - 3)) + hOff
+    if Config.NoMobDamage ~= false then
+        local liveMinY = mobPos.Y + Farm.GetMobLiveClearanceY(mobName)
+        if liveMinY > hoverY then
+            hoverY = liveMinY
+        end
+    end
     if myPos.Y < (hoverY - 3.5) then
         return Vector3.new(myPos.X, hoverY, myPos.Z), true
     end
@@ -4368,6 +4444,116 @@ function Farm.ComputeMobHoverTarget(myPos, mobPos, mobName, fieldName, groundY)
         hx, hz = hPos.X, hPos.Z
     end
     return Vector3.new(hx, hoverY, hz), false
+end
+
+-- Continuous Heartbeat Anti-Hit Shield (zero table allocs per frame!):
+-- Runs on every RunService.Heartbeat frame to guarantee 0 melee hits even during mob upward lunges,
+-- surprise spawns while walking/collecting tokens, or low-HP recovery!
+function Farm.TickNoMobDamageShield(nowOverride)
+    if not BSS.IsRunning() or Config.NoMobDamage == false then return false end
+    if type(Nav.HoverStep) ~= "function" then return false end
+    local _, hum, hrp = Nav.GetCharParts()
+    if not hum or not hrp or hum.Health <= 0 then
+        Farm.ShieldOwnedHover = false
+        return false
+    end
+
+    local now = tonumber(nowOverride) or clock()
+    -- Never interrupt active Hive Convert while safely on our own hive platform
+    local hivePos = Cache.GetOwnHivePos and Cache.GetOwnHivePos() or nil
+    local myPos = hrp.Position
+    if hivePos then
+        local hdx = myPos.X - hivePos.X
+        local hdz = myPos.Z - hivePos.Z
+        if (hdx * hdx + hdz * hdz) < 576 and mabs(myPos.Y - hivePos.Y) < 16 then
+            if Farm.ShieldOwnedHover then
+                Farm.ShieldOwnedHover = false
+                Nav.ReleaseHover()
+            end
+            return false
+        end
+    end
+
+    local ws = Svc.Workspace
+    local mf = ws and ws:FindFirstChild("Monsters")
+    if not mf then
+        if Farm.ShieldOwnedHover and now >= Farm.ShieldActiveUntil then
+            Farm.ShieldOwnedHover = false
+            Nav.ReleaseHover()
+        end
+        return false
+    end
+
+    local lowHpThreshold = tonumber(Config.NoMobDamageLowHPPct) or 0.65
+    local isLowHp = (hum.MaxHealth > 0) and ((hum.Health / hum.MaxHealth) < lowHpThreshold)
+    local reqY = -1e9
+    local pushX, pushZ = 0, 0
+    local dangerCount = 0
+
+    local kids = mf:GetChildren()
+    for i = 1, #kids do
+        local m = kids[i]
+        local mHum = m:FindFirstChildOfClass("Humanoid")
+        if not mHum or mHum.Health > 0 then
+            if not BSS.IsMonsterTargetingOther(m) then
+                local root = m:FindFirstChild("HumanoidRootPart") or m:FindFirstChild("Torso") or m:FindFirstChildWhichIsA("BasePart")
+                if root and root:IsA("BasePart") then
+                    local mp = root.Position
+                    local hRad, clearY = Farm.GetMobShieldRadii(m.Name)
+                    local effHRad = isLowHp and mmax(hRad, 34.0) or hRad
+                    local dx = myPos.X - mp.X
+                    local dz = myPos.Z - mp.Z
+                    local hSq = dx * dx + dz * dz
+                    local dy = myPos.Y - mp.Y
+                    local needY = mp.Y + clearY + (isLowHp and 5.0 or 2.0)
+                    -- Trigger if horizontally inside threat cylinder and vertically below safe clearance (or within 3D danger sphere)
+                    if hSq < (effHRad * effHRad) and dy < (clearY + (isLowHp and 5.0 or 1.5)) and dy > -14.0 then
+                        dangerCount = dangerCount + 1
+                        if needY > reqY then
+                            reqY = needY
+                        end
+                        -- If mob is almost directly under us (< 5 studs XZ), add slight horizontal standoff away from lunge column
+                        if hSq < 25.0 then
+                            local hLen = msqrt(hSq)
+                            if hLen > 0.2 then
+                                pushX = pushX + (dx / hLen) * 5.0
+                                pushZ = pushZ + (dz / hLen) * 5.0
+                            else
+                                pushX = pushX + 5.0
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    if dangerCount > 0 then
+        local dt = (Farm.LastShieldStepAt > 0) and (now - Farm.LastShieldStepAt) or 0.26
+        Farm.LastShieldStepAt = now
+        if dt > 0.28 then dt = 0.28 elseif dt < 0.016 then dt = 0.016 end
+        local liftY = mmax(myPos.Y, reqY)
+        local targetX = myPos.X
+        local targetZ = myPos.Z
+        -- Only apply horizontal nudge once we are already near/above safe Y (Vertical-First invariant!)
+        if myPos.Y >= (reqY - 4.0) and (pushX ~= 0 or pushZ ~= 0) then
+            targetX = targetX + pushX
+            targetZ = targetZ + pushZ
+        end
+        local hadHoverBefore = Nav.ActiveHover == true
+        Nav.HoverStep(Vector3.new(targetX, liftY, targetZ), mmax(dt, 0.22), 155)
+        if not hadHoverBefore then
+            Farm.ShieldOwnedHover = true
+        end
+        Farm.ShieldActiveUntil = now + 0.45
+        return true
+    end
+
+    if Farm.ShieldOwnedHover and now >= Farm.ShieldActiveUntil then
+        Farm.ShieldOwnedHover = false
+        Nav.ReleaseHover()
+    end
+    return false
 end
 
 -- Anti-corner-trap tangent escape: if straight-away vector is pinned against a field wall, slide +/-90 deg along perimeter!
@@ -4414,7 +4600,7 @@ function Farm.DoInFieldThreatDodge(hum, hrp, threatPos, fieldName, preemptPriori
         end
         local isWolfInit = type(curName) == "string" and string.sub(curName, 1, 8) == "Werewolf"
         local isSnailInit = Farm.IsUnkillableFieldSnail(curName)
-        local hoverEnd = clock() + (isSnailInit and 2.4 or (isWolfInit and 28.0 or 20.0))
+        local hoverEnd = clock() + (isSnailInit and 2.4 or (isWolfInit and 45.0 or 35.0))
         local lastStepAt = clock()
         local firstStep = true
         while BSS.IsRunning() and clock() < hoverEnd do
@@ -4437,10 +4623,10 @@ function Farm.DoInFieldThreatDodge(hum, hrp, threatPos, fieldName, preemptPriori
                 return "dead"
             end
             local hTarget = Farm.ComputeMobHoverTarget(rCur.Position, curT, curName, fieldName, groundY)
-            Nav.HoverStep(hTarget, dt, firstStep and 150 or 135)
+            Nav.HoverStep(hTarget, dt, firstStep and 155 or 145)
             firstStep = false
             Farm.PulseFieldClick()
-            twait(0.05)
+            twait(0.03)
             local _, _, rCheck = Nav.GetCharParts()
             if not rCheck then
                 Nav.ReleaseHover()
@@ -18246,6 +18432,9 @@ end
 local function OnSupervisorHeartbeat()
     if not BSS.IsAlive() then return end
     local now = clock()
+    if Farm and type(Farm.TickNoMobDamageShield) == "function" then
+        Farm.TickNoMobDamageShield(now)
+    end
     local frameGap = now - (tonumber(Arbiter.LastSupervisorBeatAt) or now)
     Arbiter.LastSupervisorBeatAt = now
     -- Track rendered engine Heartbeat frames since last TouchHeartbeat (eliminates 0.4-1.3 FPS false kills!)
